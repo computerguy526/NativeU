@@ -342,6 +342,16 @@ void test_pace_deferred_for_skip() {
     test::require(!pace_deferred_for_skip(4150, "4150", "1") && !pace_deferred_for_skip(9000, "4150", "1"),
                   "from the skip swap on: paced");
 }
+// wp12: NWIIU_HARVEST_UNPACED=1 is the explicit harvest-only switch; it implies unpaced and wins
+// over SWAP_PACE=1; nothing else changes.
+void test_harvest_unpaced_switch() {
+    using nwii::runtime::swap_pace_requested;
+    test::require(swap_pace_requested("1", nullptr) && swap_pace_requested("1", "0"), "SWAP_PACE=1: paced");
+    test::require(!swap_pace_requested("1", "1"), "HARVEST_UNPACED=1 wins over SWAP_PACE=1");
+    test::require(!swap_pace_requested(nullptr, "1") && !swap_pace_requested("0", "1"), "harvest: unpaced");
+    test::require(!swap_pace_requested(nullptr, nullptr) && !swap_pace_requested("0", nullptr),
+                  "SWAP_PACE unset/0: unpaced (benchmark default unchanged)");
+}
 void test_ns_to_next_vblank_and_tie_ticks() {
     // The relative wait remains available as a diagnostic control.
     Fake f;
@@ -659,6 +669,7 @@ int main() {
     test_clock_tie_idle_heavy_ratio_10s();
     test_gx2_handlers_use_pacer();
     test_pace_deferred_for_skip();
+    test_harvest_unpaced_switch();
     test_ns_to_next_vblank_and_tie_ticks();
     test_vsync_accounting_crosses_boundary();
     test_absolute_guest_deadlines();

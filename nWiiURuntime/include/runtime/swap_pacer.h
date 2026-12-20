@@ -264,6 +264,16 @@ inline bool pace_deferred_for_skip(uint64_t swap_count, const char* skip_to_swap
     return end != skip_to_swap && swap_count < n;
 }
 
+// Whether swaps are paced. NWIIU_SWAP_PACE=1 turns pacing on (the play
+// profiles set it). NWIIU_HARVEST_UNPACED=1 is the explicit harvest-only
+// switch: shader-list harvest runs may run the game unpaced (faster than
+// real time) to see more content per wall minute; it wins over SWAP_PACE.
+// No shipped profile/config sets it or SWAP_PACE=0 (env_profile_test).
+inline bool swap_pace_requested(const char* swap_pace, const char* harvest_unpaced) {
+    if (harvest_unpaced != nullptr && harvest_unpaced[0] == '1') return false;
+    return swap_pace != nullptr && swap_pace[0] == '1';
+}
+
 // Diagnostic: number of guest reads of OSGetTime / OSGetSystemTime /
 // OSGetTick (NWIIU_SWAP_PACE_STATS prints reads/s to show whether a title
 // derives its time step from the guest clock).

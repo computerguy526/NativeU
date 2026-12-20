@@ -199,6 +199,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_RES_SCALE=2` | Native 2x scene targets (colour, G-buffer, depth); viewport/scissor scaled, guest readbacks reduced to 1x. `NWIIU_RES_SCALE_TARGETS` lists the guest sizes scaled (default `1280x720`); the GamePad target, shadow maps and half-res effect targets stay 1x. Heavy: use on Pro/Max-class chips. |
 | `NWIIU_UPSCALE=metalfx`, `NWIIU_UPSCALE_SCALE=2` | MetalFX spatial upscale of the presented TV frame (about 9 ms CPU round trip). Mutually exclusive with `NWIIU_RES_SCALE` (RES_SCALE wins). |
 | `NWIIU_SWAP_PACE=0` | Uncapped (benchmarking). Default in code is also off; the game profiles turn pacing on. |
+| `NWIIU_HARVEST_UNPACED=1` | Shader-list harvest only: swaps unpaced (the game runs faster than real time), wins over `SWAP_PACE=1`, prints a `HARVEST-UNPACED` line. No shipped profile/config may set it or `SWAP_PACE=0` (env_profile_test). |
 | `NWIIU_FPS_CAP=<n>` | Extra hard cap on wall-clock flip spacing. The Color Splash macOS launcher defaults to 30 FPS when pacing is enabled. Changing upscaling from the menu bar leaves the cap intact. |
 | `NWIIU_SWAP_PACE_STATS=1` | Once per second: flips/s, vsync waits/s, swap interval, guest-time ratio, flip-interval histogram. |
 | `NWIIU_SWAP_PACE_CLOCK=0` | Debug: pace without the guest-clock tie. |

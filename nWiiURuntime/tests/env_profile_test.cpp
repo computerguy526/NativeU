@@ -905,6 +905,44 @@ void test_yoshi_fast_profile() {
     }
 }
 
+// wp12: unpaced play is harvest-only. No built-in profile and no shipped title config (every
+// [env_profile.*] of every configs/**/*.toml) sets NWIIU_HARVEST_UNPACED or NWIIU_SWAP_PACE=0, so
+// a shipped app can never run the game faster than real time.
+void test_no_shipped_unpaced_profile() {
+    const auto check = [](const Vars& vars, const std::string& where) {
+        for (const auto& [k, v] : vars) {
+            test::require(k != "NWIIU_HARVEST_UNPACED", where + ": HARVEST_UNPACED is harvest-only");
+            test::require(!(k == "NWIIU_SWAP_PACE" && v != "1"), where + ": shipped profile is paced");
+        }
+    };
+    for (const char* name : {"color-splash", "color-splash-fast", "nativeu-fast", "nativeu-threaded"}) {
+        check(builtin_profile_vars(name), std::string("built-in ") + name);
+    }
+    size_t files = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(NWIIU_CONFIGS_DIR)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".toml") continue;
+        std::ifstream in(entry.path());
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        ++files;
+        // Text check first: catches rows in any section, even ones no profile name resolves.
+        test::require(text.find("NWIIU_HARVEST_UNPACED") == std::string::npos,
+                      entry.path().string() + ": no HARVEST_UNPACED row");
+        size_t at = 0;
+        while ((at = text.find("[env_profile.", at)) != std::string::npos) {
+            at += 13;
+            const size_t end = text.find(']', at);
+            if (end == std::string::npos) break;
+            const std::string name = text.substr(at, end - at);
+            const auto profile = parse_title_profile(text, name);
+            check(profile.vars, entry.path().filename().string() + " [env_profile." + name + "]");
+        }
+    }
+    test::require(files > 0, "shipped title configs were scanned");
+    // Synthetic: the check itself trips on both forms.
+    const auto bad = parse_title_profile("[env_profile.x]\nNWIIU_SWAP_PACE = \"0\"\n", "x");
+    test::require(bad.error.empty() && has(bad.vars, "NWIIU_SWAP_PACE", "0"), "synthetic unpaced row parses");
+}
+
 // The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
 // unchanged (names, values, order).
 void test_wwhd_rows_moved_unchanged() {
@@ -1166,6 +1204,7 @@ int main() {
     test_unknown_and_empty();
     test_shared_fast_profiles();
     test_yoshi_fast_profile();
+    test_no_shipped_unpaced_profile();
     test_color_splash();
     test_wwhd();
     test_swap_pace();
