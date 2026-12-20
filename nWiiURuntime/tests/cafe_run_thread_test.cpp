@@ -18,6 +18,7 @@ constexpr uint32_t kReturn = 0x02000000;
 constexpr uint32_t kEntry = 0x02001000;
 constexpr uint32_t kRunThread = 0xC0001000;
 constexpr uint32_t kExitThread = 0xC0001004;
+constexpr uint32_t kIsTerminated = 0xC0001008;
 constexpr uint32_t kJobs = 0x10000000;
 constexpr uint32_t kCaller = 0x02002000;
 
@@ -50,6 +51,8 @@ ExecutionImage make_image() {
     image.memory.map(kCaller, 0x100, {true, false, true}, {code.data(), code.size()});
     image.memory.map(0x4FFF0000, 0x10000, {true, true, false});
     image.imports.emplace(kRunThread, nwii::runtime::ImportTarget{"coreinit", "OSRunThread"});
+    image.imports.emplace(kIsTerminated,
+                          nwii::runtime::ImportTarget{"coreinit", "OSIsThreadTerminated"});
     image.imports.emplace(kExitThread, nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
     return image;
 }
@@ -107,5 +110,20 @@ int main() {
     }
     test::require(image.memory.read32(kJobs, 0) == 4, "both back-to-back jobs ran");
     test::require(run_thread(machine, abi::kMainThread) == 0, "the main thread is refused");
+
+    // OSIsThreadTerminated (Cemu): MORIBUND or NONE is terminated; a zeroed,
+    // never-created thread object is NONE (no fault on the missing tag).
+    auto is_terminated = [&](uint32_t thread) {
+        auto& c = machine.main_context();
+        c.running = true;
+        c.pc = kIsTerminated;
+        c.lr = kReturn;
+        c.gpr[3] = thread;
+        machine.run(1, 1);
+        return c.gpr[3];
+    };
+    test::require(is_terminated(kJobs + 0x400) == 1, "never-created thread is terminated");
+    test::require(is_terminated(core2) == 1, "ended job is terminated");
+    test::require(is_terminated(abi::kMainThread) == 0, "running main thread is not");
     return 0;
 }

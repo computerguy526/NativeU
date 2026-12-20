@@ -4543,13 +4543,11 @@ runtime.register_handler(
             const uint32_t thread = cpu.gpr[3];
             memory.validate_range(thread, abi::kOsThreadSize, cpu.pc,
                                   MemoryAccess::read);
-            if (abi::read_u32(memory_, thread, abi::kOsThreadTagOffset,
-                              cpu.pc) != abi::kOsThreadTag) {
-                fault("invalid thread", thread, abi::kOsThreadSize, cpu.pc,
-                      MemoryAccess::read);
-            }
-            cpu.gpr[3] = memory.read8(thread + abi::kOsThreadStateOffset,
-                                      cpu.pc) == abi::kThreadMoribund;
+            // Cemu: terminated when MORIBUND or NONE. No tag check: a thread
+            // object that was never created (zeroed, state NONE) counts as
+            // terminated; titles poll a worker slot before first creating it.
+            const uint8_t state = memory.read8(thread + abi::kOsThreadStateOffset, cpu.pc);
+            cpu.gpr[3] = state == abi::kThreadMoribund || state == 0;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
