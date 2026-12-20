@@ -21,7 +21,12 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 # configs/wwhd-eu-v0.toml), no title-specific rows yet.
 [env_profile.yoshi]
 NWIIU_IDLE_SKIP = "1"
+# Pacing: the console runs levels at 60 fps and the world map/hub at 30 fps
+# (Digital Foundry); forcing 60 on the hub doubles game speed (Cemu reports).
+# SWAP_PACE paces to the game's own GX2 swap interval on the 59.94 Hz grid
+# (interval 1 = 60, 2 = 30); FPS_CAP=60 is a hard ceiling. Never uncapped play.
 NWIIU_SWAP_PACE = "1"
+NWIIU_FPS_CAP = "60"
 NWIIU_SWKBD = "1"
 NWIIU_POS_INVARIANT = "1"
 NWIIU_TEX_SRGB = "1"
