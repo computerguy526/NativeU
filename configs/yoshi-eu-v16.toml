@@ -108,6 +108,16 @@ NWIIU_DL_COPY_REPLAY = "1"
 # Context switches restore the render-target bindings (MRT slot clears go
 # through slot 0 in the NULL context).
 NWIIU_CONTEXT_REGS = "2"
+# wp11 2026-12-20: instanced particle quads. The effect system draws its sprites (sparkles, glow
+# puffs, confetti: Kamek's spell + sack in the intro, yarn-ball hits) as GX2 quad-list draws with
+# numInstances > 1 and per-instance fetches (fetch shader src_sel W = instance id). Without these
+# rows the per-instance stream was read per vertex: every quad took its 4 corners from 4 different
+# particles -> long thin screen-wide shards ("vertex explosions"). INSTANCE_FETCH = instance element
+# for every vertex, INSTANCING = CPU de-instancing of every instance (needs VTX_RANGE), same rows
+# as tphd. b1 run y3 vs y1 at swap 2780: shards gone, glow balls + triangle confetti as on hardware.
+NWIIU_INSTANCE_FETCH = "1"
+NWIIU_INSTANCING = "1"
+NWIIU_VTX_RANGE = "1"
 # Shipped list + startup prewarm behind the compile card (wp7): needs NWIIU_TITLE_CONFIG (the launcher
 # sets it). Rows only select the shader path; they do not change rendering. =0 opts out.
 NWIIU_SHADER_LIST = "1"

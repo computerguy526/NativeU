@@ -896,6 +896,13 @@ void test_yoshi_fast_profile() {
     test::require(has(fast.vars, "NWIIU_SHADER_OPTIMIZE", "1") && has(fast.vars, "NWIIU_DL_COPY_REPLAY", "1") &&
                       has(fast.vars, "NWIIU_CONTEXT_REGS", "2") && has(fast.vars, "NWIIU_FPS_CAP", "60"),
                   "yoshi-fast = yoshi + shared speed set");
+    // wp11: instanced particle quads (per-instance fetches) need instance fetch + CPU de-instancing,
+    // which needs the vertex-range path; in both profiles.
+    for (const auto* vars : {&plain.vars, &fast.vars}) {
+        test::require(has(*vars, "NWIIU_INSTANCE_FETCH", "1") && has(*vars, "NWIIU_INSTANCING", "1") &&
+                          has(*vars, "NWIIU_VTX_RANGE", "1"),
+                      "yoshi profiles de-instance particle draws (INSTANCE_FETCH + INSTANCING + VTX_RANGE)");
+    }
 }
 
 // The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
