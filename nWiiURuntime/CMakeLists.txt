@@ -724,6 +724,11 @@ if(TARGET SDL3::SDL3)
     target_include_directories(sdl_present_geometry_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_present_geometry_test COMMAND sdl_present_geometry_test)
 
+    add_executable(window_placement_test tests/window_placement_test.cpp)
+    target_link_libraries(window_placement_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(window_placement_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME window_placement_test COMMAND window_placement_test)
+
     add_executable(shader_optimizer_render_test tests/shader_optimizer_render_test.cpp)
     target_link_libraries(shader_optimizer_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(shader_optimizer_render_test PRIVATE ../nWiiUAnalyzer/tests)
