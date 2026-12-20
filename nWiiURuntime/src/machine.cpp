@@ -87,6 +87,11 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         [this](uint32_t queue, uint32_t message, uint32_t pc) {
             return coreinit_.post_message(queue, message, pc);
         });
+    filesystem_.set_async_callback(
+        [this](uint32_t function, uint32_t client, uint32_t block,
+               uint32_t status, uint32_t context) {
+            queue_callback_args4(function, client, block, status, context);
+        });
     std::map<uint32_t, uint32_t> guest_imports;
     if (const char* cafe_libs = std::getenv("NWIIU_CAFE_LIBS");
         cafe_libs != nullptr && *cafe_libs != '\0') {
@@ -710,6 +715,18 @@ void Machine::queue_callback_args(uint32_t function, uint32_t r3, uint32_t r4) {
     pending_callbacks_.back().extra_arguments_set = true;
 }
 
+void Machine::queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
+                                   uint32_t r5, uint32_t r6) {
+    if (function == 0) {
+        return;
+    }
+    queue_callback(function, r3, true);
+    auto& callback = pending_callbacks_.back();
+    callback.extra_arguments = {r4, r5};
+    callback.extra_arguments_set = true;
+    callback.r6_argument = r6;
+}
+
 void Machine::queue_audio_callback(uint32_t function,
                                     std::array<uint32_t, 3> arguments,
                                     CafeRuntime::AudioCallbackStage stage) {
@@ -864,6 +881,9 @@ void Machine::begin_callback(Thread& candidate) {
         callback.extra_arguments_set) {
         candidate.cpu.gpr[4] = callback.extra_arguments[0];
         candidate.cpu.gpr[5] = callback.extra_arguments[1];
+    }
+    if (callback.r6_argument) {
+        candidate.cpu.gpr[6] = *callback.r6_argument;
     }
 }
 

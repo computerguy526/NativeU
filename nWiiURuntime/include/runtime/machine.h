@@ -98,6 +98,10 @@ public:
     // External callback with two arguments (r3, r4), e.g. padscore connect
     // callbacks (channel, reason).
     void queue_callback_args(uint32_t function, uint32_t r3, uint32_t r4);
+    // External callback with four arguments (r3..r6), e.g. FS*Async
+    // completion callbacks (client, block, status, context).
+    void queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
+                              uint32_t r5, uint32_t r6);
     void queue_audio_callback(uint32_t function,
                               std::array<uint32_t, 3> arguments,
                               CafeRuntime::AudioCallbackStage stage);
@@ -168,6 +172,7 @@ private:
         uint64_t queued_ns{};
         std::array<uint32_t, 2> extra_arguments{};
         bool extra_arguments_set{};  // queue_callback_args: r4 / r5 from extra_arguments
+        std::optional<uint32_t> r6_argument;  // queue_callback_args4
         CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
         uint64_t audio_generation{};
         bool audio_callback_valid{true};

@@ -581,12 +581,36 @@ void test_fs_async_failure_and_callback_paths() {
     test::require(static_cast<int32_t>(rig.rd(rig.r3() + 0x24)) == -6,
                   "opening a missing file reports not-found in the result");
 
-    rig.wr(async_data, 0x02001000);  // a callback and no queue
+    // A callback and no queue: the callback runs as a guest callback
+    // (client, block, status, context), Cemu coreinit_FS.cpp.
+    // callback: lis r7,0x1001; stw r3..r6,0x5000..0x500C(r7); blr
+    constexpr uint32_t kCallback = 0x02002000;
+    const uint32_t words[] = {0x3CE01001, 0x90675000, 0x90875004,
+                              0x90A75008, 0x90C7500C, 0x4E800020};
+    std::array<uint8_t, sizeof(words)> code{};
+    for (size_t i = 0; i < std::size(words); ++i) {
+        code[i * 4] = static_cast<uint8_t>(words[i] >> 24);
+        code[i * 4 + 1] = static_cast<uint8_t>(words[i] >> 16);
+        code[i * 4 + 2] = static_cast<uint8_t>(words[i] >> 8);
+        code[i * 4 + 3] = static_cast<uint8_t>(words[i]);
+    }
+    rig.image.memory.map(kCallback, 0x100, {true, false, true},
+                         {code.data(), code.size()});
+    rig.wr(async_data, kCallback);
+    rig.wr(async_data + 4, 0xC0FFEE00);  // context
     rig.wr(async_data + 8, 0);
     const auto stop = rig.call("FSOpenFileAsync",
         {client, block, path, mode, handle_out, 0xFFFFFFFF, async_data});
-    test::require(stop.category == StopCategory::guest_fault,
-                  "a callback completion is refused loudly, not dropped");
+    test::require(stop.category != StopCategory::guest_fault && rig.r3() == 0,
+                  "a callback-only async command is accepted");
+    // Callbacks open a frame below the interrupted thread's stack.
+    rig.image.memory.map(0x4FFF0000, 0x10000, {true, true, false});
+    rig.machine->run(200, 200);
+    test::require(rig.rd(kData + 0x15000) == client &&
+                      rig.rd(kData + 0x15004) == block &&
+                      static_cast<int32_t>(rig.rd(kData + 0x15008)) == -6 &&
+                      rig.rd(kData + 0x1500C) == 0xC0FFEE00,
+                  "the FS async callback gets client, block, status, context");
 }
 
 void test_save_remove_and_rollback() {
