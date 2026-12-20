@@ -203,6 +203,17 @@ CafeCoreinit::CafeCoreinit(
         if (import.module != "coreinit") {
             continue;
         }
+        // Data imports are bound to their own slot address (execution_image).
+        bool data_slot = false;
+        try {
+            data_slot = memory_.read32(address, 0) == address;
+        } catch (const GuestFault&) {
+        }
+        if (data_slot && import.symbol == "MEMAllocFromDefaultHeapEx") {
+            default_alloc_slot_ = address;
+        } else if (data_slot && import.symbol == "MEMFreeToDefaultHeap") {
+            default_free_slot_ = address;
+        }
         if (import.symbol == "environ" ||
             import.symbol == "__cpp_exception_init_ptr" ||
             import.symbol == "__cpp_exception_cleanup_ptr") {
@@ -256,6 +267,14 @@ memory_.patch32(address, abi::kGhsIob);
                                         shared_font->string());
         }
     }
+}
+
+uint32_t CafeCoreinit::default_heap_hook(uint32_t slot) const {
+    if (slot == 0) {
+        return 0;
+    }
+    const uint32_t target = memory_.read32(slot, 0);
+    return target == slot || target == 0 ? 0 : target;
 }
 
 bool CafeCoreinit::alarm_fire_enabled() {
@@ -5453,9 +5472,22 @@ runtime.register_handler(
                       abi::kOsMutexSize, cpu.pc);
             }
             mutexes_.erase(address);
-            free_expanded(image_.mem2_heap_base, address, cpu.pc);
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
             memory.write32(pointer, 0, cpu.pc);
+            if (ghs_guest_heap_mutexes_.erase(address) != 0) {
+                // Allocated by the title's default-heap allocator: give it back
+                // to that allocator (Cemu _weak_MEMFreeToDefaultHeap).
+                const uint32_t free_hook = default_heap_hook(default_free_slot_);
+                if (free_hook != 0 && machine_ != nullptr) {
+                    cpu.pc = cpu.lr;
+                    machine_->call_module_entry(
+                        cpu, free_hook, address, 0,
+                        [](CPUContext&, uint32_t) {});
+                    return HleAction::reschedule;
+                }
+                return HleAction::return_to_lr;
+            }
+            free_expanded(image_.mem2_heap_base, address, cpu.pc);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5467,6 +5499,24 @@ runtime.register_handler(
                       cpu.pc);
             }
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
+            // Cemu __ghs_mtx_init: the mutex comes from the default heap via
+            // the (possibly title-replaced) MEMAllocFromDefaultHeapEx pointer.
+            const uint32_t alloc_hook = default_heap_hook(default_alloc_slot_);
+            if (alloc_hook != 0 && machine_ != nullptr) {
+                cpu.pc = cpu.lr;
+                machine_->call_module_entry(
+                    cpu, alloc_hook, abi::kOsMutexSize, 8,
+                    [this, pointer](CPUContext& caller, uint32_t address) {
+                        if (address == 0) {
+                            fault("GHS mutex heap exhausted", pointer, 4,
+                                  caller.pc);
+                        }
+                        init_mutex(address, caller.pc);
+                        ghs_guest_heap_mutexes_.insert(address);
+                        memory_.write32(pointer, address, caller.pc);
+                    });
+                return HleAction::reschedule;
+            }
             const uint32_t address = allocate_expanded(
                 image_.mem2_heap_base, abi::kOsMutexSize, 8, cpu.pc);
             if (address == 0) {
