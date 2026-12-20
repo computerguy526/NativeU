@@ -50,6 +50,22 @@ double rate(const std::vector<int64_t>& flips) {
     return (flips.size() - 1) * 1e9 / (flips.back() - flips.front());
 }
 
+// Pacing follows the game's swap interval in wall time, whatever the host display
+// refreshes at: frames that cost one 120 Hz (or 60 Hz) refresh of CPU time still land
+// on the 59.94 / 29.97 grid, never at 2x speed.
+void test_display_refresh_independent() {
+    for (const int64_t work_ns : {int64_t{8333333}, int64_t{16666667}, int64_t{4166667}}) {
+        Fake a;
+        auto p1 = a.make();
+        auto f1 = run_frames(a, *p1, 1, 600, work_ns);
+        test::require(rate(f1) > 59.8 && rate(f1) < 60.1, "interval 1 stays 59.94/s on any display rate");
+        Fake b;
+        auto p2 = b.make();
+        auto f2 = run_frames(b, *p2, 2, 600, work_ns);
+        test::require(rate(f2) > 29.9 && rate(f2) < 30.05, "interval 2 stays 29.97/s on any display rate");
+    }
+}
+
 void test_interval_rates() {
     Fake a;
     auto p1 = a.make();
@@ -627,6 +643,7 @@ void test_phase_grace() {
 int main() {
     test_phase_grace();
     test_cafe_timebase();
+    test_display_refresh_independent();
     test_interval_rates();
     test_fast_host_40fps_is_capped_to_30();
     test_explicit_30fps_cap_does_not_add_a_vblank();
