@@ -1845,7 +1845,25 @@ void init_sampler_border_type(GuestMemory& memory, CPUContext& cpu) {
     write_be32(memory, sampler + 0x00, word0, pc);
 }
 
-Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
+// GX2Init attribute value for id, or nullopt (list ends at id 0).
+std::optional<uint32_t> init_attribute(GuestMemory& memory, uint32_t attributes,
+                                       uint32_t wanted, uint32_t pc) {
+    for (uint32_t cursor = attributes; cursor != 0; cursor += 8) {
+        const auto id = memory.read32(cursor, pc);
+        if (id == 0) {
+            break;
+        }
+        if (id == wanted) {
+            return memory.read32(cursor + 4, pc);
+        }
+    }
+    return std::nullopt;
+}
+
+// fallback_pool: command buffer pool allocated for a list without
+// GX2_INIT_CMD_BUF_BASE (Cemu GX2Init_commandBufferPool).
+Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc,
+                    uint32_t fallback_pool = 0) {
     Gx2State pending;
     pending.command_buffer_size = kDefaultCommandBufferSize;
     pending.app_io_stack_size = kDefaultAppIoStackSize;
@@ -1884,6 +1902,9 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
         cursor += 8;
     }
 
+    if (pending.command_buffer_base == 0) {
+        pending.command_buffer_base = fallback_pool;
+    }
     if (pending.command_buffer_size < kMinimumCommandBufferSize) {
         pending.command_buffer_size = kMinimumCommandBufferSize;
     }
@@ -4202,7 +4223,28 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2Init", [this](CPUContext& cpu, GuestMemory&) {
-            auto pending = parse_init(memory_, cpu.gpr[3], cpu.pc);
+            const uint32_t attributes = cpu.gpr[3];
+            const auto base = init_attribute(memory_, attributes, 1, cpu.pc);
+            if ((!base || *base == 0) && machine_ != nullptr) {
+                // No pool given: coreinit allocates 4 MB (or the given size)
+                // from the default heap, 0x100 aligned (Cemu GX2_Command.cpp).
+                const auto size = init_attribute(memory_, attributes, 2, cpu.pc);
+                // parse_init raises a small size to the minimum; allocate that much.
+                const uint32_t pool_size = std::max(
+                    size && *size != 0 ? *size : kDefaultCommandBufferSize,
+                    kMinimumCommandBufferSize);
+                return machine_->coreinit().allocate_default_heap(
+                    cpu, pool_size, 0x100,
+                    [this, attributes, pool_size](CPUContext& caller, uint32_t pool) {
+                        if (pool == 0) {
+                            throw GuestFault("GX2 command buffer pool allocation failed",
+                                             attributes, pool_size, caller.pc,
+                                             MemoryAccess::write);
+                        }
+                        state_ = parse_init(memory_, attributes, caller.pc, pool);
+                    });
+            }
+            auto pending = parse_init(memory_, attributes, cpu.pc);
             state_ = pending;
             return HleAction::return_to_lr;
         });

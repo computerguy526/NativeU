@@ -1,9 +1,11 @@
 // __ghs_mtx_init/__ghs_mtx_dst allocate through the default-heap function
 // pointers (Cemu _weak_MEMAllocFromDefaultHeapEx): a title that installs its
 // own allocator in those data-import slots gets its mutexes from it.
-// Synthetic guest images only.
+// GX2Init without a command buffer pool takes one from the same allocator
+// (Cemu GX2Init_commandBufferPool). Synthetic guest images only.
 #undef NDEBUG
 #include "runtime/cafe_abi.h"
+#include "runtime/cafe_runtime.h"
 #include "runtime/machine.h"
 #include "test_support.h"
 
@@ -27,6 +29,8 @@ constexpr uint32_t kFreed = kData + 0x900;
 constexpr uint32_t kPointer = kData + 0x10;
 constexpr uint32_t kInit = 0xC0001000;
 constexpr uint32_t kDestroy = 0xC0001004;
+constexpr uint32_t kGx2Init = 0xC0001008;
+constexpr uint32_t kAttributes = kData + 0x100;
 constexpr uint32_t kSlots = 0xC0002000;
 constexpr uint32_t kAllocSlot = kSlots;
 constexpr uint32_t kFreeSlot = kSlots + 4;
@@ -56,7 +60,7 @@ ExecutionImage make_image() {
     put(code, 0x88, 0x4E800020);  //        blr
     image.memory.map(kCode, code.size(), {true, false, true},
                      {code.data(), code.size()});
-    image.memory.map(kData, 0x1000, {true, true, false});
+    image.memory.map(kData, 0x4000, {true, true, false});
     image.memory.map(0x4FFF0000, 0x10000, {true, true, false});
     // Data-import slots start bound to themselves (execution_image.cpp).
     image.memory.map(kSlots, 0x10, {true, true, false});
@@ -64,6 +68,7 @@ ExecutionImage make_image() {
     image.memory.write32(kFreeSlot, kFreeSlot, 0);
     image.imports.emplace(kInit, nwii::runtime::ImportTarget{"coreinit", "__ghs_mtx_init"});
     image.imports.emplace(kDestroy, nwii::runtime::ImportTarget{"coreinit", "__ghs_mtx_dst"});
+    image.imports.emplace(kGx2Init, nwii::runtime::ImportTarget{"gx2", "GX2Init"});
     image.imports.emplace(kAllocSlot,
                           nwii::runtime::ImportTarget{"coreinit", "MEMAllocFromDefaultHeapEx"});
     image.imports.emplace(kFreeSlot,
@@ -108,10 +113,40 @@ void test_builtin_heap_without_hook() {
     test::require(image.memory.read32(kFreed, 0) == 0, "title free hook not called");
     test::require(image.memory.read32(kPointer, 0) == 0, "pointer cleared");
 }
+void test_gx2_init_pool_from_title_allocator() {
+    auto image = make_image();
+    Machine machine(image);
+    image.memory.write32(kAllocSlot, kAlloc, 0);
+    // GX2_INIT_CMD_BUF_POOL_SIZE = 0x2000, GX2_INIT_END
+    image.memory.write32(kAttributes, 2, 0);
+    image.memory.write32(kAttributes + 4, 0x2000, 0);
+    image.memory.write32(kAttributes + 8, 0, 0);
+    call(machine, kGx2Init, kAttributes);
+    test::require(in_return(machine.main_context().pc), "GX2Init returns to caller");
+    const auto& state = machine.cafe_runtime().gx2().state();
+    test::require(state.initialized, "GX2Init initialized");
+    test::require(state.command_buffer_base == kGuestMutex,
+                  "GX2 pool comes from the title allocator");
+    test::require(state.command_buffer_size + state.app_io_stack_size <= 0x2000,
+                  "GX2 pool and AppIo stack fit the allocation");
+}
+
+void test_gx2_init_pool_from_builtin_heap() {
+    auto image = make_image();
+    Machine machine(image);
+    image.memory.write32(kAttributes, 0, 0);  // empty list: 4 MB default pool
+    call(machine, kGx2Init, kAttributes);
+    const auto& state = machine.cafe_runtime().gx2().state();
+    test::require(state.initialized && state.command_buffer_base != 0 &&
+                      state.command_buffer_size + state.app_io_stack_size == 0x400000,
+                  "GX2 default pool comes from the built-in heap");
+}
 }  // namespace
 
 int main() {
     test_title_allocator_used();
     test_builtin_heap_without_hook();
+    test_gx2_init_pool_from_title_allocator();
+    test_gx2_init_pool_from_builtin_heap();
     return 0;
 }

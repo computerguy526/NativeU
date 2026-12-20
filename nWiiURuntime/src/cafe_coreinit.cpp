@@ -277,6 +277,21 @@ uint32_t CafeCoreinit::default_heap_hook(uint32_t slot) const {
     return target == slot || target == 0 ? 0 : target;
 }
 
+HleAction CafeCoreinit::allocate_default_heap(
+    CPUContext& cpu, uint32_t size, int32_t alignment,
+    std::function<void(CPUContext&, uint32_t)> done) {
+    const uint32_t hook = default_heap_hook(default_alloc_slot_);
+    if (hook != 0 && machine_ != nullptr) {
+        cpu.pc = cpu.lr;
+        machine_->call_module_entry(cpu, hook, size,
+                                    static_cast<uint32_t>(alignment),
+                                    std::move(done));
+        return HleAction::reschedule;
+    }
+    done(cpu, allocate_expanded(image_.mem2_heap_base, size, alignment, cpu.pc));
+    return HleAction::return_to_lr;
+}
+
 bool CafeCoreinit::alarm_fire_enabled() {
     static const bool enabled = [] {
         const char* value = NWII_CACHED_GETENV("NWIIU_ALARM_FIRE");
@@ -5501,11 +5516,9 @@ runtime.register_handler(
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
             // Cemu __ghs_mtx_init: the mutex comes from the default heap via
             // the (possibly title-replaced) MEMAllocFromDefaultHeapEx pointer.
-            const uint32_t alloc_hook = default_heap_hook(default_alloc_slot_);
-            if (alloc_hook != 0 && machine_ != nullptr) {
-                cpu.pc = cpu.lr;
-                machine_->call_module_entry(
-                    cpu, alloc_hook, abi::kOsMutexSize, 8,
+            if (default_heap_hook(default_alloc_slot_) != 0 && machine_ != nullptr) {
+                return allocate_default_heap(
+                    cpu, abi::kOsMutexSize, 8,
                     [this, pointer](CPUContext& caller, uint32_t address) {
                         if (address == 0) {
                             fault("GHS mutex heap exhausted", pointer, 4,
@@ -5515,7 +5528,6 @@ runtime.register_handler(
                         ghs_guest_heap_mutexes_.insert(address);
                         memory_.write32(pointer, address, caller.pc);
                     });
-                return HleAction::reschedule;
             }
             const uint32_t address = allocate_expanded(
                 image_.mem2_heap_base, abi::kOsMutexSize, 8, cpu.pc);

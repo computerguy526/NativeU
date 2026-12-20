@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -62,6 +63,13 @@ public:
     CafeCoreinit& operator=(CafeCoreinit&&) = delete;
 
     void attach_machine(Machine& machine);
+    // Allocate from the default heap as coreinit-internal code does: through
+    // the title's MEMAllocFromDefaultHeapEx replacement when it installed one
+    // (a guest call; returns reschedule with pc = lr), else from the built-in
+    // MEM2 heap (done runs at once; returns return_to_lr).
+    HleAction allocate_default_heap(
+        CPUContext& cpu, uint32_t size, int32_t alignment,
+        std::function<void(CPUContext&, uint32_t)> done);
     // Returns guest function bindings by import slot for dispatch setup.
     std::map<uint32_t, uint32_t> mount_cafe_libs(const std::filesystem::path& directory);
     HleAction release_cafe_library(CPUContext& cpu);
