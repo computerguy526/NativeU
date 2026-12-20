@@ -425,6 +425,16 @@ class NativeBuildTest(unittest.TestCase):
         if tphd.is_file():
             self.assertIn("NWIIU_GMEM_FAST", build.fast_launch_settings("a" * 64, profile=tphd))
 
+    def test_yoshi_app_bundles_list_and_prewarm_sidecar(self):
+        yoshi = build.ROOT / "configs/yoshi-eu-v16.toml"
+        if not (build.ROOT / "configs/yoshi-eu-v16/yoshi-eu-v16.nwpl").is_file():
+            self.skipTest("shipped Yoshi list not in this checkout")
+        resources = self.root / "yoshi-resources"
+        build.package_title_config(yoshi, resources)
+        for name in ("nwpl", "nwsg", "nwpr"):
+            source = build.ROOT / "configs/yoshi-eu-v16" / f"yoshi-eu-v16.{name}"
+            self.assertEqual((resources / "configs/yoshi-eu-v16" / source.name).read_bytes(), source.read_bytes())
+
     def test_mp10_routing(self):
         source = self.file("code/tenst.rpx", b"synthetic")
         self.assertEqual(build.wiiu_profile(build.sha256(source)), build.ROOT / "configs/generic.toml")

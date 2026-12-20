@@ -16,6 +16,29 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 
 [hle_hooks]
 
+# Static shader scanner (wp7 2026-12-20): the game's GX2 shaders sit in plain GFD (*.gsh) and Nintendo Web
+# Shader archives (*.bfsha, FSHA 3.5+; the 3.4 test archives are skipped) under content/shader and
+# content/layout; display-list titles key by PM4 (key_path pm4_dl). Dump scan (EU v16): 56 GFD files + 10
+# bfsha archives, 781 VS / 3405 PS unique stages in ~10 s. 686 of the 764 list records resolve from it; the
+# other 78 (vertex programs the game builds from model archives, not found in these containers) stay in
+# the list for the journal-first path and compile once on a first visit.
+[shader_scan]
+containers = ["nw4f_bfsha", "gfd"]
+roots = ["content/shader", "content/layout", "content/shader_library"]
+compression = ["none"]
+extensions = ["gsh", "bfsha"]
+key_path = "pm4_dl"
+skip_streamout = true
+max_vs_signatures_per_program = 8
+
+# Shipped pipeline list: keys + pipeline state only, no shader data. Union of every harvested Yoshi run
+# (cutscene to swap 4200, boot to the 1-1 start card, cold and warm); grows with tools/yoshi_carry.sh.
+# The .nwpr sidecar (tier "intro" = the opening cutscene's pipelines) lets the card close early.
+[shader_list]
+list       = "configs/yoshi-eu-v16/yoshi-eu-v16.nwpl"
+signatures = "configs/yoshi-eu-v16/yoshi-eu-v16.nwsg"
+gates      = "raster,formats"
+
 [generator]
 # Chained code flavour (wp6 2026-12-20, as Color Splash / WWHD / TPHD): guarded block-to-block tail
 # calls, per-block pc/instruction accounting, one-global lean chain guard. Used with
@@ -85,6 +108,15 @@ NWIIU_DL_COPY_REPLAY = "1"
 # Context switches restore the render-target bindings (MRT slot clears go
 # through slot 0 in the NULL context).
 NWIIU_CONTEXT_REGS = "2"
+# Shipped list + startup prewarm behind the compile card (wp7): needs NWIIU_TITLE_CONFIG (the launcher
+# sets it). Rows only select the shader path; they do not change rendering. =0 opts out.
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
+# Tiered prewarm: tier "intro" (opening cutscene) first, the card closes when it is built, the rest of the
+# list finishes behind the game. Literal tag = plist::room_tag("intro"); Yoshi saves have no map_name key.
+NWIIU_SHADER_PREWARM_PRIORITY = "rfab7f38f4347ba71"
 
 # Play profile (wp6 2026-12-20): the shared NativeU speed sets (env_profile.h nativeu-fast /
 # nativeu-threaded) under the correctness set above (title rows listed last win). wp6 2026-12-20,
