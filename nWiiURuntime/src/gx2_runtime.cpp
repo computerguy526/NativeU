@@ -5492,8 +5492,15 @@ runtime.register_handler(
             // request validates only the exact range the guest asked to be
             // made coherent (0x100 alignment is an internal cache detail).
             if (size != 0xFFFFFFFFu && size != 0) {
-                memory_.validate_range(buffer, size, cpu.pc,
-                                       MemoryAccess::read);
+                // The GPU only syncs caches for the range; hardware (and Cemu)
+                // accept a range that is not mapped, e.g. a texture whose
+                // image pointer is still null. Nothing to make coherent then.
+                try {
+                    memory_.validate_range(buffer, size, cpu.pc,
+                                           MemoryAccess::read);
+                } catch (const GuestFault&) {
+                    return HleAction::return_to_lr;
+                }
             }
             const uint32_t aligned = (size == 0xFFFFFFFFu)
                                          ? size

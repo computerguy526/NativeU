@@ -1415,6 +1415,21 @@ void test_texture_invalidate_ranges_and_recheck_flag() {
                       ranges[0].second == 0x200 &&
                       !runtime.gx2().take_texture_recheck(),
                   "ranged TEXTURE invalidate is recorded as a range");
+
+    // An unmapped range (null image pointer) is a no-op, not a fault.
+    {
+        CPUContext cpu;
+        cpu.pc = kInvalidateImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0x42;
+        cpu.gpr[4] = 0;
+        cpu.gpr[5] = 0x3C000;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "unmapped-range invalidate returns");
+        test::require(runtime.gx2().take_texture_invalidates().empty() &&
+                          !runtime.gx2().take_texture_recheck(),
+                      "unmapped-range invalidate records nothing");
+    }
 }
 
 void test_invalidate_none_mode_skips_validation() {
@@ -1440,7 +1455,7 @@ void test_invalidate_none_mode_skips_validation() {
                   "GX2Invalidate with mode NONE returns without touching state");
 }
 
-void test_invalidate_unmapped_buffer_faults_atomically() {
+void test_invalidate_unmapped_buffer_is_noop() {
     auto image = make_image();
     image.imports.emplace(
         kInvalidateImport,
@@ -1458,12 +1473,11 @@ void test_invalidate_unmapped_buffer_faults_atomically() {
     cpu.gpr[5] = 0x270;
     const auto stop = executor.run(cpu, 1);
 
-    test::require(stop.category == StopCategory::guest_fault &&
-                      stop.fault_access == MemoryAccess::read &&
-                      stop.fault_address == kInvalBuffer &&
-                      stop.fault_width == 0x270 &&
+    // Hardware and Cemu only sync caches for the range: an unmapped range
+    // is a no-op and leaves the GX2 state untouched.
+    test::require(stop.category == StopCategory::instruction_budget &&
                       runtime.gx2().state() == before,
-                  "GX2Invalidate faults on unmapped buffer before state change");
+                  "GX2Invalidate of an unmapped buffer is a no-op");
 }
 
 void test_calc_fetch_shader_size_matches_latte_formula() {
@@ -5412,7 +5426,7 @@ int main() {
     test_invalidate_records_aligned_range();
     test_texture_invalidate_ranges_and_recheck_flag();
     test_invalidate_none_mode_skips_validation();
-    test_invalidate_unmapped_buffer_faults_atomically();
+    test_invalidate_unmapped_buffer_is_noop();
     test_calc_fetch_shader_size_matches_latte_formula();
     test_init_fetch_shader_emits_exact_latte_program();
     test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10();
