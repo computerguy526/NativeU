@@ -8653,7 +8653,11 @@ private:
                         const auto path =
                             std::filesystem::path(dir) /
                             ("frame_" + std::to_string(swap_count_) + ".bmp");
-                        SDL_SaveBMP(shot, path.string().c_str());
+                        present_geometry::save_scan_bmp(
+                            shot,
+                            present_geometry::frame_dump_keep_alpha(
+                                NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA")),
+                            path.string().c_str());
                         SDL_DestroySurface(shot);
                     }
                 }
@@ -8852,7 +8856,9 @@ private:
                     const auto path =
                         std::filesystem::path(dir) /
                         (name + "_" + std::to_string(swap_count_) + ".bmp");
-                    SDL_SaveBMP(shot, path.string().c_str());
+                    static const bool keep_alpha = present_geometry::frame_dump_keep_alpha(
+                        NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA"));
+                    present_geometry::save_scan_bmp(shot, keep_alpha, path.string().c_str());
                     SDL_DestroySurface(shot);
                 }
             };
