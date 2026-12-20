@@ -4886,15 +4886,23 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t thread = cpu.gpr[3];
             const uint32_t entry = cpu.gpr[4];
+            // Cemu OSRunThread: a thread in state NONE or MORIBUND runs the
+            // new entry; a default thread whose previous run ended (an engine
+            // giving each core a series of jobs) is reused.
+            const uint8_t state =
+                machine_ == nullptr ? 0xFF
+                                    : abi::read_u8(memory_, thread,
+                                                   abi::kOsThreadStateOffset, cpu.pc);
+            const bool fresh =
+                state == 0 && abi::read_u32(memory_, thread, abi::kOsThreadEntryOffset,
+                                            cpu.pc) == 0;
             if (machine_ == nullptr ||
                 (thread != abi::kDefaultThreadCore0 &&
                  thread != abi::kDefaultThreadCore2) ||
                 !machine_->has_thread(thread) || entry == 0 ||
                 (entry & 3) != 0 ||
-                abi::read_u8(memory_, thread, abi::kOsThreadStateOffset,
-                             cpu.pc) != 0 ||
-                abi::read_u32(memory_, thread, abi::kOsThreadEntryOffset,
-                              cpu.pc) != 0) {
+                !(fresh || (state == abi::kThreadMoribund &&
+                            machine_->revive_thread(thread)))) {
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             }
