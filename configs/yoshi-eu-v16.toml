@@ -1,0 +1,67 @@
+# Yoshi's Woolly World (Wii U, EU, WUP-P-AYCP) game profile, update v16.
+#
+# Built from the update's executable (code/pj023.rpx of title 0005000e10184e00 v16)
+# with the base title as the content layer:
+#   python3 tools/native_build.py <base>/code/pj023.rpx --update <update> --config configs/yoshi-eu-v16.toml
+# or straight from a .wua holding base v1 + update v16 (tools/wiiu_pack_wua.sh).
+# Bring-up notes: docs/games/yoshi-bringup.md. Game-specific behaviour belongs here or
+# in the runtime environment, not hard-coded in the runtime.
+project_name  = "Yoshi's Woolly World"
+target_prefix = "yoshi"
+
+[target]
+product_code = "WUP-P-AYCP"
+title_id     = "0005000010184E00"
+sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb"
+
+[hle_hooks]
+
+# Runtime environment: NWIIU_PROFILE=yoshi with NWIIU_TITLE_CONFIG=<this file>.
+# The generic rendering gates validated on the other titles (Wind Waker HD set,
+# configs/wwhd-eu-v0.toml), no title-specific rows yet.
+[env_profile.yoshi]
+NWIIU_IDLE_SKIP = "1"
+NWIIU_SWAP_PACE = "1"
+NWIIU_SWKBD = "1"
+NWIIU_POS_INVARIANT = "1"
+NWIIU_TEX_SRGB = "1"
+NWIIU_SCAN_SRGB = "1"
+NWIIU_RT_MIP = "1"
+NWIIU_SHADER_MASK = "1"
+NWIIU_CUBE = "1"
+NWIIU_FETCH4 = "1"
+NWIIU_COMP_REPLICATE = "1"
+NWIIU_RT_DIRECT_SAMPLE = "1"
+NWIIU_SURFACE_CACHE = "1"
+NWIIU_GPU_COPY = "1"
+NWIIU_SHADER_ASYNC = "1"
+NWIIU_STATE_REGS = "1"
+NWIIU_RASTER_STATE = "1"
+NWIIU_ALPHA_TEST = "1"
+NWIIU_SAMPLER_STATE = "1"
+NWIIU_RT_FORMATS = "1"
+NWIIU_TEX_SNORM = "1"
+NWIIU_TEX_MIPS = "1"
+NWIIU_MRT_ACTIVE = "1"
+NWIIU_DEPTH_SAMPLE_FIX = "1"
+NWIIU_DEPTH_COPY = "1"
+NWIIU_EXPORT_BURST = "1"
+NWIIU_SPI_MAP = "1"
+NWIIU_VTX_INT = "1"
+NWIIU_TEX_R16 = "1"
+NWIIU_TEX_SAMPLE_C = "1"
+NWIIU_PACE_VSYNC_SLEEP = "1"
+NWIIU_EABI_STACK_ARGS = "1"
+NWIIU_TEX_ARRAY = "1"
+NWIIU_EXEC_STACK_FIT = "1"
+NWIIU_DEPTH_ARRAY = "1"
+NWIIU_DEPTH_ONLY_PASS = "1"
+NWIIU_DL_DEPTH_VIEW = "1"
+NWIIU_RT_COMP_MAP = "1"
+NWIIU_MUL_NONIEEE = "1"
+NWIIU_SHADER_ASYNC_DISK_HIT = "1"
+NWIIU_POLY_OFFSET = "1"
+NWIIU_DL_SAMPLER_VALUE = "1"
+NWIIU_BLEND_CONSTANT = "1"
+NWIIU_DOT_MODIFIERS = "1"
+NWIIU_DL_PATCH_SHADERS = "1"
