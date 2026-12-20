@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <unistd.h>
@@ -814,6 +815,89 @@ void test_title_profile_env() {
     else setenv("NWIIU_TITLE_CONFIG", keep.c_str(), 1);
 }
 
+// wp6 2026-12-20: shared NativeU speed sets + comma-list bases.
+void test_shared_fast_profiles() {
+    for (const char* name : {"nativeu-fast", "nativeu-threaded"}) {
+        test::require(is_builtin(name) && !builtin_profile_vars(name).empty(), "shared set is built in");
+        const auto v = builtin_profile_vars(name);
+        // Speed rows only: no shader-key salt, correctness gate, pacing or FPS row.
+        for (const char* k :
+             {"NWIIU_RASTER_STATE", "NWIIU_RT_FORMATS", "NWIIU_CUBE", "NWIIU_TEX_ARRAY", "NWIIU_SHADER_MASK",
+              "NWIIU_SPI_MAP", "NWIIU_TEX_SAMPLE_C", "NWIIU_POS_INVARIANT", "NWIIU_DOT_MODIFIERS",
+              "NWIIU_MUL_NONIEEE", "NWIIU_FETCH4", "NWIIU_EXEC_STACK_FIT", "NWIIU_RT_COMP_MAP",
+              "NWIIU_LATTE_TRIG_TURNS", "NWIIU_DL_PATCH_SHADERS", "NWIIU_SWAP_PACE", "NWIIU_FPS_CAP",
+              "NWIIU_GPU_BACKEND", "NWIIU_POLY_OFFSET", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_UPSCALE"}) {
+            for (const auto& [rk, rv] : v) {
+                test::require(rk != k, std::string(name) + " carries no gate row " + k);
+            }
+        }
+        for (size_t i = 0; i < v.size(); ++i) {
+            for (size_t j = i + 1; j < v.size(); ++j) {
+                test::require(v[i].first != v[j].first, std::string(name) + ": each variable once");
+            }
+        }
+    }
+    const auto fast = builtin_profile_vars("nativeu-fast");
+    test::require(has(fast, "NWIIU_SHADER_OPTIMIZE", "1") && has(fast, "NWIIU_GPU_BATCH", "2") &&
+                      has(fast, "NWIIU_NATIVE_CHAIN", "2") && has(fast, "NWIIU_BLOCK_CHAIN", "1") &&
+                      has(fast, "NWIIU_GMEM_FAST", "1") && has(fast, "NWIIU_SHADER_LIST", "1"),
+                  "nativeu-fast: shader optimiser, batching, chained dispatch, arena memory, list");
+    test::require(has(builtin_profile_vars("nativeu-threaded"), "NWIIU_RENDER_THREAD", "1") &&
+                      has(builtin_profile_vars("nativeu-threaded"), "NWIIU_HOST_THREADS", "0"),
+                  "nativeu-threaded: render thread preset");
+    // Comma-list base: bases in order, then own rows; a later row replaces in place.
+    const char* toml =
+        "[env_profile.g]\nNWIIU_GPU_BATCH = \"1\"\nNWIIU_G = \"1\"\n"
+        "[env_profile.g-fast]\nbase = \"g, nativeu-fast , nativeu-threaded\"\nNWIIU_SCAN_ASYNC = \"0\"\n"
+        "[env_profile.one]\nbase = \"g\"\n";
+    const auto r = parse_title_profile(toml, "g-fast");
+    test::require(r.found && r.error.empty(), "comma-list base resolves");
+    test::require(r.vars.size() >= 2 && r.vars[0].first == "NWIIU_GPU_BATCH" && r.vars[0].second == "2" &&
+                      r.vars[1].first == "NWIIU_G",
+                  "a later base replaces an earlier row in place");
+    test::require(has(r.vars, "NWIIU_SCAN_ASYNC", "0") && has(r.vars, "NWIIU_RENDER_THREAD", "1") &&
+                      has(r.vars, "NWIIU_SHADER_OPTIMIZE", "1"),
+                  "own rows win over every base");
+    test::require(parse_title_profile(toml, "one").vars == parse_title_profile(toml, "g").vars,
+                  "single base unchanged");
+    for (const char* bad : {"[env_profile.x]\nbase = \"g,\"\n[env_profile.g]\n",
+                            "[env_profile.x]\nbase = \",g\"\n[env_profile.g]\n",
+                            "[env_profile.x]\nbase = \"g, nope\"\n[env_profile.g]\n",
+                            "[env_profile.nativeu-fast]\nNWIIU_A = \"1\"\n"}) {
+        const auto b = parse_title_profile(bad, "x");
+        test::require(!b.error.empty() && b.vars.empty(), "bad comma-list base / shadowing fails closed");
+    }
+    // Opt-in only: no shipped title config except the one validated title names a shared set.
+    for (const char* file : {"wwhd-eu-v0.toml", "tphd-eu-v81.toml", "tphd-us-v81.toml", "color-splash.toml",
+                             "color-splash-us-v16.toml", "generic.toml", "mario-party-10-us.toml"}) {
+        const auto path = std::filesystem::path(NWIIU_CONFIGS_DIR) / file;
+        if (!std::filesystem::exists(path)) continue;
+        std::ifstream in(path);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        test::require(text.find("nativeu-fast") == std::string::npos &&
+                          text.find("nativeu-threaded") == std::string::npos,
+                      std::string(file) + " does not opt into a shared speed set (unvalidated)");
+    }
+}
+
+// Yoshi: the correctness profile stays as validated by the bring-up; yoshi-fast = shared sets + yoshi
+// (the title rows last, so they win).
+void test_yoshi_fast_profile() {
+    if (!title_config_present("yoshi-eu-v16.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/yoshi-eu-v16.toml";
+    const auto plain = title_profile_vars("yoshi", path.c_str());
+    const auto fast = title_profile_vars("yoshi-fast", path.c_str());
+    test::require(plain.found && plain.error.empty() && fast.found && fast.error.empty(), "yoshi profiles parse");
+    test::require(!has(plain.vars, "NWIIU_SHADER_OPTIMIZE", "1") && !has(plain.vars, "NWIIU_RENDER_THREAD", "1"),
+                  "yoshi (correctness set) carries no speed rows");
+    for (const auto& [k, v] : plain.vars) {
+        test::require(has(fast.vars, k.c_str(), v.c_str()), "yoshi-fast keeps every yoshi row: " + k);
+    }
+    test::require(has(fast.vars, "NWIIU_SHADER_OPTIMIZE", "1") && has(fast.vars, "NWIIU_DL_COPY_REPLAY", "1") &&
+                      has(fast.vars, "NWIIU_CONTEXT_REGS", "2") && has(fast.vars, "NWIIU_FPS_CAP", "60"),
+                  "yoshi-fast = yoshi + shared speed set");
+}
+
 // The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
 // unchanged (names, values, order).
 void test_wwhd_rows_moved_unchanged() {
@@ -1073,6 +1157,8 @@ int main() {
     test_resident_slab_row();
     test_dl_arena_fast_row();
     test_unknown_and_empty();
+    test_shared_fast_profiles();
+    test_yoshi_fast_profile();
     test_color_splash();
     test_wwhd();
     test_swap_pace();
