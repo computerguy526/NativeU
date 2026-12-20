@@ -4896,6 +4896,19 @@ runtime.register_handler(
             const bool fresh =
                 state == 0 && abi::read_u32(memory_, thread, abi::kOsThreadEntryOffset,
                                             cpu.pc) == 0;
+            if (NWII_CACHED_GETENV("NWIIU_THREAD_TRACE") != nullptr && machine_ != nullptr)
+                std::fprintf(stderr, "RUN-THREAD thread=%08X entry=%08X lr=%08X state=%u fresh=%d\n",
+                             thread, entry, cpu.lr, state, fresh ? 1 : 0);
+            // The previous job already ran to its end on its own core on
+            // hardware (e.g. it was only released from a rendezvous). The
+            // cooperative scheduler has not run it yet: let it finish, then
+            // retry this call.
+            if (machine_ != nullptr && !fresh && state == abi::kThreadReady &&
+                (thread == abi::kDefaultThreadCore0 || thread == abi::kDefaultThreadCore2) &&
+                machine_->host_thread_count() == 0 && machine_->runnable_elsewhere(thread)) {
+                machine_->block_current(thread + abi::kOsThreadExitValueOffset);
+                return HleAction::reschedule;
+            }
             if (machine_ == nullptr ||
                 (thread != abi::kDefaultThreadCore0 &&
                  thread != abi::kDefaultThreadCore2) ||
