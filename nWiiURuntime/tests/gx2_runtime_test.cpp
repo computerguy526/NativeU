@@ -3938,6 +3938,50 @@ void test_copy_surface_bc1_linear_special_to_tiled() {
     }
 }
 
+// A multisampled source that is not GPU-resident has no guest-memory content
+// to resolve: GX2CopySurface returns without touching the destination.
+void test_copy_surface_msaa_source_is_skipped() {
+    auto image = make_image();
+    constexpr uint32_t destination_surface = kSurface + 0x100;
+    image.memory.map(kSurface, 0x174, {true, true, false});
+    image.memory.map(kCopySource, 0x200, {true, true, false});
+    image.memory.map(kCopyDestination, 0x200, {true, true, false});
+    image.imports.emplace(
+        kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
+    for (const auto [surface, pixels, aa] :
+         std::array{std::array<uint32_t, 3>{kSurface, kCopySource, 1},
+                    std::array<uint32_t, 3>{destination_surface, kCopyDestination, 0}}) {
+        image.memory.write32(surface + 0x00, 1, 0);
+        image.memory.write32(surface + 0x04, 8, 0);
+        image.memory.write32(surface + 0x08, 8, 0);
+        image.memory.write32(surface + 0x0C, 1, 0);
+        image.memory.write32(surface + 0x10, 1, 0);
+        image.memory.write32(surface + 0x14, 0x1A, 0);
+        image.memory.write32(surface + 0x18, aa, 0);
+        image.memory.write32(surface + 0x1C, 1, 0);
+        image.memory.write32(surface + 0x20, 0x100, 0);
+        image.memory.write32(surface + 0x24, pixels, 0);
+        image.memory.write32(surface + 0x30, 2, 0);
+        image.memory.write32(surface + 0x3C, 8, 0);
+    }
+    image.memory.write32(kCopySource, 0x11223344, 0);
+    image.memory.write32(kCopyDestination, 0x55667788, 0);
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    const auto stop = executor.run(cpu, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      image.memory.read32(kCopyDestination, 0) == 0x55667788,
+                  "GX2CopySurface skips a non-resident multisampled source");
+}
+
 void test_copy_surface_linear_special_to_micro_tiled() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -5454,6 +5498,7 @@ int main() {
     test_depth_copy_captures_temporary_descriptors();
     test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
+    test_copy_surface_msaa_source_is_skipped();
     test_copy_surface_bc1_linear_special_to_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();

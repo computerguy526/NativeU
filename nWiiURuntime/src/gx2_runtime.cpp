@@ -1281,6 +1281,20 @@ void copy_surface_values(Memory& memory, uint32_t source, uint32_t destination,
                      destination_swizzle, destination_pitch);
     }
 
+    // A multisampled surface that is not GPU-resident (the renderer copies
+    // resident ones on the GPU before reaching here) holds nothing the
+    // renderer drew: it draws AA targets single-sampled on the host. There is
+    // no meaningful guest-memory resolve/copy, so skip it instead of faulting.
+    if (source_aa != 0 || destination_aa != 0) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            std::fprintf(stderr,
+                         "GX2-COPYSURFACE skipped: multisampled guest copy "
+                         "src=%08X aa=%u dst=%08X aa=%u\n",
+                         source, source_aa, destination, destination_aa);
+        }
+        return;
+    }
     const auto supported_mode = supported_surface_mode;
     if (args[0] != 0 || args[1] != 0 || args[2] != 0 ||
         args[3] != 0 || bytes_per_element == 0 ||
