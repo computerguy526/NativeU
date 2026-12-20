@@ -16,6 +16,15 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 
 [hle_hooks]
 
+[generator]
+# Chained code flavour (wp6 2026-12-20, as Color Splash / WWHD / TPHD): guarded block-to-block tail
+# calls, per-block pc/instruction accounting, one-global lean chain guard. Used with
+# NWIIU_NATIVE_CHAIN=2 + NWIIU_BLOCK_CHAIN=1 (nativeu-fast, i.e. NWIIU_PROFILE=yoshi-fast); on the plain
+# profile the switches are off and the chained runner behaves as the plain one.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
 # Runtime environment: NWIIU_PROFILE=yoshi with NWIIU_TITLE_CONFIG=<this file>.
 # The generic rendering gates validated on the other titles (Wind Waker HD set,
 # configs/wwhd-eu-v0.toml), no title-specific rows yet.
