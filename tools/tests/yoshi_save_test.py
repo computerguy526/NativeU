@@ -89,8 +89,23 @@ class Edits(unittest.TestCase):
             self.assertEqual(c["clears"], 1)
             self.assertEqual(c["best"], Y.DEBUG_BEST)
         lo, hi = Y.rec_off(0, 0), Y.rec_off(0, Y.NCOURSES)
+        nodes = Y.slot_off(0) + Y.COURSE_FLAGS
         diff = [i for i in range(Y.FILE_SIZE) if before[i] != b[i]]
-        self.assertTrue(diff and all(lo <= i < hi for i in diff))
+        self.assertTrue(diff and all(lo <= i < hi or nodes <= i < nodes + Y.NCOURSES for i in diff))
+
+    def test_clear_all_opens_map_nodes(self):
+        b = started_file()
+        f = Y.slot_off(0) + Y.COURSE_FLAGS
+        b[f + 7] = 0x4  # a freshly opened node: the reveal flag is replaced by "seen"
+        Y.edit(b, 0, clear=True)
+        self.assertEqual(Y.dump(b)["slots"][0]["open"], Y.NCOURSES)
+        self.assertEqual(set(b[f:f + Y.NCOURSES]), {Y.COURSE_OPEN | Y.COURSE_SEEN})
+        self.assertEqual(b[f + Y.NCOURSES], 0)
+
+    def test_open_nodes_can_be_skipped(self):
+        b = started_file()
+        Y.edit(b, 0, clear=True, open_nodes=False)
+        self.assertEqual(Y.dump(b)["slots"][0]["open"], 0)
 
     def test_collectibles_make_every_course_perfect(self):
         b = started_file()
@@ -138,6 +153,10 @@ class Edits(unittest.TestCase):
         self.assertEqual(d["beads"], Y.BEADS_CAP)
         self.assertEqual([e["flags"] & 1 for e in d["events"]], [1, 1, 1])
         self.assertEqual(d["stage_label"], 244)
+        p = Y.slot_off(0) + Y.PROG
+        self.assertEqual([Y.u32(b, p + o) for o in (0x20, 0x44, 0x48)], [1, 6, 47])
+        Y.edit(b, 0, at=54)
+        self.assertEqual([Y.u32(b, p + o) for o in (0x20, 0x44, 0x48, 0x4C)], [1, 0, 54, 251])
         with self.assertRaises(Y.SaveError):
             Y.edit(b, 0, at=99)
 
@@ -166,7 +185,7 @@ class Cli(unittest.TestCase):
             open(src, "wb").write(started_file())
             rc, msg = self.run_cli("edit", src, dst, "--clear-all", "--collectibles", "--beads", "500000", "--at", "W6-3")
             self.assertEqual(rc, 0)
-            self.assertIn("55 cleared, 55 perfect", msg)
+            self.assertIn("55 open, 55 cleared, 55 perfect", msg)
             self.assertEqual(open(src, "rb").read(), bytes(started_file()))
             rc, js = self.run_cli("dump", "--brief", dst)
             d = json.loads(js)
@@ -191,7 +210,8 @@ class LocalSave(unittest.TestCase):
         Y.check(b)
         self.assertEqual(Y.dump(b)["slots"][0]["perfect"], Y.NCOURSES)
         lo, hi = Y.rec_off(0, 0), Y.rec_off(0, Y.NCOURSES)
-        self.assertTrue(all(lo <= i < hi for i in range(len(raw)) if raw[i] != b[i]))
+        nodes = Y.slot_off(0) + Y.COURSE_FLAGS
+        self.assertTrue(all(lo <= i < hi or nodes <= i < nodes + Y.NCOURSES for i in range(len(raw)) if raw[i] != b[i]))
 
 
 if __name__ == "__main__":

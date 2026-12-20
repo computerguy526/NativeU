@@ -13,7 +13,8 @@ Format (mapped from the game's own load/save code, EU v16 pj023.rpx; see WP8 in 
   slot (0x1808 bytes)
   +0x000 u64  OSTime of the last save
   +0x008 progress block (0xa0): +0x00..+0x18 seven u32 bools, +0x1c beads (cap 999999),
-         +0x4c current stage label id (StageList.bson stageLabelId), +0x50.. play-time counters
+         +0x20 resume state (0 world map of +0x44, 1 in course +0x48, 2-5 Craft Island areas, 6 world map),
+         +0x44 world, +0x48 course id, +0x4c stage label (StageList.bson stageLabelId), +0x50.. play-time counters
   +0x0a8 course table: u32 count (55 when initialised) + 60 records of 0x20 bytes
          rec +0x00 u32 course id (0..54, -1 unused)
              +0x04 u32 flags   bit0 cleared, bit1/bit2 cleared (other clear kinds), bit3 derived
@@ -26,7 +27,9 @@ Format (mapped from the game's own load/save code, EU v16 pj023.rpx; see WP8 in 
          A course counts as "perfect" when stamps == 20 bits, both 5-bit masks full and hearts >= 20.
   +0x82c Yoshi patterns (100 x {u32 id, u32 value} + 3 x 0x24 specials)
   +0xc80 info-window events {u32 count, 32 x {u32 id, u8 flags, 3 pad}}
-  +0xd84 flag block, +0x11c8, +0x15d0 course list, +0x1764, +0x1770, +0x1800 (not edited here)
+  +0xd84 flag block: +0x64 u8[55] per-course map-node flags (bit0 open, bit1 reveal seen, bit2 newly opened),
+         +0x00 u8[100] pattern flags, +0x9b u8[100], +0xff u8[32]
+  +0x11c8, +0x15d0 course list, +0x1764, +0x1770, +0x1800 (not edited here)
 
 Course ids: (world-1)*9 + (course-1) for worlds 1-6, courses 1-9 (9 = the secret course), 54 = W0 special.
 """
@@ -45,6 +48,10 @@ REC_MAX = 60
 NCOURSES = 55
 EVENTS = 0xC80
 EVENT_MAX = 32
+FLAGS = 0xD84            # flag block: +0x00 u8[100] pattern flags, +0x64 u8[55] course flags, +0x9b u8[100], +0xff u8[32]
+COURSE_FLAGS = FLAGS + 0x64
+COURSE_OPEN = 0x1        # map node open (the game's own "open" test reads bit0)
+COURSE_SEEN = 0x2        # node reveal shown (a played course carries 0x3; bit2 marks a freshly opened node)
 STAMPS_FULL = (1 << 20) - 1
 FIVE_FULL = 0x1F
 HEARTS_FULL = 20
@@ -174,6 +181,8 @@ def dump(buf):
         for i in range(min(cnt, REC_MAX)):
             c = read_course(buf, n, i)
             c.update(course_summary(c))
+            if 0 <= c["id"] < NCOURSES:
+                c["node_flags"] = buf[s + COURSE_FLAGS + c["id"]]
             courses.append(c)
         ev = []
         for i in range(min(u32(buf, s + EVENTS), EVENT_MAX)):
@@ -182,7 +191,8 @@ def dump(buf):
         out["slots"].append({
             "slot": n, "used": cnt > 0, "save_time": struct.unpack_from(">Q", buf, s)[0],
             "beads": u32(buf, s + PROG + 0x1C), "stage_label": u32(buf, s + PROG + 0x4C),
-            "course_count": cnt, "cleared": sum(1 for c in courses if c["cleared"]),
+            "course_count": cnt, "open": sum(1 for i in range(NCOURSES) if buf[s + COURSE_FLAGS + i] & COURSE_OPEN),
+            "cleared": sum(1 for c in courses if c["cleared"]),
             "perfect": sum(1 for c in courses if c["perfect"]), "courses": courses, "events": ev})
     return out
 
@@ -204,16 +214,22 @@ def ensure_courses(buf, n):
             raise SaveError("slot %d record %d has id %d (expected %d)" % (n, i, u32(buf, rec_off(n, i)), i))
 
 
-def edit(buf, slot=0, clear=False, collectibles=False, beads=None, events_seen=False, only=None, at=None):
+def edit(buf, slot=0, clear=False, collectibles=False, beads=None, events_seen=False, only=None, at=None,
+         open_nodes=None):
     """Mark courses cleared (like the game's own debug clear-all) and optionally fill every collectible."""
     check(buf)
     slot_off(slot)  # range check
-    if not (clear or collectibles or beads is not None or events_seen or at is not None):
+    if open_nodes is None:
+        open_nodes = clear or collectibles
+    if not (clear or collectibles or beads is not None or events_seen or at is not None or open_nodes):
         return buf
     ensure_courses(buf, slot)
     ids = range(NCOURSES) if only is None else sorted(set(only))
     for i in ids:
         r = rec_off(slot, i)
+        if open_nodes:
+            f = slot_off(slot) + COURSE_FLAGS + i
+            buf[f] = (buf[f] | COURSE_OPEN | COURSE_SEEN) & ~0x4 & 0xFF
         if clear or collectibles:
             put(buf, r + 4, u32(buf, r + 4) | 1)
             if u32(buf, r + 0x1C) == 0:
@@ -228,6 +244,11 @@ def edit(buf, slot=0, clear=False, collectibles=False, beads=None, events_seen=F
     if at is not None:
         if not 0 <= at < NCOURSES:
             raise SaveError("course id %d out of range" % at)
+        # resume state (read by the game's file-load scene pick): +0x20 = 1 "in a course",
+        # +0x44 world, +0x48 course id, +0x4c stage label of that course
+        put(buf, slot_off(slot) + PROG + 0x20, 1)
+        put(buf, slot_off(slot) + PROG + 0x44, 0 if at == 54 else at // 9 + 1)
+        put(buf, slot_off(slot) + PROG + 0x48, at)
         put(buf, slot_off(slot) + PROG + 0x4C, LABELS[at])
     if beads is not None:
         put(buf, slot_off(slot) + PROG + 0x1C, max(0, min(int(beads), BEADS_CAP)))
@@ -250,7 +271,7 @@ def main(argv=None):
     e.add_argument("save")
     e.add_argument("out")
     e.add_argument("--slot", type=int, default=0)
-    e.add_argument("--clear-all", action="store_true", help="mark every course cleared (unlocks all levels)")
+    e.add_argument("--clear-all", action="store_true", help="mark every course cleared and its map node open")
     e.add_argument("--collectibles", action="store_true", help="all stamps, wonder wools, flowers, full hearts")
     e.add_argument("--beads", type=int)
     e.add_argument("--events-seen", action="store_true", help="mark the saved info-window events as shown")
@@ -284,8 +305,8 @@ def main(argv=None):
     check(buf)
     open(a.out, "wb").write(buf)
     o = dump(buf)["slots"][a.slot]
-    print("slot %d: %d courses, %d cleared, %d perfect, beads %d -> %s"
-          % (a.slot, o["course_count"], o["cleared"], o["perfect"], o["beads"], a.out))
+    print("slot %d: %d courses, %d open, %d cleared, %d perfect, beads %d -> %s"
+          % (a.slot, o["course_count"], o["open"], o["cleared"], o["perfect"], o["beads"], a.out))
     return 0
 
 
