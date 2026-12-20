@@ -5097,6 +5097,42 @@ void test_init_color_buffer_regs_supports_rgba8() {
         "GX2InitColorBufferRegs derives registers for RGBA8");
 }
 
+// Multisampled 1280x720 RGBA8 2X target: registers stay per-pixel (pitch
+// 1280, 720 rows); only the image size carries the sample count.
+void test_init_color_buffer_regs_msaa_2x() {
+    auto image = make_image();
+    image.memory.map(kColorBuffer, 0x9C, {true, true, false});
+    image.imports.emplace(
+        kInitColorBufferImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2InitColorBufferRegs"});
+    image.memory.write32(kColorBuffer + 0x00, 1, 0);
+    image.memory.write32(kColorBuffer + 0x04, 1280, 0);
+    image.memory.write32(kColorBuffer + 0x08, 720, 0);
+    image.memory.write32(kColorBuffer + 0x0C, 1, 0);
+    image.memory.write32(kColorBuffer + 0x10, 1, 0);
+    image.memory.write32(kColorBuffer + 0x14, 0x1A, 0);
+    image.memory.write32(kColorBuffer + 0x18, 1, 0);
+    image.memory.write32(kColorBuffer + 0x1C, 0x80000003u, 0);
+    image.memory.write32(kColorBuffer + 0x30, 4, 0);
+    image.memory.write32(kColorBuffer + 0x34, 0xD0000, 0);
+    image.memory.write32(kColorBuffer + 0x7C, 1, 0);
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = kInitColorBufferImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kColorBuffer;
+    const auto stop = executor.run(cpu, 1);
+    test::require(
+        stop.category == StopCategory::instruction_budget &&
+            image.memory.read32(kColorBuffer + 0x88, 0) ==
+                ((1280u / 8u - 1u) | ((1280u * 720u / 64u - 1u) << 10)) &&
+            image.memory.read32(kColorBuffer + 0x8C, 0) == 0x08000468,
+        "GX2InitColorBufferRegs sizes a 2X target per pixel");
+}
+
 void test_set_color_buffer_regs_tracks_bound_target() {
     auto image = make_image();
     image.memory.map(kColorBuffer, 0x9C, {true, true, false});
@@ -5462,6 +5498,7 @@ int main() {
     test_init_color_buffer_regs_uses_selected_mip_layout();
     test_init_color_buffer_regs_writes_reached_latte_words();
     test_init_color_buffer_regs_supports_rgba8();
+    test_init_color_buffer_regs_msaa_2x();
     test_set_color_buffer_regs_tracks_bound_target();
     test_gpu_cycle_queries_return_retirable_values();
     test_wait_for_vsync_completes_host_frame_interval();

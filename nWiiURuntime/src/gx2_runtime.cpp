@@ -5945,7 +5945,9 @@ runtime.register_handler(
             case 3: slices = std::max(6u, surface.depth); break;
             default: slices = 0; break;
             }
-            if (depth_format == 0 || surface.aa != 0 || view_mip != 0 ||
+            // Multisampled targets keep per-pixel register sizes: the sample
+            // count only scales the image size (AddrLib numSamples).
+            if (depth_format == 0 || surface.aa > 3 || view_mip != 0 ||
                 num_slices == 0 || slices == 0) {
                 throw GuestFault("unsupported GX2 depth buffer layout",
                                  address, kDepthBufferSize, cpu.pc,
@@ -5961,7 +5963,7 @@ runtime.register_handler(
             }
             const uint64_t height_denominator =
                 static_cast<uint64_t>(layout->pitch) * slices *
-                bytes_per_element;
+                bytes_per_element * (1u << surface.aa);
             if (height_denominator == 0 ||
                 layout->image_size % height_denominator != 0) {
                 throw GuestFault("unsupported GX2 depth buffer layout",
@@ -6122,7 +6124,7 @@ runtime.register_handler(
             case 3: slices = std::max(6u, surface.depth); break;
             default: slices = 0; break;
             }
-            if (!format || surface.aa != 0 ||
+            if (!format || surface.aa > 3 ||
                 view_mip >= std::max(surface.mip_levels, 1u) ||
                 num_slices == 0 || slices == 0) {
                 throw GuestFault("unsupported GX2 color buffer layout",
@@ -6157,7 +6159,7 @@ runtime.register_handler(
             }
             const uint64_t height_denominator =
                 static_cast<uint64_t>(layout->pitch) * slices *
-                format->bytes_per_element;
+                format->bytes_per_element * (1u << surface.aa);
             if (height_denominator == 0 ||
                 layout->image_size % height_denominator != 0) {
                 throw GuestFault("unsupported GX2 color buffer layout",
