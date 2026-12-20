@@ -70,3 +70,9 @@ NWIIU_DL_SAMPLER_VALUE = "1"
 NWIIU_BLEND_CONSTANT = "1"
 NWIIU_DOT_MODIFIERS = "1"
 NWIIU_DL_PATCH_SHADERS = "1"
+# GX2CopyDisplayList of a GX2-recorded list (material lists copied into the
+# frame list while it records): without this every 3D mesh draw is lost.
+NWIIU_DL_COPY_REPLAY = "1"
+# Context switches restore the render-target bindings (MRT slot clears go
+# through slot 0 in the NULL context).
+NWIIU_CONTEXT_REGS = "2"
