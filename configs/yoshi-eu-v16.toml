@@ -87,7 +87,10 @@ NWIIU_DL_COPY_REPLAY = "1"
 NWIIU_CONTEXT_REGS = "2"
 
 # Play profile (wp6 2026-12-20): the shared NativeU speed sets (env_profile.h nativeu-fast /
-# nativeu-threaded) under the correctness set above (title rows listed last win). Measured on the
-# opening storybook cutscene, see docs/games/yoshi-bringup.md (wp6).
+# nativeu-threaded) under the correctness set above (title rows listed last win). wp6 2026-12-20,
+# b1 (Mac mini, 12 cores), opening storybook cutscene (swap interval 2 = 30 fps target), warm shader
+# cache, plain runner, same binary: yoshi 7.5-9.5 fps (guest main thread 77 ms/frame, GPU busy
+# 51-63 ms, 650-865 Metal command buffers/frame) -> 29.4-29.8 fps at the 30 cap (main thread
+# 7.9-9.0 ms, GPU busy 9.1-9.5 ms, 18-19 command buffers); TV frames identical (aligned dumps).
 [env_profile.yoshi-fast]
 base = "nativeu-fast, nativeu-threaded, yoshi"
