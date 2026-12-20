@@ -491,6 +491,18 @@ are limited to 128 lines (first eight voice observations, then every 1000);
 callback setup is limited to 128 lines, routes to the existing first 64 mix calls.
 It changes no playback or callback behavior and writes no audio assets.
 
+`NWIIU_AUDIO_CUSHION_MS=<ms>` (default off, max 500) keeps about that much audio
+queued in the host stream: silence is padded in front of the first put and of the
+first put after a device underrun, the playback rate is nudged by at most
++-0.5 % while the queue is above 2x / below 1/2 of the cushion, and puts past
+4x the cushion are dropped (bounded latency). Long frames (shader builds,
+loads) shorter than the cushion then play through without a gap.
+`NWIIU_AUDIO_STATS=1` (diagnostic) prints one `AUDIO-OUT` line per wall second:
+device underruns and starved ms (from the stream's get callback), queued ms
+min..max, the longest gap between puts, put/pulled ms per second, padded and
+dropped ms and the rate ratio. Pure policy in `runtime/audio_out.h`, tests in
+`audio_out_test`.
+
 `NWIIU_AUDIO_WALL_CLOCK=1` opts the native renderer into elapsed-host-time audio
 supply. Default off; `0` disables it. It primes one swap interval, retains
 fractional samples and caps catch-up after pauses at 100 ms per service call.
