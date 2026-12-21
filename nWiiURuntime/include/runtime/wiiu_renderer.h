@@ -2,6 +2,7 @@
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
+#include "runtime/dock_icon.h"
 
 #include "runtime/frame_log.h"
 #include "runtime/native_movie.h"
@@ -134,6 +135,7 @@ public:
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
+        nwii_set_dock_icon_from_env();
         window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
                                    launch_flags |
                                        // pm-mfx2 NWIIU_WINDOW_HIDPI (default on): real
