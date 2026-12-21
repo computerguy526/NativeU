@@ -11958,7 +11958,7 @@ private:
     bool present_hold_shown_{};
     // yoshitrans NWIIU_LOAD_BLOCK
     loadblock::Window load_block_{loadblock::config_from_env(
-        [](const char* k) { return NWII_CACHED_GETENV(k); })};
+        [](const char* k) { return std::getenv(k); })};
     uint64_t load_block_inline_{};
     bool load_block_logged_active_{};
     uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
