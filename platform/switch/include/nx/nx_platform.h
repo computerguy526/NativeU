@@ -48,4 +48,8 @@ struct MemoryTotals {
 };
 MemoryTotals memory_totals();
 
+// nxm4: track live operator-new blocks >= 64 KiB by call site (NWIIU_NX_ALLOCTRACK=1) and log the top sites.
+void alloc_track_enable();
+void alloc_track_dump(int top_sites);
+
 }  // namespace nwii::nx

@@ -222,6 +222,7 @@ void run_title(void*) {
 #ifdef NWIIU_NX_TRANSLATOR_STAMP
         nx::log("nxm2b: translator stamp %s (must equal the Mac cache's)", NWIIU_NX_TRANSLATOR_STAMP);
 #endif
+        if (const char* t = std::getenv("NWIIU_NX_ALLOCTRACK"); t != nullptr && t[0] == '1') nx::alloc_track_enable();
         auto swaps = [&]() -> uint64_t { return gpu ? nx_sdl_presents() : scan_display->swaps(); };
         GpuCapture capture;
 
@@ -282,6 +283,17 @@ void run_title(void*) {
                 runtime::fallback_log::dump_now();  // nxperf: NWIIU_FALLBACK_LOG, rewritten every beat (a crash keeps it)
                 m = nx::memory_totals();
                 const struct mallinfo mi = mallinfo();
+                static unsigned long long last_dump_heap = 0;
+                const auto gs = nx_sdl_gpu_stats();
+                nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
+                        (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
+                        (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,
+                        (unsigned long long)gs.host_reserved_mib, (unsigned long long)gs.host_live_mib,
+                        (unsigned long long)gs.code_reserved_mib);
+                if (static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20 >= last_dump_heap + 24) {
+                    last_dump_heap = static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20;
+                    nx::alloc_track_dump(8);
+                }
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
                         static_cast<unsigned long long>(executed), static_cast<unsigned long long>(swaps()),
                         static_cast<unsigned long long>(machine.executor().native_dispatch_count()),

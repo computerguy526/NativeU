@@ -18,6 +18,7 @@ struct EnvDefault {
 inline constexpr EnvDefault kBringupEnvDefaults[] = {
     {"NWIIU_PIPELINE_RETRY", "1"},
     {"NWIIU_NX_BUILTINS", "1"},
+    {"NWIIU_SPIRV_LEASE", "1"},  // nxm4: translation SPIR-V only while a pipeline builds (330 MiB of host heap)
 };
 
 // Get: const char*(const char* name); Set: void(const char* name, const char* value). Returns how many were set.

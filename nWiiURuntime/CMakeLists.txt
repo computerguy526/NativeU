@@ -881,6 +881,12 @@ add_test(NAME pad_script_test COMMAND pad_script_test)
 add_executable(nx_hid_map_test ../platform/switch/tests/nx_hid_map_test.cpp)
 target_include_directories(nx_hid_map_test PRIVATE ../platform/switch/include)
 add_test(NAME nx_hid_map_test COMMAND nx_hid_map_test)
+add_executable(nx_alloc_track_test ../platform/switch/tests/nx_alloc_track_test.cpp)
+target_include_directories(nx_alloc_track_test PRIVATE ../platform/switch/include)
+add_test(NAME nx_alloc_track_test COMMAND nx_alloc_track_test)
+add_executable(spirv_lease_test tests/spirv_lease_test.cpp)
+target_include_directories(spirv_lease_test PRIVATE include)
+add_test(NAME spirv_lease_test COMMAND spirv_lease_test)
 
 # nu-pad: stick -> four directions, and the lock-free pad thread / latch
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)

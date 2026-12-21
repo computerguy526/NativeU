@@ -329,16 +329,78 @@ extern "C" int mprotect(void*, size_t, int) { return 0; }
 // nxm3: a failing allocation is reported with its size (one line, before std::bad_alloc propagates), so a
 // bad_alloc in a level load says whether one huge request or the heap running dry caused it.
 #include <new>
+#include <unwind.h>
+#include "nx/alloc_track.h"
+namespace nwii::nx { void alloc_track_dump(int); }
+extern "C" int main(int, char**);
+namespace {
+constexpr std::size_t kTrackMin = std::size_t{64} << 10;
+Mutex g_track_mu;
+bool g_track_on = false;  // NWIIU_NX_ALLOCTRACK=1 (set by nx::alloc_track_enable before the title starts)
+nwii::nx::AllocTracker<16384> g_track(kTrackMin);
+int g_track_frame = 0;  // NWIIU_NX_ALLOCFRAME=n: attribute to the n-th caller up the stack (0 = operator new's caller)
+struct UnwindState { int skip; uintptr_t pc; };
+_Unwind_Reason_Code unwind_step(struct _Unwind_Context* c, void* user) {
+    auto* st = static_cast<UnwindState*>(user);
+    if (st->skip-- > 0) return _URC_NO_REASON;
+    st->pc = _Unwind_GetIP(c);
+    return _URC_END_OF_STACK;
+}
+uintptr_t unwind_caller(int frame) {
+    UnwindState st{frame, 0};
+    _Unwind_Backtrace(unwind_step, &st);
+    return st.pc;
+}
+}  // namespace
 void* operator new(std::size_t n) {
     void* p = std::malloc(n ? n : 1);
     if (p == nullptr) {
         nwii::nx::log("nxm3: operator new(%llu bytes) failed", static_cast<unsigned long long>(n));
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            nwii::nx::alloc_track_dump(12);
+        }
         throw std::bad_alloc();
+    }
+    if (g_track_on && n >= kTrackMin) {
+        mutexLock(&g_track_mu);
+        g_track.record(p, n, g_track_frame == 0 ? reinterpret_cast<uintptr_t>(__builtin_return_address(0)) : unwind_caller(g_track_frame));
+        mutexUnlock(&g_track_mu);
     }
     return p;
 }
+static void tracked_free(void* p) noexcept {
+    if (g_track_on && p != nullptr) {
+        mutexLock(&g_track_mu);
+        g_track.erase(p);
+        mutexUnlock(&g_track_mu);
+    }
+    std::free(p);
+}
+namespace nwii::nx {
+void alloc_track_enable() {
+    if (const char* f = std::getenv("NWIIU_NX_ALLOCFRAME")) g_track_frame = std::atoi(f);
+    g_track_on = true;
+}
+extern "C" char __start__;
+void alloc_track_dump(int k) {
+    if (!g_track_on) return;
+    AllocSite top[16];
+    mutexLock(&g_track_mu);
+    const size_t n = g_track.top(top, size_t(k > 16 ? 16 : k));
+    const unsigned long long live = g_track.live_bytes() >> 20;
+    const size_t cnt = g_track.live();
+    mutexUnlock(&g_track_mu);
+    log("nxm4: big allocs (>=64 KiB) live=%zu %llu MiB; top call sites (raw addresses; main=0x%llx):", cnt, live,
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&::main)));
+    for (size_t i = 0; i < n; ++i)
+        log("nxm4:   +0x%llx %llu KiB in %u allocs", static_cast<unsigned long long>(top[i].caller),
+            static_cast<unsigned long long>(top[i].bytes >> 10), top[i].count);
+}
+}  // namespace nwii::nx
 void* operator new[](std::size_t n) { return operator new(n); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { tracked_free(p); }
+void operator delete[](void* p) noexcept { tracked_free(p); }
+void operator delete(void* p, std::size_t) noexcept { tracked_free(p); }
+void operator delete[](void* p, std::size_t) noexcept { tracked_free(p); }
