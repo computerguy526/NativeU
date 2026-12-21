@@ -48,6 +48,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/compile_card.h"
 #include "runtime/load_overlay.h"
+#include "runtime/present_hold.h"
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
@@ -9060,6 +9061,11 @@ private:
         if (source.texture == nullptr && !load_view.show) {
             return;
         }
+        // yoshiseam NWIIU_PRESENT_HOLD: a swap whose draws were skipped for pending shader builds
+        // keeps the last complete frame on screen (the load card, when on, takes precedence).
+        if (present_hold_step(load_view.show)) {
+            return;
+        }
         const char* dump_dir = present_dump_directory();
         // Skip the backbuffer work before SDL can wait on an occluded Metal
         // drawable. Keep guest rendering, audio, and a visible GamePad running.
@@ -9106,6 +9112,7 @@ private:
                 fail("SDL GX2 present");
             }
         }
+        present_hold_shown_ = true;
         gamepad_display_.present_popup(drc.texture, drc.width, drc.height,
                                        drc.pixels, drc.revision);
     }
@@ -9191,6 +9198,32 @@ private:
         }
         load_was_shown_ = view.show;
         return view;
+    }
+
+    // yoshiseam NWIIU_PRESENT_HOLD: true = skip this swap's present (window keeps the previous frame).
+    bool present_hold_step(bool card_showing) {
+        if (!hold_gate_.config().enabled || !shader_async::enabled()) {
+            return false;
+        }
+        const uint64_t skipped = shader_async::queue().stats().skipped_draws;
+        const uint32_t delta = static_cast<uint32_t>(
+            std::min<uint64_t>(skipped - hold_skipped_base_, 1u << 30));
+        hold_skipped_base_ = skipped;
+        const bool was = hold_gate_.holding();
+        const bool hold = hold_gate_.step(progress::now_ms(), delta,
+                                          present_hold_shown_ && !card_showing);
+        if (hold && !was) {
+            std::fprintf(stderr, "PRESENT-HOLD on swap=%llu skipped=%u\n",
+                         static_cast<unsigned long long>(swap_count_), delta);
+        } else if (was && !hold) {
+            std::fprintf(stderr,
+                         "PRESENT-HOLD off swap=%llu episodes=%llu held=%llu expired=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(hold_gate_.episodes()),
+                         static_cast<unsigned long long>(hold_gate_.held_swaps()),
+                         static_cast<unsigned long long>(hold_gate_.expired()));
+        }
+        return hold;
     }
 
     void draw_load_card(const loadscreen::View& view) {
@@ -11869,6 +11902,11 @@ private:
         pixels = resscale::upsample_nearest(pixels.data(), in_w, in_h, 4, up);
         return nullptr;
     }
+    // yoshiseam NWIIU_PRESENT_HOLD
+    presenthold::Gate hold_gate_{presenthold::config_from_env(
+        [](const char* name) { return std::getenv(name); })};
+    uint64_t hold_skipped_base_{};
+    bool present_hold_shown_{};
     // pmload NWIIU_LOAD_OVERLAY
     loadscreen::Detector load_det_{loadscreen::config_from_env(
         [](const char* name) { return std::getenv(name); })};
