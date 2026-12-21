@@ -10,6 +10,19 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
 - Cutscene 3D renders correctly. Root causes fixed (checked draw by draw against Cemu): copied display lists
   (`NWIIU_DL_COPY_REPLAY=1`), MRT slot restore on context switch (`NWIIU_CONTEXT_REGS=2`), multi-block uniform
   fetches, and stream-out execution.
+- Particle shards fixed (2026-12-20/21): the effect sprites (Kamek's spell and sack, the zap, Kamek disappearing at
+  the end of the intro, yarn-ball hits) are instanced quad-list draws with per-instance fetches. With
+  `NWIIU_INSTANCE_FETCH=1`, `NWIIU_INSTANCING=1`, `NWIIU_VTX_RANGE=1` they de-instance on the CPU and show as glow
+  puffs and confetti like the reference video, instead of screen-wide shards. A real yarn-ball throw is not verified yet.
+- Level transition artefacts (level background missing during the page reveal) are a cold-shader effect, not a renderer
+  bug: draws skipped by `NWIIU_SHADER_ASYNC` until their pipelines are built. The cure is list coverage of every level.
+- Shader async build workers run at QoS utility (`NWIIU_SHADER_ASYNC_QOS`, default 1) so first-visit builds do not take
+  cores from the game threads; an in-game A/B of the level dips is still owed.
+- Analog stick: Yoshi reads the stick through the VPAD cross-stick emulation hold bits, which NativeU did not set. The fix
+  is the separate pad PR (computerguy526/NativeU#4, `pr/pad-nativeu`), not in this branch: functional run passed (map cursor
+  and in-level movement by stick only); the before/after control and a real-controller test are still owed.
+- New switches from the pacing/audio work: `NWIIU_HARVEST_UNPACED=1` (harvest runs only; no shipped profile sets it) and
+  the audio underrun meter / jitter cushion (`NWIIU_AUDIO_STATS`, `NWIIU_AUDIO_CUSHION_MS`, both off by default).
 - Frame dumps are written as RGB. The game's final composite has alpha near 0 over the 3D area, which made raw dumps
   look blank in viewers that honour alpha (`NWIIU_FRAME_DUMP_ALPHA=1` keeps raw alpha).
 
@@ -30,7 +43,7 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
 - The harvested list covers boot, intro, hub and the 1-1 start card only. Other worlds are not harvested.
 - The PM/WWHD/TPHD regression gates were run for the HLE changes on Color Splash only (title, movie, route 0 live,
   speed identical). WWHD and TPHD gates have not been run on this branch, so it is not ready for main.
-- The chained generator flavour for `yoshi-fast` is config only and has not been built.
+- The chained generator flavour for `yoshi-fast` has been built and run (cutscene 30.0 fps; level 1-1 mean 55 fps on a seeded 100 % save).
 - Wonder-wool counter in a synthetic save stays 0 (pattern block meaning unverified).
 - Indexed, instanced and texture-sampling stream-out draws are skipped (logged).
 
