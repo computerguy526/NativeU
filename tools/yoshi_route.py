@@ -136,6 +136,8 @@ def main():
     ap.add_argument("--hops", help="node hops after the gate walk, e.g. LEFT,UP (1-1 -> 1-2 -> 1-4)")
     ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander", "rightrun"])
     ap.add_argument("--door-every", type=int, default=0, help="rightrun: tap UP alone every N swaps (enter doors)")
+    ap.add_argument("--hop-gap", type=int, default=100,
+                    help="swaps between node hops; nucps1: 100 drops the 2nd UP of LEFT,UP,UP (lands on 1-4, not 1-7)")
     ap.add_argument("--steps-at", type=int, default=3300,
                     help="swap of the first gate move (map_steps t0); nucps1: 1400 when the map is up by ~1200")
     ap.add_argument("--steps", help="file with the map-walk + enter lines (replaces the plain A presses)")
@@ -143,7 +145,7 @@ def main():
     steps = open(a.steps).read().splitlines() if a.steps else None
     if a.gate is not None:
         gate = [(x.split(":")[0], int(x.split(":")[1])) for x in a.gate.split(",") if x]
-        steps, a.walk_from = map_steps(gate, [h for h in (a.hops or "").split(",") if h], t0=a.steps_at)
+        steps, a.walk_from = map_steps(gate, [h for h in (a.hops or "").split(",") if h], t0=a.steps_at, hop_gap=a.hop_gap)
     with open(a.out, "w") as f:
         f.write("\n".join(route(a.map_swap, a.card_swap, a.walk_from, a.end, steps=steps, style=a.style, door_every=a.door_every)) + "\n")
 
