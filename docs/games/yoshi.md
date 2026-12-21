@@ -32,7 +32,7 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
 |---|---|
 | Intro cutscene, profile `yoshi` alone | 7.5-9.5 fps, about 650-865 Metal command buffers per frame |
 | Intro cutscene, `yoshi-fast` (`nativeu-fast` + `nativeu-threaded`) | 29.4-29.8 fps (the game's own 30 fps target), 18 command buffers per frame, about 8 ms guest main thread, about 9 ms GPU per frame |
-| Shader list | 1624 pipeline records (keyed with the INSTANCE_FETCH/INSTANCING/VTX_RANGE rows, yoshi-fast; intro, 1-1 to 1-4, 2-1, 3-1, 4-1, 5-1, 6-1), 281 vertex signatures, 1 prewarm tier (246 records) |
+| Shader list | 2059 pipeline records (keyed with the INSTANCE_FETCH/INSTANCING/VTX_RANGE rows, yoshi-fast; intro, 1-1 to 1-8 partly, x-1 and x-2 of worlds 2-5, 6-1), 312 vertex signatures, 1 prewarm tier (246 records) |
 | Fresh empty cache, route to 1-1 with the list | live compiles: translate 0, pipeline 0, stalls 0; 26 async background builds (about 1,300-1,700 without the list) |
 | ctest on the earlier base | 216/216 passed |
 

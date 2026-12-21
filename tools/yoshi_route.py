@@ -11,8 +11,10 @@ Lines are NWIIU_PAD_SCRIPT format `<swap> <buttons> <frames>`.
 import argparse
 
 
-def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60, jump_every=50, hold=100, steps=None):
+def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60, jump_every=50, hold=100, steps=None,
+          style="plain"):
     out = []
+    wander = style == "wander"
     t = 200
     while t <= map_swap:
         out.append("%d A 4" % t)
@@ -23,14 +25,55 @@ def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60,
         for t in (card_swap, card_swap + 120, card_swap + 240):
             out.append("%d A 4" % t)
     t = walk_from
+    if wander:
+        return sorted(out + wander_lines(walk_from, end), key=lambda l: int(l.split()[0]))
     while t < end:
         out.append("%d RIGHT %d" % (t, hold))
         t += hold
     t = walk_from
+    if style == "flutter":
+        # wp13: Yoshi stuck on the first obstacle with plain 8-frame hops. Short hops every 60 swaps, every 3rd one
+        # a held flutter jump (A held 40 frames), a yarn throw (Y) every 130 swaps, a down+A ground pound every 400.
+        n = 0
+        while t < end:
+            out.append("%d A %d" % (t, 40 if n % 3 == 2 else 12))
+            n += 1
+            t += 60
+        t = walk_from + 30
+        while t < end:
+            out.append("%d Y 6" % t)
+            t += 130
+        t = walk_from + 200
+        while t < end:
+            out.append("%d DOWN+A 10" % t)
+            t += 400
+        return sorted(out, key=lambda l: int(l.split()[0]))
     while t < end:
         out.append("%d A 8" % t)
         t += jump_every
     return sorted(out, key=lambda l: int(l.split()[0]))
+
+
+def wander_lines(t0, end, seed=7):
+    """wp13 'wander' in-level walk: cycles of run RIGHT (150 swaps) with jumps of varied length (short hop, flutter,
+    long flutter), then a 30-swap back-off LEFT and a fresh run-up with a late long flutter, so a ledge that one jump
+    height cannot clear gets many run-ups. Deterministic (LCG)."""
+    out, t, x = [], t0, seed
+    while t < end:
+        out.append("%d RIGHT 150" % t)
+        j = t + 20
+        while j < t + 140:
+            x = (x * 1103515245 + 12345) & 0x7fffffff
+            out.append("%d A %d" % (j, (10, 25, 45, 60)[(x >> 8) % 4]))
+            j += 55
+        out.append("%d Y 6" % (t + 60))
+        t += 150
+        out.append("%d LEFT 30" % t)
+        t += 30
+        out.append("%d RIGHT 40" % t)
+        out.append("%d A 70" % (t + 38))
+        t += 110
+    return out
 
 
 def map_steps(gate, hops, t0=3300, hop_gap=100, tap=25):
@@ -67,6 +110,7 @@ def main():
     ap.add_argument("--end", type=int, default=9000)
     ap.add_argument("--gate", help="gate walk, e.g. UP:40,RIGHT:15,DOWN:10 (World 1 -> 1-1)")
     ap.add_argument("--hops", help="node hops after the gate walk, e.g. LEFT,UP (1-1 -> 1-2 -> 1-4)")
+    ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander"])
     ap.add_argument("--steps", help="file with the map-walk + enter lines (replaces the plain A presses)")
     a = ap.parse_args()
     steps = open(a.steps).read().splitlines() if a.steps else None
@@ -74,7 +118,7 @@ def main():
         gate = [(x.split(":")[0], int(x.split(":")[1])) for x in a.gate.split(",") if x]
         steps, a.walk_from = map_steps(gate, [h for h in (a.hops or "").split(",") if h])
     with open(a.out, "w") as f:
-        f.write("\n".join(route(a.map_swap, a.card_swap, a.walk_from, a.end, steps=steps)) + "\n")
+        f.write("\n".join(route(a.map_swap, a.card_swap, a.walk_from, a.end, steps=steps, style=a.style)) + "\n")
 
 
 if __name__ == "__main__":
