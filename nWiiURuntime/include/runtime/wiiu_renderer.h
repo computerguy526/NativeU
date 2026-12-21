@@ -9220,18 +9220,36 @@ private:
 
     // yoshiseam NWIIU_PRESENT_HOLD: true = skip this swap's present (window keeps the previous frame).
     bool present_hold_step(bool card_showing) {
-        if (!hold_gate_.config().enabled || !shader_async::enabled()) {
+        static const bool swap_log = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_SWAP_SKIP_LOG");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if ((!hold_gate_.config().enabled && !swap_log) || !shader_async::enabled()) {
             return false;
         }
         const uint64_t skipped = shader_async::queue().stats().skipped_draws;
         const uint32_t delta = static_cast<uint32_t>(
             std::min<uint64_t>(skipped - hold_skipped_base_, 1u << 30));
         hold_skipped_base_ = skipped;
+        if (!hold_gate_.config().enabled) {
+            // yoshitrans NWIIU_SWAP_SKIP_LOG=1: per-swap evidence with the hold off (A arm).
+            if (delta != 0) {
+                std::fprintf(stderr, "SWAPSKIP swap=%llu skipped=%u held=0 ms=%llu\n",
+                             static_cast<unsigned long long>(swap_count_), delta,
+                             static_cast<unsigned long long>(progress::now_ms()));
+            }
+            return false;
+        }
         const bool was = hold_gate_.holding();
         const bool hold = hold_gate_.step(progress::now_ms(), delta,
                                           present_hold_shown_ && !card_showing);
         const uint64_t built = shader_async::queue().stats().built;
         const uint64_t now = progress::now_ms();
+        if (swap_log && (delta != 0 || hold)) {
+            std::fprintf(stderr, "SWAPSKIP swap=%llu skipped=%u held=%d ms=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), delta, hold ? 1 : 0,
+                         static_cast<unsigned long long>(now));
+        }
         if (!hold && delta != 0) {
             hold_leaked_ += delta;  // a frame with skipped draws was presented after all
         }
