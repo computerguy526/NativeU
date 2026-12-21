@@ -76,6 +76,28 @@ def wander_lines(t0, end, seed=7):
     return out
 
 
+def tap_route(spec, end=4900, g0=3300, style="wander", boot_step=60):
+    """wp16: clean map-walk route. spec = "UP:25,RIGHT:25" (gate walk + one tap per node hop, 100 swaps apart from g0),
+    then 3 x A (course card, Solo Start) and the in-level walk. No stray card taps (map_steps adds RIGHT/UP taps that
+    move the cursor when the first A presses do not enter). The loaded course is read from NWIIU_FS_TRACE
+    `mapdata/mapNNN.gfa`, not guessed."""
+    out, t = [], 200
+    while t <= g0 - 40:
+        out.append("%d A 4" % t)
+        t += boot_step
+    t = g0
+    for tok in [x for x in spec.split(",") if x and x != "-"]:
+        d, n = (tok.split(":") + ["25"])[:2]
+        out.append("%d %s %s" % (t, d, n))
+        t += 100
+    t += 60
+    for i in range(3):
+        out.append("%d A 4" % (t + 120 * i))
+    if style == "wander":
+        out += wander_lines(t + 360 + 600, end)
+    return sorted(out, key=lambda l: int(l.split()[0]))
+
+
 def map_steps(gate, hops, t0=3300, hop_gap=100, tap=25):
     """gate: [(dir, frames)] free walk from the world gate to the first node; hops: [dir] one tap per node hop
     (a tap walks Yoshi to the neighbouring node and stops there). Then the card presses (A, A, Solo Start)."""
@@ -110,9 +132,14 @@ def main():
     ap.add_argument("--end", type=int, default=9000)
     ap.add_argument("--gate", help="gate walk, e.g. UP:40,RIGHT:15,DOWN:10 (World 1 -> 1-1)")
     ap.add_argument("--hops", help="node hops after the gate walk, e.g. LEFT,UP (1-1 -> 1-2 -> 1-4)")
+    ap.add_argument("--taps", help="wp16 clean tap route, e.g. UP:25,RIGHT:25 (gate walk + node hops); ignores --gate/--hops")
     ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander"])
     ap.add_argument("--steps", help="file with the map-walk + enter lines (replaces the plain A presses)")
     a = ap.parse_args()
+    if a.taps is not None:
+        with open(a.out, "w") as f:
+            f.write("\n".join(tap_route(a.taps, a.end, style=a.style)) + "\n")
+        return
     steps = open(a.steps).read().splitlines() if a.steps else None
     if a.gate is not None:
         gate = [(x.split(":")[0], int(x.split(":")[1])) for x in a.gate.split(",") if x]
