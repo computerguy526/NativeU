@@ -28,6 +28,7 @@ void test_parse() {
     test::require(sobatch::parse_mode(nullptr) == 0, "unset = off");
     test::require(sobatch::parse_mode("") == 0 && sobatch::parse_mode("0") == 0, "0 / empty = off");
     test::require(sobatch::parse_mode("1") == 1, "1 = on");
+    test::require(sobatch::parse_mode("2") == 2, "2 = own queue");
 }
 
 void test_ranges() {

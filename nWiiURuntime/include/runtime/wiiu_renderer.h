@@ -8118,7 +8118,7 @@ private:
         std::vector<uint32_t> out;
         bool ok = true;
         try {
-            out = gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords());
+            out = gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords(), so_batch_mode_ == 2);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "STREAM-OUT batch of %zu failed: %s\n", so_batch_.size(), e.what());
             ok = false;

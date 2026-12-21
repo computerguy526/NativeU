@@ -36,9 +36,11 @@
 
 namespace nwii::runtime::sobatch {
 
+// 0 off, 1 batch on the renderer's GPU queue, 2 batch on an own GPU queue
+// (a second SDL_GPU device: the wait no longer queues behind render work).
 inline int parse_mode(const char* v) {
     if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
-    return 1;
+    return v[0] == '2' ? 2 : 1;
 }
 
 enum Reason : uint32_t { Read, NonDraw, Idle, Cap, kReasons };
