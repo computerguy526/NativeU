@@ -19,5 +19,5 @@ M=${PM_MERGE:-$HERE/build/nWiiURuntime/nwiiu_pipeline_merge}
 count() { [ -s "$LIST" ] && "$M" info "$LIST" | sed -n 's/.*count=\([0-9]*\).*/\1/p' || echo 0; }
 BEFORE=$(count)
 export NWIIU_TITLE_CONFIG=$CFG
-PM_MERGE=$M PM_PROFILE=yoshi "$HERE/tools/pm_harvest_pipelines.sh" "$LIST" "$@" >/dev/null
+PM_MERGE=$M PM_PROFILE=${PM_PROFILE:-yoshi} "$HERE/tools/pm_harvest_pipelines.sh" "$LIST" "$@" >/dev/null
 echo "yoshi-carry: list $BEFORE -> $(count) records ($LIST)"
