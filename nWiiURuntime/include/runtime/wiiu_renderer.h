@@ -25,6 +25,8 @@
 #include "runtime/latte_rgba8.h"
 #include "runtime/draw_census.h"
 #include "runtime/frame_cost.h"
+#include "runtime/cp_prof.h"
+#include "runtime/uniform_direct.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
@@ -3458,6 +3460,26 @@ private:
         append_fetch_blocks();
         return values;
     }
+    // nucp S1 NWIIU_UNIFORM_DIRECT: the gpu_uniforms image into a reused
+    // vector with room for `tail_words` appended later (no reallocation).
+    void gpu_uniforms_direct(std::vector<uint32_t>& out,
+                             std::span<const uint32_t> registers,
+                             std::span<const Gx2UniformBlockState> blocks,
+                             std::span<const LatteUniformBlockRef> refs,
+                             std::span<const uint32_t> fetch_blocks, size_t tail_words) {
+        CostScope cost(render_timing_ ? &render_cost_.uniform_ns : nullptr);
+        unidirect::assemble(out, registers, blocks, refs, fetch_blocks, tail_words,
+                            [this](uint32_t address, std::span<uint32_t> words) {
+            if constexpr (std::endian::native == std::endian::little) {
+                if (const auto* bytes = mem_.captured_span(address, words.size_bytes())) {
+                    std::memcpy(words.data(), bytes, words.size_bytes());
+                    return;
+                }
+            }
+            for (size_t i = 0; i < words.size(); ++i)
+                words[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
+        });
+    }
 
 
     // Guest shader program bytes copied out, so a translation can run on a
@@ -4713,7 +4735,45 @@ private:
         k.word((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
         k.word((uint64_t{d.index_type} << 32) ^ d.offset);
         k.word(e.instances);
-        if (d.indexed) {
+        if (d.indexed && index_memo_mode_ != prepdraw::MemoMode::Off &&
+            prepdraw::fast_index_hash_enabled()) {
+            // nucp S1 NWIIU_PREP_INDEX_MEMO: same key words, digest memoised per swap.
+            const uint64_t isz = uint64_t{d.count} * index_size;
+            index_memo_.swap(swap_count_);
+            const prepdraw::IndexDigest* memo = index_memo_.find(d.indices, isz);
+            if (memo != nullptr && index_memo_mode_ == prepdraw::MemoMode::On) {
+                prepdraw::add_index_digest(k, static_cast<size_t>(isz), *memo);
+                cpprof::count(cpprof::IndexMemoHits);
+            } else {
+                prepdraw::IndexDigest fresh;
+                size_t fresh_size = 0;
+                const bool available = prepdraw::with_index_bytes(
+                    mem_, d.indices, isz, prep_index_view_on_, prep_draw_index_copy_,
+                    st.index_copied, [&](const uint8_t* bytes, size_t size) {
+                        fresh = prepdraw::index_digest(bytes, size);
+                        fresh_size = size;
+                    });
+                if (!available) {
+                    ++st.no_span;
+                    return false;
+                }
+                if (memo != nullptr) {
+                    const bool same = *memo == fresh;
+                    index_memo_.note_verify(same);
+                    if (!same && index_memo_.stats().mismatched <= 16) {
+                        std::fprintf(stderr,
+                                     "PREP-INDEX-MEMO-MISMATCH swap=%llu draw#=%llu addr=%08X bytes=%llu\n",
+                                     static_cast<unsigned long long>(swap_count_),
+                                     static_cast<unsigned long long>(state.draw_count), d.indices,
+                                     static_cast<unsigned long long>(isz));
+                    }
+                    if (!same) index_memo_.put(d.indices, isz, fresh);
+                } else {
+                    index_memo_.put(d.indices, isz, fresh);
+                }
+                prepdraw::add_index_digest(k, fresh_size, fresh);
+            }
+        } else if (d.indexed) {
             const bool available = prepdraw::with_index_bytes(
                 mem_, d.indices, uint64_t{d.count} * index_size, prep_index_view_on_,
                 prep_draw_index_copy_, st.index_copied,
@@ -4867,6 +4927,7 @@ private:
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_range(begin, end);
+                    index_memo_.invalidate_range(begin, end);
                 }
             },
             [&](uint32_t mode) {
@@ -4875,12 +4936,14 @@ private:
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_all();
+                    index_memo_.invalidate_all();
                 }
             },
             [&](uint32_t mode) {
                 if ((mode & 0x9u) != 0) {
                     ++prep_unbounded_invalidates_;
                 }
+                if ((mode & 0x1u) != 0) index_memo_.invalidate_all();
             });
     }
 
@@ -5131,6 +5194,7 @@ private:
 
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
         CostScope cost(render_timing_ ? &render_cost_.draw_ns : nullptr);
+        cpprof::DrawScope cp_draw;  // nucp S0 NWIIU_CP_PROF: phase marks below
         const bool color_writes = gx2_color_writes_enabled(state.cb_color_control);
         const uint32_t target_mask = color_writes ? state.cb_target_mask : 0;
         if (!color_writes && (!raster_on_ || !gpu_->depth_supported())) {
@@ -5259,6 +5323,11 @@ private:
         }
         const LatteTranslation& translated = *translated_ptr;
         if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_publish(state, translated);
+        if (cp_draw.active) {
+            cpprof::mark(cpprof::Shader);
+            if (!translated.vertex_fetch_blocks.empty() || !translated.fragment_fetch_blocks.empty())
+                cpprof::count(cpprof::FetchDraws);
+        }
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(
@@ -5312,6 +5381,10 @@ private:
             }
         }
         const bool prep_skip = prep_rec != nullptr && prep_draw_mode_ == prepdraw::Mode::Reuse;
+        if (cp_draw.active) {
+            cpprof::mark(cpprof::Prep);
+            cpprof::count(prep_skip ? cpprof::PrepReused : cpprof::LegacyGeom);
+        }
         prep_keys_.clear();
         std::vector<uint32_t> legacy_source_indices;
         drawprep::IndexRange index_range;
@@ -5349,7 +5422,11 @@ private:
             max_index = prep_rec->max_index;
             range_first = prep_rec->range_first;
         }
-        std::vector<WiiUGpu::VertexStream> streams;
+        // nucp S1 NWIIU_DRAW_SCRATCH=1: per-draw vectors are reused members.
+        std::vector<WiiUGpu::VertexStream> streams_local;
+        std::vector<WiiUGpu::VertexStream>& streams =
+            draw_scratch_on_ ? draw_scratch_.streams : streams_local;
+        streams.clear();
         // A prepared hit already checked the fetch program and owns the
         // decoded streams. Verification and instanced draws still decode.
         if (!prep_skip) streams.reserve(translated.vertex_inputs.size());
@@ -5638,7 +5715,10 @@ private:
             }
         }
 
-        std::vector<uint32_t> indices;
+        std::vector<uint32_t> indices_local;
+        std::vector<uint32_t>& indices =
+            draw_scratch_on_ ? draw_scratch_.indices : indices_local;
+        indices.clear();
         if (prep_skip) {
             // indices come from the record (indices_use below)
         } else if (range_mode) {
@@ -5711,6 +5791,7 @@ private:
                 }
             }
         }
+        cpprof::mark(cpprof::Geometry);
         const TargetKey output_key =
             target_key(color_surface(state.color_buffers[0].args[0]));
         // pmfix: this draw's depth attachment and active colour set, decided
@@ -5761,13 +5842,20 @@ private:
         } else if (visual_trace_active()) {
             ps_exports = pixel_export_mask(state);
         }
+        cpprof::mark(cpprof::Plan);
         const bool component_map = latte_rt_comp_map_enabled();
         std::array<uint32_t, kLatteRtCompMapSlots> component_maps;
         if (component_map) component_maps.fill(kLatteCompMapIdentity);
         const bool collect_tags = visual_trace_on_ && visual_trace_active();
-        std::vector<SampleTag> sample_tags;
+        std::vector<SampleTag> sample_tags_local;
+        std::vector<SampleTag>& sample_tags =
+            draw_scratch_on_ ? draw_scratch_.sample_tags : sample_tags_local;
+        sample_tags.clear();
         if (collect_tags) sample_tags.reserve(translated.ps_sampler_slots.size());
-        std::vector<WiiUGpu::Texture> vertex_sampled;
+        std::vector<WiiUGpu::Texture> vertex_sampled_local;
+        std::vector<WiiUGpu::Texture>& vertex_sampled =
+            draw_scratch_on_ ? draw_scratch_.vertex_sampled : vertex_sampled_local;
+        vertex_sampled.clear();
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
             if (slot >= state.vertex_texture_addresses.size()) {
@@ -5794,7 +5882,10 @@ private:
                 return fallback(error.what());
             }
         }
-        std::vector<WiiUGpu::Texture> sampled;
+        std::vector<WiiUGpu::Texture> sampled_local;
+        std::vector<WiiUGpu::Texture>& sampled =
+            draw_scratch_on_ ? draw_scratch_.sampled : sampled_local;
+        sampled.clear();
         sampled.reserve(translated.ps_sampler_slots.size());
         for (const uint32_t slot : translated.ps_sampler_slots) {
             if (slot >= state.pixel_texture_addresses.size()) {
@@ -5874,21 +5965,57 @@ private:
                     pixels[0], pixels[1], pixels[2], pixels[3]);
             }
         }
-        std::vector<uint32_t> vertex_uniforms;
-        std::vector<uint32_t> pixel_uniforms;
+        if (cp_draw.active) {
+            cpprof::mark(cpprof::Textures);
+            cpprof::count(cpprof::SampledSlots, vertex_sampled.size() + sampled.size());
+        }
+        std::vector<uint32_t> vertex_uniforms_local;
+        std::vector<uint32_t> pixel_uniforms_local;
+        // nucp S1 NWIIU_UNIFORM_DIRECT: =1 draws from the reused images, =verify
+        // builds both, counts differences and draws from the legacy ones.
+        const bool uni_direct = uniform_direct_mode_ == unidirect::Mode::On;
+        std::vector<uint32_t>& vertex_uniforms = uni_direct ? uni_scratch_vs_ : vertex_uniforms_local;
+        std::vector<uint32_t>& pixel_uniforms = uni_direct ? uni_scratch_ps_ : pixel_uniforms_local;
         try {
-            vertex_uniforms =
-                gpu_uniforms(state.uniforms.vertex(),
-                             state.vertex_uniform_blocks,
-                             translated.vertex_uniform_blocks,
-                             translated.vertex_fetch_blocks);
-            pixel_uniforms =
-                gpu_uniforms(state.uniforms.pixel(),
-                             state.pixel_uniform_blocks,
-                             translated.fragment_uniform_blocks,
-                             translated.fragment_fetch_blocks,
-                             (latte_alpha_test_enabled() ? 4u : 0u) +
-                                 (component_map ? kLatteRtCompMapSlots : 0u));
+            if (uniform_direct_mode_ != unidirect::Mode::On) {
+                vertex_uniforms_local =
+                    gpu_uniforms(state.uniforms.vertex(),
+                                 state.vertex_uniform_blocks,
+                                 translated.vertex_uniform_blocks,
+                                 translated.vertex_fetch_blocks);
+                pixel_uniforms_local =
+                    gpu_uniforms(state.uniforms.pixel(),
+                                 state.pixel_uniform_blocks,
+                                 translated.fragment_uniform_blocks,
+                                 translated.fragment_fetch_blocks,
+                                 (latte_alpha_test_enabled() ? 4u : 0u) +
+                                     (component_map ? kLatteRtCompMapSlots : 0u));
+            }
+            if (uniform_direct_mode_ != unidirect::Mode::Off) {
+                gpu_uniforms_direct(uni_scratch_vs_, state.uniforms.vertex(),
+                                    state.vertex_uniform_blocks,
+                                    translated.vertex_uniform_blocks,
+                                    translated.vertex_fetch_blocks, 4u);
+                gpu_uniforms_direct(uni_scratch_ps_, state.uniforms.pixel(),
+                                    state.pixel_uniform_blocks,
+                                    translated.fragment_uniform_blocks,
+                                    translated.fragment_fetch_blocks,
+                                    4u + kLatteRtCompMapSlots + kLatteShadowSlots);
+                if (uniform_direct_mode_ == unidirect::Mode::Verify) {
+                    ++uni_verify_draws_;
+                    if (uni_scratch_vs_ != vertex_uniforms_local ||
+                        uni_scratch_ps_ != pixel_uniforms_local) {
+                        if (++uni_verify_bad_ <= 16) {
+                            std::fprintf(stderr,
+                                         "UNIFORM-DIRECT-MISMATCH swap=%llu draw#=%llu vs=%zu/%zu ps=%zu/%zu\n",
+                                         static_cast<unsigned long long>(swap_count_),
+                                         static_cast<unsigned long long>(state.draw_count),
+                                         uni_scratch_vs_.size(), vertex_uniforms_local.size(),
+                                         uni_scratch_ps_.size(), pixel_uniforms_local.size());
+                        }
+                    }
+                }
+            }
         } catch (const std::exception& error) {
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
@@ -6053,6 +6180,7 @@ private:
             }
             std::fputc('\n', stderr);
         }
+        cpprof::mark(cpprof::Uniforms);
         if (!pending_clears_.contains(software_target)) resolve_rgba8_view(output_key);
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
@@ -6071,7 +6199,10 @@ private:
             pending_clears_.erase(clear);
         }
         // pmfmt: extra colour targets (MRT) and per-slot GX2 samplers.
-        std::vector<WiiUGpu::Texture> mrt_targets;
+        std::vector<WiiUGpu::Texture> mrt_targets_local;
+        std::vector<WiiUGpu::Texture>& mrt_targets =
+            draw_scratch_on_ ? draw_scratch_.mrt_targets : mrt_targets_local;
+        mrt_targets.clear();
         if (rt_formats_on_ && mrt_active_on_) {
             // SDL limits the pass to its smallest attachment. Preserve slot
             // indices with distinct, output-sized targets for masked holes.
@@ -6117,7 +6248,11 @@ private:
                 }
             }
         }
-        std::vector<SDL_GPUSampler*> ps_samplers;
+        cpprof::mark(cpprof::Targets);
+        std::vector<SDL_GPUSampler*> ps_samplers_local;
+        std::vector<SDL_GPUSampler*>& ps_samplers =
+            draw_scratch_on_ ? draw_scratch_.ps_samplers : ps_samplers_local;
+        ps_samplers.clear();
         // Keep the sampler word in draw data. A display list can bind the
         // same shader with different depth comparisons or filter modes.
         static const bool filtered_shadow = latte_sample_c_filtered();
@@ -6159,6 +6294,10 @@ private:
                 }
                 ps_samplers.push_back(sampler);
             }
+        }
+        if (cp_draw.active) {
+            cpprof::mark(cpprof::Samplers);
+            cpprof::count(cpprof::SamplerSlots, ps_samplers.size());
         }
         const WiiUGpu::DrawExtras extras{mrt_targets, ps_samplers, state.last_draw.base_instance};
         // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
@@ -6610,6 +6749,7 @@ private:
             std::tuple{static_cast<uint32_t>(current_shader_hash_),
                        static_cast<uint32_t>(current_shader_hash_ >> 32),
                        blend_word};
+        cpprof::mark(cpprof::Raster);
         TargetDumpGroup dump_group;
         const bool dumping =
             target_dump_begin(state, pass_output, mrt_targets, raster, dump_group);
@@ -8774,7 +8914,28 @@ private:
                              prepdraw::stats_line(swap_count_, prep_draw_.stats(),
                                                   prep_draw_.size()).c_str());
                 prep_draw_.stats() = {};
+                if (index_memo_mode_ != prepdraw::MemoMode::Off) {
+                    auto& ms = index_memo_.stats();
+                    framelog::print("PREP-INDEX-MEMO swap=%llu mode=%s hits=%llu misses=%llu drops=%llu "
+                                    "verified=%llu mismatched=%llu entries=%zu\n",
+                                    static_cast<unsigned long long>(swap_count_),
+                                    index_memo_mode_ == prepdraw::MemoMode::Verify ? "verify" : "1",
+                                    (unsigned long long)ms.hits, (unsigned long long)ms.misses,
+                                    (unsigned long long)ms.drops, (unsigned long long)ms.verified,
+                                    (unsigned long long)ms.mismatched, index_memo_.size());
+                    ms = {};
+                }
             }
+        }
+        if (swap_count_ % 150 == 0 && uniform_direct_mode_ != unidirect::Mode::Off && gpu_) {
+            const auto u = gpu_->uniform_direct_stats();
+            framelog::print("UNIFORM-DIRECT swap=%llu mode=%s stage_dedup=%llu push_skipped=%llu "
+                            "verify_draws=%llu verify_bad=%llu\n",
+                            static_cast<unsigned long long>(swap_count_),
+                            uniform_direct_mode_ == unidirect::Mode::Verify ? "verify" : "1",
+                            (unsigned long long)u.dedup, (unsigned long long)u.skipped,
+                            (unsigned long long)uni_verify_draws_, (unsigned long long)uni_verify_bad_);
+            uni_verify_draws_ = uni_verify_bad_ = 0;
         }
         flightrec::note_swap(state.draw_count);
         // Group both readbacks, but never display mismatched swaps. Resolve
@@ -9344,6 +9505,11 @@ private:
                                                 sync_experiment == CaptureExperiment::resident_geometry));
         CostScope event_cost(render_timing_ && event != Gx2Event::swap_scan_buffers
             ? &render_cost_.events[static_cast<size_t>(event)] : nullptr);
+        cpprof::EventScope cp_event(
+            event == Gx2Event::draw ? cpprof::EvDraw
+            : event == Gx2Event::swap_scan_buffers ? cpprof::EvSwap
+            : event == Gx2Event::clear_color || event == Gx2Event::clear_depth_stencil ? cpprof::EvClear
+            : event == Gx2Event::copy_scan_buffer ? cpprof::EvCopy : cpprof::EvOther);
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
@@ -9404,6 +9570,10 @@ private:
                     render_cost_ = {};
                 }
                 fps_tick(state.swap_count);
+                if (cpprof::on()) {
+                    if (const auto line = cpprof::prof().swap(state.swap_count); !line.empty())
+                        framelog::print("%s\n", line.c_str());
+                }
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
                     report_live_caches();
@@ -10849,6 +11019,11 @@ private:
                         swap = command->event == Gx2Event::swap_scan_buffers;
                         current_live_ = command;
                         mem_.overlay(&view);
+                        if (cpprof::on()) {
+                            cpprof::prof().event(cpprof::EvIntake, static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start).count()));
+                        }
                         execute(command->event, command->state, nullptr);
                         mem_.overlay(nullptr);
                         current_live_ = nullptr;
@@ -11831,6 +12006,27 @@ private:
         return static_cast<size_t>(mb == 0 ? 64 : mb) << 20;
     }()};
     std::vector<uint8_t> prep_draw_index_copy_;
+    // nucp S1 NWIIU_PREP_INDEX_MEMO=1|verify: index digest once per swap.
+    prepdraw::MemoMode index_memo_mode_{
+        prepdraw::parse_memo_mode(NWII_CACHED_GETENV("NWIIU_PREP_INDEX_MEMO"))};
+    prepdraw::IndexMemo index_memo_;
+    // nucp S1 NWIIU_UNIFORM_DIRECT=1|verify: reused per-stage uniform images.
+    unidirect::Mode uniform_direct_mode_{
+        unidirect::parse_mode(NWII_CACHED_GETENV("NWIIU_UNIFORM_DIRECT"))};
+    std::vector<uint32_t> uni_scratch_vs_, uni_scratch_ps_;
+    uint64_t uni_verify_draws_{}, uni_verify_bad_{};
+    // nucp S1 NWIIU_DRAW_SCRATCH=1: gpu_draw's per-draw vectors reused.
+    bool draw_scratch_on_{[] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_DRAW_SCRATCH");
+        return v != nullptr && v[0] == '1';
+    }()};
+    struct DrawScratch {
+        std::vector<WiiUGpu::VertexStream> streams;
+        std::vector<uint32_t> indices;
+        std::vector<SampleTag> sample_tags;
+        std::vector<WiiUGpu::Texture> vertex_sampled, sampled, mrt_targets;
+        std::vector<SDL_GPUSampler*> ps_samplers;
+    } draw_scratch_;
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
     bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||
