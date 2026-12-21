@@ -4,7 +4,7 @@
 #include <fstream>
 #include <memory>
 #if defined(NWIIU_PLATFORM_SWITCH)
-#include <switch/crypto/sha256.h>
+#include <switch.h>  // C linkage for libnx's sha256*
 #else
 #include <openssl/evp.h>
 #endif

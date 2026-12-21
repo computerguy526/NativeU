@@ -33,7 +33,9 @@ namespace {
 using namespace nwii;
 using Clock = std::chrono::steady_clock;
 
-constexpr const char* kRoot = "sdmc:/switch/nxport-yoshi";
+// POSIX-style absolute paths: libnx resolves "/..." on the default device (sdmc), and std::filesystem
+// treats them as absolute (a "sdmc:/" prefix would read as a relative first component).
+constexpr const char* kRoot = "/switch/nxport-yoshi";
 
 // Receives GX2 events on the guest thread; presents every swap of the TV scan buffer.
 class NxRenderer {
@@ -154,7 +156,7 @@ int main(int, char**) {
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
     nx::log_open("sdmc:/nxport/yoshi_log.txt");
-    const int env = nx::load_env_file("sdmc:/switch/nxport-yoshi/env.txt");
+    const int env = nx::load_env_file("/switch/nxport-yoshi/env.txt");
     const auto m = nx::memory_totals();
     nx::log("nxm1: NativeU on Horizon, build " __DATE__ " " __TIME__ "; env lines=%d; mem total=%llu MiB used=%llu MiB "
             "alias=%llu MiB sysres=%llu KiB",
