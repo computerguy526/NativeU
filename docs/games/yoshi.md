@@ -18,9 +18,10 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
   bug: draws skipped by `NWIIU_SHADER_ASYNC` until their pipelines are built. The cure is list coverage of every level.
 - Shader async build workers run at QoS utility (`NWIIU_SHADER_ASYNC_QOS`, default 1) so first-visit builds do not take
   cores from the game threads; an in-game A/B of the level dips is still owed.
-- Analog stick: Yoshi reads the stick through the VPAD cross-stick emulation hold bits, which NativeU did not set. The fix
-  is the separate pad PR (computerguy526/NativeU#4, `pr/pad-nativeu`), not in this branch: functional run passed (map cursor
-  and in-level movement by stick only); the before/after control and a real-controller test are still owed.
+- Analog stick: Yoshi reads the stick through the VPAD cross-stick emulation hold bits. The stick now drives Yoshi (map
+  cursor and in-level movement) through NativeU's VPAD stick emulation (pad PR computerguy526/NativeU#4, merged into this
+  branch); the control run passed. A real-controller test and the PM smoke run are still pending.
+- Vsync grace at swap interval 1: a 4 ms grace in the yoshi profile (1-1 p95 24.5 -> 20.7 ms, world map stays 30 fps).
 - New switches from the pacing/audio work: `NWIIU_HARVEST_UNPACED=1` (harvest runs only; no shipped profile sets it) and
   the audio underrun meter / jitter cushion (`NWIIU_AUDIO_STATS`, `NWIIU_AUDIO_CUSHION_MS`, both off by default).
 - Frame dumps are written as RGB. The game's final composite has alpha near 0 over the 3D area, which made raw dumps
