@@ -7,7 +7,7 @@
 # Env (required): APP=<Yoshi.app>  CFG=<yoshi-eu-v16.toml>  SAVE=<master savedata.dat>  LOCK=<lock file>
 #   laptop: LOCK=$REPO/work/LAPTOP_LOCK (take it properly: owner=..., purpose, time, <= 6 min; this script refuses if held)
 #   b1:     LOCK=$HOME/wiiu/LOCK
-# Optional: OUT=<dir> (default ./yprof/TAG)  SECS=90 (run length)  SAMPLE_AT=60  END_SWAP=11000  CACHE=<shader cache dir>
+# Optional: ROUTE_ARGS="--map-swap N --gate .. --hops .. --steps-at N" (map walk into the course), OUT=<dir> (default ./yprof/TAG)  SECS=90 (run length)  SAMPLE_AT=60  END_SWAP=11000  CACHE=<shader cache dir>
 set -u
 COURSE=$1; TAG=$2; shift 2
 T=$(cd "$(dirname "$0")" && pwd); OUT=${OUT:-$PWD/yprof/$TAG}; SECS=${SECS:-90}; SAMPLE_AT=${SAMPLE_AT:-60}
@@ -17,7 +17,7 @@ if [ -e "$LOCK" ] && ! head -c4 "$LOCK" | grep -q '^free'; then echo "LOCK held:
 [ -e "$OUT" ] && { echo "exists: $OUT"; exit 2; }
 mkdir -p "$OUT/home/saves/slot-255"
 python3 "$T/yoshi_save.py" edit "$SAVE" "$OUT/home/saves/slot-255/savedata.dat" --at "$COURSE" >/dev/null || exit 4
-python3 "$T/yoshi_route.py" "$OUT/pad.txt" --style rightrun --end ${END_SWAP:-11000} || exit 4
+python3 "$T/yoshi_route.py" "$OUT/pad.txt" --style rightrun --end ${END_SWAP:-11000} ${ROUTE_ARGS:-} || exit 4
 echo "owner=${OWNER:-yoshi_profile} purpose=\"AUTOMATED TEST\" $TAG $COURSE ${SECS}s since=$(date +%H:%M)" > "$LOCK"
 trap 'echo "free (yoshi_profile $TAG done $(date +%H:%M))" > "$LOCK"; [ "${LOCK##*/}" = LOCK ] && rm -f "$LOCK"' EXIT
 export NWIIU_USER_DIR=$OUT/home NWIIU_MUTE=1 NWIIU_RUMBLE=0 NWIIU_HAPTICS=0 NWIIU_TITLE_FPS=1 SDL_AUDIO_DRIVER=dummy
