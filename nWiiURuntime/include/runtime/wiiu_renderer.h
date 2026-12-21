@@ -7891,7 +7891,10 @@ private:
         }();
         return swap >= range.first && swap <= range.second;
     }
-    void run_stream_out(const Gx2State& state) {
+    // Returns true when the stream-out ran or was queued. hoisting (yoshidraw
+    // NWIIU_SO_HOIST): return false instead of flushing when its inputs read a
+    // pending record, so the look-ahead stops there.
+    bool run_stream_out(const Gx2State& state, bool hoisting = false) {
         static const bool on = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT");
             return v == nullptr || v[0] != '0';
@@ -7909,12 +7912,12 @@ private:
         };
         if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) {
             skip("off-or-no-fetch-shader");
-            return;
+            return false;
         }
-        if (state.last_draw.indexed) { skip("indexed"); note_stream_out("indexed-draw-unsupported", state); return; }
-        if (state.last_draw.instances > 1) { skip("instanced"); note_stream_out("instanced-draw-unsupported", state); return; }
+        if (state.last_draw.indexed) { skip("indexed"); note_stream_out("indexed-draw-unsupported", state); return false; }
+        if (state.last_draw.instances > 1) { skip("instanced"); note_stream_out("instanced-draw-unsupported", state); return false; }
         const uint32_t vertices = so.draw_vertices;
-        if (vertices == 0) { skip("no-room-or-vertices"); return; }
+        if (vertices == 0) { skip("no-room-or-vertices"); return false; }
         const auto owned = read_shader_input(state);
         uint64_t key = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
         key = so_fnv(owned.fs.data(), owned.fs.size(), key);
@@ -7951,7 +7954,28 @@ private:
             it = so_kernels_.emplace(key, std::move(k)).first;
         }
         const StreamOutKernel& k = it->second;
-        if (!k.error.empty()) { skip("kernel-error"); return; }
+        if (!k.error.empty()) { skip("kernel-error"); return false; }
+        if (!so_batch_.empty()) {
+            // yoshidraw: only the buffers and blocks this kernel really reads
+            // (stale attribute bindings of the yarn draws point at the records).
+            bool dep = false;
+            for (const auto& in : k.inputs) {
+                if (in.buffer >= state.attribute_buffers.size()) continue;
+                const auto& ab = state.attribute_buffers[in.buffer];
+                dep = dep || (ab.valid && so_batch_.overlaps(ab.address, ab.size));
+            }
+            const auto block_dep = [&](uint32_t block) {
+                if (block >= state.vertex_uniform_blocks.size()) return false;
+                const auto& ub = state.vertex_uniform_blocks[block];
+                return ub.valid && so_batch_.overlaps(ub.address, ub.size);
+            };
+            for (const auto& ref : k.program.uniform_blocks) dep = dep || block_dep(ref.block);
+            for (const uint32_t fb : k.program.fetch_blocks) dep = dep || block_dep(fb);
+            if (dep) {
+                if (hoisting) return false;
+                so_flush(sobatch::Read);
+            }
+        }
         // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
         const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
         const uint32_t first = state.last_draw.offset;
@@ -7959,7 +7983,7 @@ private:
         std::vector<uint8_t> decoded;
         for (uint32_t slot = 0; slot < slots; ++slot) {
             const auto& in = k.inputs[slot];
-            if (in.buffer >= state.attribute_buffers.size()) return;
+            if (in.buffer >= state.attribute_buffers.size()) return false;
             const auto& source = state.attribute_buffers[in.buffer];
             if (!source.valid) continue;  // zero, like an unbound input
             const uint32_t pitch = drawprep::stream_pitch(in.data_format);
@@ -7982,7 +8006,7 @@ private:
         } catch (const std::exception& e) {
             skip("uniforms-failed");
             note_stream_out("uniforms-failed", state);
-            return;
+            return false;
         }
         std::array<uint32_t, 12> params{vertices, slots, first, 0};
         uint32_t out_dwords = 0;
@@ -8012,7 +8036,7 @@ private:
                 job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b]};
             }
             so_batch_.add(std::move(job));
-            return;
+            return true;
         }
         std::vector<uint32_t> out;
         try {
@@ -8026,7 +8050,7 @@ private:
                          state.vertex_shader_address, e.what());
             so_kernels_[key].error = e.what();
             skip("run-failed");
-            return;
+            return false;
         }
         cpprof::count(cpprof::SoDraws);
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
@@ -8105,6 +8129,7 @@ private:
                 std::fprintf(stderr, " %08X", out[i]);
             std::fputc('\n', stderr);
         }
+        return true;
     }
 
     // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
@@ -8158,13 +8183,14 @@ private:
             if (ticket <= next) continue;  // queued by an earlier hoist
             const auto& st = c->state;
             if (st.stream_out.draw_mask == 0) continue;
-            if (!st.color_buffers[0].valid || so_batch_.reads_pending(st)) break;
+            if (!st.color_buffers[0].valid) break;
             const rthread::SnapView v(c->snaps.data(), c->snaps.size(), base, &so_hoist_sorted_);
             const auto* saved_live = current_live_;
             current_live_ = c;
             mem_.overlay(&v);
+            bool queued = false;
             try {
-                run_stream_out(st);
+                queued = run_stream_out(st, true);
             } catch (...) {
                 mem_.overlay(current_view_);
                 current_live_ = saved_live;
@@ -8172,6 +8198,7 @@ private:
             }
             mem_.overlay(current_view_);
             current_live_ = saved_live;
+            if (!queued) break;
             so_hoisted_.push_back(ticket);
             next = ticket;
             ++so_stats_.hoisted;
@@ -8205,9 +8232,10 @@ private:
             so_hoisted_.pop_front();
             so_hoisted = true;  // yoshidraw NWIIU_SO_HOIST: its stream-out already queued
         }
-        // A hoisted stream-out draw of a primitive the GPU path skips reads nothing.
-        const bool reads = !(so_hoisted && !drawprep::triangle_expandable(state.last_draw.mode) &&
-                             !draws_lines(state.last_draw.mode));
+        // A primitive the GPU path skips (stream-out point lists) reads nothing
+        // here; a stream-out draw's own inputs are checked in run_stream_out.
+        const bool reads = drawprep::triangle_expandable(state.last_draw.mode) ||
+                           draws_lines(state.last_draw.mode);
         if (reads && !so_batch_.empty() && so_batch_.reads_pending(state)) so_flush(sobatch::Read);
         if (state.stream_out.draw_mask != 0 && !so_hoisted) {
             run_stream_out(state);
