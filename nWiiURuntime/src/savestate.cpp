@@ -169,6 +169,37 @@ void memory_state_io(GuestMemory& memory, state::Archive& ar) {
 
 // ---- Machine -------------------------------------------------------------
 
+std::string Machine::guest_layout() const {
+    // FNV-style 64-bit word hash over every executable mapping's address,
+    // size and (touched) page bytes, plus the entry point.
+    uint64_t h = 0xcbf29ce484222325ull ^ image_.entry_point;
+    const auto mix = [&](uint64_t v) {
+        h = (h ^ v) * 0x100000001b3ull;
+        h ^= h >> 29;
+    };
+    const auto page_c = stolen(PageConstTag{});
+    const auto& memory = image_.memory;
+    const auto list = mappings_of(image_.memory);
+    uint64_t pages = 0;
+    for (const auto& m : list) {
+        if (!m.permissions.executable) continue;
+        mix(m.address);
+        mix(m.size);
+        for (uint64_t a = m.address; a < uint64_t{m.address} + m.size; a += 0x1000) {
+            const uint8_t* b = (memory.*page_c)(static_cast<uint32_t>(a));
+            if (b == nullptr) continue;
+            ++pages;
+            uint64_t w[512];
+            std::memcpy(w, b, sizeof w);
+            for (uint64_t v : w) mix(v);
+        }
+    }
+    mix(pages);
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
 std::optional<std::string> Machine::state_refusal() const {
     if (host_thread_count_ != 0)
         return "host-thread scheduler (NWIIU_HOST_THREADS) is not supported";
@@ -320,6 +351,7 @@ std::vector<std::pair<std::string, std::string>> nwiiu_env() {
 void header_io(state::Archive& ar, Header& h) {
     ar.fields(h.version, h.build_id, h.title_id, h.swap, h.created, h.note, h.env,
               h.payload_bytes);
+    if (h.version >= 2) ar.fields(h.title, h.layout);
 }
 
 std::vector<uint8_t> read_all(const std::filesystem::path& path) {
@@ -407,7 +439,7 @@ std::vector<uint8_t> encode(const Header& header_in, const std::vector<uint8_t>&
     const auto put32 = [&](uint32_t v) {
         for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
     };
-    put32(kFormatVersion);
+    put32(header.version);
     put32(static_cast<uint32_t>(h.buffer().size()));
     out.insert(out.end(), h.buffer().begin(), h.buffer().end());
     const size_t bound = ZSTD_compressBound(payload.size());
@@ -435,7 +467,7 @@ std::pair<Header, size_t> parse_header(const std::vector<uint8_t>& file) {
         return v;
     };
     const uint32_t version = get32(8);
-    if (version != kFormatVersion)
+    if (version < 1 || version > kFormatVersion)
         throw state::StateError("save state format v" + std::to_string(version) +
                                 ", this build reads v" + std::to_string(kFormatVersion));
     const uint32_t len = get32(12);
@@ -459,11 +491,30 @@ std::pair<Header, std::vector<uint8_t>> decode(const std::vector<uint8_t>& file)
     return {std::move(header), std::move(payload)};
 }
 
-std::optional<std::string> refusal(const Header& header, const std::string& my_build) {
-    if (header.build_id != my_build)
-        return "state was saved by build " + header.build_id + ", this build is " + my_build +
-               " (a state only loads into the runner that wrote it)";
+std::optional<std::string> refusal(const Header& header, const Identity& mine) {
+    if (header.version >= 2 && !header.layout.empty() && !mine.layout.empty()) {
+        if (header.layout != mine.layout)
+            return "state is for a different game binary/version (guest layout " + header.layout +
+                   ", this build's is " + mine.layout + ")";
+        return std::nullopt;  // same guest code: any host build can load it
+    }
+    if (header.build_id != mine.build_id)
+        return "state was saved by build " + header.build_id + ", this build is " +
+               mine.build_id + " (format v" + std::to_string(header.version) +
+               " carries no guest layout key; it only loads into the runner that wrote it)";
     return std::nullopt;
+}
+
+namespace {
+std::string g_layout_override;
+}
+void set_layout_for_tests(std::string layout) { g_layout_override = std::move(layout); }
+
+Identity identity(Machine& machine) {
+    static std::string cached;
+    if (!g_layout_override.empty()) return {build_id(), g_layout_override == "-" ? "" : g_layout_override};
+    if (cached.empty()) cached = machine.guest_layout();
+    return {build_id(), cached};
 }
 
 std::vector<uint8_t> capture(Machine& machine) {
@@ -510,6 +561,8 @@ std::filesystem::path save_file(Machine& machine, const std::filesystem::path& d
     const auto t0 = std::chrono::steady_clock::now();
     Header header;
     header.build_id = build_id();
+    header.title = title_name();
+    header.layout = identity(machine).layout;
     header.swap = machine.cafe_runtime().gx2().state().swap_count;
     header.created = now_text("%Y-%m-%d %H:%M:%S");
     header.note = note;
@@ -557,7 +610,10 @@ std::filesystem::path save_file(Machine& machine, const std::filesystem::path& d
 void load_file(Machine& machine, const std::filesystem::path& path) {
     const auto t0 = std::chrono::steady_clock::now();
     auto [header, payload] = decode(read_all(path));
-    if (auto why = refusal(header, build_id())) throw state::StateError(*why);
+    if (auto why = refusal(header, identity(machine))) throw state::StateError(*why);
+    if (header.build_id != build_id())
+        std::fprintf(stderr, "STATE cross-build load: saved by %s, running %s (guest layout %s)\n",
+                     header.build_id.c_str(), build_id().c_str(), header.layout.c_str());
     const auto mine = nwiiu_env();
     for (const auto& [k, v] : header.env) {
         const auto it = std::find_if(mine.begin(), mine.end(),
@@ -636,6 +692,7 @@ void parse_save_at() {
 
 void at_run_boundary(Machine& machine) {
     parse_save_at();
+    (void)identity(machine);  // layout key from the boot image, before guest code runs
     if (!g_boot_load_done) {
         g_boot_load_done = true;
         if (const char* load = env("NWIIU_STATE_LOAD")) {
@@ -671,7 +728,7 @@ void at_run_boundary(Machine& machine) {
                         static_cast<std::streamsize>(head.size()));
                 head.resize(static_cast<size_t>(in.gcount()));
                 const auto header = decode_header(head);
-                if (auto why = refusal(header, build_id())) {
+                if (auto why = refusal(header, identity(machine))) {
                     set_status("LOAD-REFUSED " + *why);
                 } else {
                     flush_writes();

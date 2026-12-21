@@ -160,6 +160,8 @@ public:
     // reads; loading ends with the host-side fix-ups (thread index, clocks).
     std::optional<std::string> state_refusal() const;
     void state_io(state::Archive& ar);
+    // Hash of the executable guest mappings + entry point (savestate.h layout key).
+    std::string guest_layout() const;
 
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };

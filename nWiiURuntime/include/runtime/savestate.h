@@ -43,17 +43,30 @@ void state_io(state::Archive& ar, CPUContext& cpu);
 namespace nwii::runtime::savestate {
 
 inline constexpr char kMagic[8] = {'N', 'W', 'U', 'S', 'T', 'A', 'T', '1'};
-inline constexpr uint32_t kFormatVersion = 1;
+// v2 adds title + layout (cross-build loading). v1 states still read; they
+// load only into the build that wrote them (build_id).
+inline constexpr uint32_t kFormatVersion = 2;
 
 struct Header {
     uint32_t version{kFormatVersion};
-    std::string build_id;
+    std::string build_id;  // writing runner (informational for v2)
     uint64_t title_id{};
     uint64_t swap{};
     std::string created;  // local time, YYYY-MM-DD HH:MM:SS
     std::string note;
     std::vector<std::pair<std::string, std::string>> env;  // NWIIU_* at save time
     uint64_t payload_bytes{};
+    // v2: title config name (informational) and the guest code layout key: a
+    // hash of the game's executable mappings as the boot image holds them.
+    // Host-only changes (renderer, HLE, pacing) leave it unchanged.
+    std::string title;
+    std::string layout;
+};
+
+// What a state must match to load here.
+struct Identity {
+    std::string build_id;
+    std::string layout;
 };
 
 // Identity of the running executable: Mach-O LC_UUID on Apple, else
@@ -67,7 +80,13 @@ Header decode_header(const std::vector<uint8_t>& file);
 // Header + decompressed payload; throws state::StateError on a bad file.
 std::pair<Header, std::vector<uint8_t>> decode(const std::vector<uint8_t>& file);
 // Empty when the state can be loaded by this build, else the reason.
-std::optional<std::string> refusal(const Header& header, const std::string& my_build);
+// v2 states key on the guest layout only (any host build); v1 states on build_id.
+std::optional<std::string> refusal(const Header& header, const Identity& mine);
+// Layout hash for tests / callers without a Machine: "" disables the check.
+void set_layout_for_tests(std::string layout);
+// This machine's identity (layout is computed once, at the first call: the
+// first run boundary is before any guest instruction).
+Identity identity(Machine& machine);
 
 // Machine payload (tests use these directly).
 std::vector<uint8_t> capture(Machine& machine);

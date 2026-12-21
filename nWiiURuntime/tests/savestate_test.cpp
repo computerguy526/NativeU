@@ -172,6 +172,8 @@ void test_file_format_and_refusal() {
     h.swap = 1234;
     h.created = "2026-12-21 12:00:00";
     h.note = "F10";
+    h.title = "yoshi-eu-v16";
+    h.layout = "00aa11bb22cc33dd";
     h.env = {{"NWIIU_PROFILE", "yoshi-fast"}};
     std::vector<uint8_t> payload(200000);
     for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i * 7 / 300);
@@ -182,16 +184,29 @@ void test_file_format_and_refusal() {
                       rh.title_id == h.title_id && rh.env == h.env && rh.note == "F10" &&
                       rh.payload_bytes == payload.size(),
                   "file header + payload round-trip");
-    test::require(!savestate::refusal(rh, "uuid-test-a"), "same build loads");
-    const auto why = savestate::refusal(rh, "uuid-test-b");
-    test::require(why && why->find("uuid-test-a") != std::string::npos &&
-                      why->find("uuid-test-b") != std::string::npos,
-                  "other build is refused with both ids in the message");
+    test::require(rh.title == "yoshi-eu-v16" && rh.layout == h.layout, "v2 title + layout round-trip");
+    test::require(!savestate::refusal(rh, {"uuid-test-a", h.layout}), "same build loads");
+    test::require(!savestate::refusal(rh, {"uuid-test-b", h.layout}),
+                  "another host build with the same guest layout loads (cross-build)");
+    const auto why = savestate::refusal(rh, {"uuid-test-b", "ffffffffffffffff"});
+    test::require(why && why->find("different game binary") != std::string::npos &&
+                      why->find(h.layout) != std::string::npos,
+                  "another guest layout is refused with both layouts in the message");
+    // A v1 state (no layout key) is the old same-build-only rule.
+    savestate::Header v1 = h;
+    v1.version = 1;
+    const auto [r1, p1] = savestate::decode(savestate::encode(v1, payload));
+    test::require(r1.version == 1 && r1.layout.empty() && p1 == payload, "v1 file still reads");
+    test::require(!savestate::refusal(r1, {"uuid-test-a", h.layout}), "v1: same build loads");
+    const auto why1 = savestate::refusal(r1, {"uuid-test-b", h.layout});
+    test::require(why1 && why1->find("uuid-test-a") != std::string::npos &&
+                      why1->find("uuid-test-b") != std::string::npos,
+                  "v1: other build refused with both ids");
     auto bad = file;
     bad[0] = 'X';
     test::require(throws_state_error([&] { savestate::decode(bad); }), "bad magic refused");
     bad = file;
-    bad[8] = 99;
+    bad[8] = 99;  // ahead of this reader
     bool version_msg = false;
     try {
         savestate::decode(bad);
@@ -508,16 +523,34 @@ void test_save_and_load_file() {
     savestate::load_file(b, path);
     for (const auto id : ids)
         test::require(a.context(id).gpr == b.context(id).gpr, "file load restores threads");
+    // Another host build, same game: loads (guest state only).
     savestate::set_build_id_for_tests("uuid-other-build");
     auto image_c = make_image();
     Machine c(image_c);
+    savestate::load_file(c, path);
+    for (const auto id : ids)
+        test::require(a.context(id).gpr == c.context(id).gpr,
+                      "state saved by build A loads in build B (cross-build)");
+    // A different game binary: refused.
+    auto image_d = make_image();
+    map_words(image_d, 0x02800000, {0x38600001});  // other code in the image
+    Machine d(image_d);
+    test::require(d.guest_layout() != c.guest_layout(), "other code bytes -> other layout");
+    savestate::set_layout_for_tests(d.guest_layout());
     bool refused = false;
     try {
         savestate::load_file(c, path);
     } catch (const state::StateError& e) {
-        refused = std::string(e.what()).find("uuid-file-test") != std::string::npos;
+        refused = std::string(e.what()).find("different game binary") != std::string::npos;
     }
-    test::require(refused, "a state from another build is refused at load");
+    savestate::set_layout_for_tests("");
+    test::require(refused, "a state from another guest layout is refused at load");
+    // Host-only difference (a non-executable mapping) does not change the layout.
+    auto image_e = make_image();
+    image_e.memory.map(0x10180000, 0x2000, {true, true, false});
+    Machine e(image_e);
+    test::require(e.guest_layout() == c.guest_layout(),
+                  "extra data mapping leaves the guest layout unchanged");
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
