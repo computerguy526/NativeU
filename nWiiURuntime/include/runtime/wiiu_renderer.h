@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/savestate.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
@@ -453,6 +454,21 @@ public:
                 event.key.scancode == SDL_SCANCODE_F1 && !menu_controls_.attached() &&
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
+            }
+            // nustate (savestate.h, NWIIU_STATE=1): F10 saves a state, F11 (or
+            // Shift+F10) relaunches into the latest one. Not passed to the pad.
+            if (event.type == SDL_EVENT_KEY_DOWN && savestate::enabled() &&
+                (event.key.scancode == SDL_SCANCODE_F10 ||
+                 event.key.scancode == SDL_SCANCODE_F11)) {
+                if (!event.key.repeat) {
+                    if (event.key.scancode == SDL_SCANCODE_F11 ||
+                        (event.key.mod & SDL_KMOD_SHIFT) != 0) {
+                        savestate::request_relaunch_latest();
+                    } else {
+                        savestate::request_save("F10");
+                    }
+                }
+                continue;
             }
             input_controls_.handle(event, menu_controls_);
             if (!gamepad_display_.handle(event)) {
@@ -12482,10 +12498,17 @@ private:
         }
         const double seconds = (now - fps_last_) / 1000.0;
         const double fps = fps_frames_ / seconds;
-        char line[160];
+        char line[288];
         std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
                       base_env != nullptr ? base_env : "nWiiURecomp", fps,
                       fps > 0 ? 1000.0 / fps : 0.0, swap);
+        if (savestate::enabled()) {  // nustate: "SAVED <file>" etc. for 4 s
+            const std::string status = savestate::status_text();
+            if (!status.empty()) {
+                const size_t used = std::strlen(line);
+                std::snprintf(line + used, sizeof line - used, " | %s", status.c_str());
+            }
+        }
         if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
             SDL_SetWindowTitle(window_, line);
         }

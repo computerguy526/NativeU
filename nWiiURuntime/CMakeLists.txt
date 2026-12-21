@@ -29,7 +29,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
-                                  src/machine.cpp src/machine_host_threads.cpp
+                                  src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/pipeline_list.cpp src/lz.cpp
@@ -436,6 +436,12 @@ target_link_libraries(cafe_core_launch_test PRIVATE nwiiu_runtime)
 add_test(NAME cafe_core_launch_test COMMAND cafe_core_launch_test)
 set_tests_properties(cafe_core_launch_test PROPERTIES TIMEOUT 10
     ENVIRONMENT "NWIIU_HOST_THREADS=3")
+
+# nustate: save states (archive, file format, memory, FS re-open, park/resume).
+add_executable(savestate_test tests/savestate_test.cpp)
+target_link_libraries(savestate_test PRIVATE nwiiu_runtime)
+target_include_directories(savestate_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME savestate_test COMMAND savestate_test)
 
 add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)

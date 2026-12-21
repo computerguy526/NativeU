@@ -3621,6 +3621,19 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
 // GX2Set*Shader command when the buffer is copied or called.
 static std::map<uint32_t, std::pair<uint32_t, uint32_t>> g_patched_shader_lists;
 
+// PM4 shader-object synthesis allocator (private guest region 0x60000000, see
+// the synth lambda in the PM4 shader-list path). File scope so a save state
+// can carry it: recorded display lists point at the objects it placed.
+namespace {
+struct SynthAlloc {
+    uint32_t next{};
+    std::map<uint64_t, uint32_t> cache;
+    std::unordered_map<uint64_t, uint32_t> fast_cache;
+    uint64_t generation{};
+};
+SynthAlloc g_synth;
+}  // namespace
+
 void Gx2Runtime::signal_guest_event(uint32_t event) {
     const auto cb = guest_events_[event];
     if (machine_ && cb.function)
@@ -4664,14 +4677,14 @@ runtime.register_handler(
         }
         // Private guest region for the synthesised objects.
         constexpr uint32_t kBase = 0x60000000, kSize = 0x1000000;
-        static uint32_t next = 0;
-        static std::map<uint64_t, uint32_t> cache;
+        uint32_t& next = g_synth.next;
+        auto& cache = g_synth.cache;
         // pmspeed2 NWIIU_SYNTH_FAST=1: front cache keyed by a word-wise hash of
         // the words + raw program bytes (before the extent scan), so a repeated
         // shader skips the byte-wise FNV and latte_program_extent.
         static const bool synth_fast =
             NWII_CACHED_GETENV("NWIIU_SYNTH_FAST") != nullptr;
-        static std::unordered_map<uint64_t, uint32_t> fast_cache;
+        auto& fast_cache = g_synth.fast_cache;
         try {
             memory_.validate_range(kBase, kSize, 0, MemoryAccess::write);
         } catch (const GuestFault&) {
@@ -4682,7 +4695,7 @@ runtime.register_handler(
         // (words[size_word] = size bytes, words[ptr_word] = program address).
         // Bumped whenever the private region wraps and the caches above are
         // cleared (gx2lean copydl entries from before are then stale).
-        static uint64_t synth_generation = 0;
+        uint64_t& synth_generation = g_synth.generation;
         const auto synth_inner = [&](std::vector<uint32_t> words, uint32_t size_word,
                                      uint32_t ptr_word) {
             const uint32_t prog = words[ptr_word];
@@ -7204,3 +7217,60 @@ __attribute__((constructor)) void nwiiu_apply_env_profile() {
     nwii::runtime::titlecfg::apply_env();
 }
 }  // namespace
+
+namespace nwii::runtime {
+// nustate (savestate.h).
+void Gx2Runtime::state_io(state::Archive& ar) {
+    if (ar.saving()) {
+        // Deferred scan copies land in guest memory first.
+        for (int i = 0; i < 2; ++i)
+            if (lazy_scan_[i].active) flush_lazy_scan_target(i);
+    }
+    ar.fields(context_shadow_, guest_events_, state_, apertures_, recording_display_lists_,
+              recording_display_list_stack_, replay_free_blocks_, fast_free_,
+              retained_replay_blocks_, active_replay_lists_, pending_texture_invalidates_,
+              pending_texture_recheck_, sampler_value_, sampler_value_mapped_,
+              replay_data_cursor_, transient_indices_, index_scratch_cursor_,
+              last_display_list_gc_swap_, g_patched_shader_lists, g_synth.next, g_synth.cache,
+              g_synth.generation);
+    // Quarantined replay blocks wait for GPU work of this process only.
+    std::vector<std::pair<uint32_t, uint32_t>> quarantine;
+    for (const auto& q : replay_quarantine_) quarantine.emplace_back(q.capacity, q.address);
+    ar.io(quarantine);
+    // Recorded lists name their command by handler index (+1); the table is
+    // built at startup, so map through the names in case it differs.
+    std::vector<std::string> names = display_list_handler_names_;
+    ar.io(names);
+    ar.io(recorded_display_lists_);
+    if (ar.saving()) return;
+    replay_quarantine_.clear();
+    for (const auto& [capacity, address] : quarantine) arena_add_free(capacity, address);
+    g_synth.fast_cache.clear();
+    if (names != display_list_handler_names_) {
+        std::vector<uint32_t> remap(names.size() + 1, 0);
+        for (size_t i = 0; i < names.size(); ++i) {
+            const auto it = std::find(display_list_handler_names_.begin(),
+                                      display_list_handler_names_.end(), names[i]);
+            remap[i + 1] = it == display_list_handler_names_.end()
+                               ? 0xFFFFFFFFu
+                               : static_cast<uint32_t>(it - display_list_handler_names_.begin()) + 1;
+        }
+        const auto fix = [&](RecordedDisplayListCommand& c) {
+            if (c.command == 0) return;
+            if (c.command >= remap.size() || remap[c.command] == 0xFFFFFFFFu)
+                throw state::StateError("save state: display-list command unknown to this build");
+            c.command = remap[c.command];
+        };
+        for (auto& [address, list] : recorded_display_lists_)
+            for (auto& c : list.commands) fix(c);
+        for (auto& v : recording_display_lists_)
+            for (auto& c : v) fix(c);
+        for (auto& core : recording_display_list_stack_)
+            for (auto& v : core)
+                for (auto& c : v) fix(c);
+    }
+    if (list_index_) list_index_->entries = {};
+    for (auto& l : lazy_scan_) l = LazyScan{};
+    // Guest time: Machine::state_io restores it and re-ties a running clock tie ("clock").
+}
+} // namespace nwii::runtime

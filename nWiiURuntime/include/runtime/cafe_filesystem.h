@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/cafe_locale.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
@@ -75,6 +77,9 @@ public:
 
     // The save root the launch was given (--save-root), canonical; nullopt without one.
     const std::optional<std::filesystem::path>& save_root() const { return save_root_; }
+    // nustate (savestate.h): clients, handles, open files (re-opened on load
+    // by root-relative path: a state moves between machines), directories.
+    void state_io(state::Archive& ar);
 
 private:
     struct OpenMode {
@@ -107,6 +112,7 @@ private:
         uint32_t flags{};
         uint32_t mode{};
         uint32_t size{};
+        NWII_STATE_FIELDS(name, flags, mode, size)
     };
 
     struct Directory {
@@ -114,6 +120,7 @@ private:
         std::vector<DirectoryEntry> entries;
         size_t position{};
         std::string save_quota;
+        NWII_STATE_FIELDS(client, entries, position, save_quota)
     };
 
     struct ResolvedPath {

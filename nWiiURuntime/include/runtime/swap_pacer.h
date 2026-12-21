@@ -308,6 +308,12 @@ public:
 
     bool started() const { return started_; }
     int64_t idle_sleep_ns() const { return idle_sleep_ns_; }
+    // nustate: guest time was replaced (a save state loaded): tie it again.
+    void rebase(uint64_t guest_ticks) {
+        started_ = true;
+        wall0_ = now_();
+        ticks0_ = guest_ticks;
+    }
     void start(uint64_t guest_ticks) {
         if (!started_) {
             started_ = true;
