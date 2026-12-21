@@ -11,7 +11,10 @@
 #include "runtime/machine.h"
 #include "runtime/wiiu_renderer.h"
 
+#include "nx/bench.h"
 #include "nx/nx_platform.h"
+#include "runtime/fallback_log.h"
+#include "runtime/frame_cost.h"
 #include <malloc.h>
 #include "nx/nx_present.h"
 #include "nx/sdl_nx.h"
@@ -224,15 +227,58 @@ void run_title(void*) {
         runtime::ExecutionStop stop;
         uint64_t executed = 0;
         auto last_beat = Clock::now();
+        // nxperf: NWIIU_BENCH=<tag> -> sdmc:/nxport/bench.csv rows (see nx/bench.h); ticks are 19.2 MHz CNTPCT.
+        const char* bench_tag = std::getenv("NWIIU_BENCH");
+        const uint64_t bench_every = std::getenv("NWIIU_BENCH_EVERY") ? std::strtoull(std::getenv("NWIIU_BENCH_EVERY"), nullptr, 10) : 300;
+        std::FILE* bench_file = nullptr;
+        nx::bench::Window bw;
+        uint64_t bench_fp = nx::bench::kFnvOffset, bench_last_swap = 0, bench_t_run = 0, bench_t_present = 0;
+        uint64_t bench_start_tick = armGetSystemTick(), bench_last_exec = 0, bench_last_disp = 0, bench_last_fb = 0;
+        uint64_t bench_last_draw_ns = runtime::framecost::draw_ns_monotonic().load();
+        const auto ticks_ms = [](uint64_t t) { return static_cast<double>(t) * 1000.0 / static_cast<double>(armGetSystemTickFreq()); };
+        if (bench_tag != nullptr && bench_tag[0] != '\0' && bench_every > 0) {
+            bench_file = std::fopen("sdmc:/nxport/bench.csv", "a");
+            if (bench_file) { std::fprintf(bench_file, "%s\n", nx::bench::csv_header()); std::fflush(bench_file); }
+            nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
+        }
         while (appletMainLoop()) {
+            const uint64_t tk0 = armGetSystemTick();
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
+            const uint64_t tk1 = armGetSystemTick();
             executed += stop.instruction_count;
             if (gpu) {
                 if (!gpu_display->pump_events()) break;
                 capture.step();
             }
+            if (bench_file) {
+                bench_t_run += tk1 - tk0;
+                bench_t_present += armGetSystemTick() - tk1;
+                const uint64_t sw = swaps();
+                if (sw >= bench_last_swap + bench_every) {
+                    const uint64_t now_tick = armGetSystemTick();
+                    const uint64_t draw_ns = runtime::framecost::draw_ns_monotonic().load();
+                    bw.swap_end = sw;
+                    bw.frames = sw - bench_last_swap;
+                    bw.wall_ms = ticks_ms(now_tick - bench_start_tick);
+                    bw.guest_ms = ticks_ms(bench_t_run);
+                    bw.present_ms = ticks_ms(bench_t_present);
+                    bw.draw_ms = static_cast<double>(draw_ns - bench_last_draw_ns) / 1e6;
+                    bw.instructions = executed - bench_last_exec;
+                    bw.dispatches = machine.executor().native_dispatch_count() - bench_last_disp;
+                    bw.fallbacks = machine.executor().native_fallback_count() - bench_last_fb;
+                    const std::string line = nx::bench::row(bench_tag, bw, bench_fp);
+                    std::fprintf(bench_file, "%s\n", line.c_str());
+                    std::fflush(bench_file);
+                    nx::log("nxperf: %s", line.c_str());
+                    bench_last_swap = sw; bench_start_tick = now_tick; bench_t_run = bench_t_present = 0;
+                    bench_last_exec = executed; bench_last_draw_ns = draw_ns;
+                    bench_last_disp = machine.executor().native_dispatch_count();
+                    bench_last_fb = machine.executor().native_fallback_count();
+                }
+            }
             if (Clock::now() - last_beat > std::chrono::seconds(5)) {
                 last_beat = Clock::now();
+                runtime::fallback_log::dump_now();  // nxperf: NWIIU_FALLBACK_LOG, rewritten every beat (a crash keeps it)
                 m = nx::memory_totals();
                 const struct mallinfo mi = mallinfo();
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
