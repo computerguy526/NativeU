@@ -297,3 +297,20 @@ extern "C" int munmap(void* addr, size_t length) {
 
 extern "C" int madvise(void*, size_t, int) { return 0; }
 extern "C" int mprotect(void*, size_t, int) { return 0; }
+
+// nxm3: a failing allocation is reported with its size (one line, before std::bad_alloc propagates), so a
+// bad_alloc in a level load says whether one huge request or the heap running dry caused it.
+#include <new>
+void* operator new(std::size_t n) {
+    void* p = std::malloc(n ? n : 1);
+    if (p == nullptr) {
+        nwii::nx::log("nxm3: operator new(%llu bytes) failed", static_cast<unsigned long long>(n));
+        throw std::bad_alloc();
+    }
+    return p;
+}
+void* operator new[](std::size_t n) { return operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }

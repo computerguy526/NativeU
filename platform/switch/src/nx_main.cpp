@@ -12,6 +12,7 @@
 #include "runtime/wiiu_renderer.h"
 
 #include "nx/nx_platform.h"
+#include <malloc.h>
 #include "nx/nx_present.h"
 #include "nx/sdl_nx.h"
 
@@ -233,11 +234,13 @@ void run_title(void*) {
             if (Clock::now() - last_beat > std::chrono::seconds(5)) {
                 last_beat = Clock::now();
                 m = nx::memory_totals();
-                nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB",
+                const struct mallinfo mi = mallinfo();
+                nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
                         static_cast<unsigned long long>(executed), static_cast<unsigned long long>(swaps()),
                         static_cast<unsigned long long>(machine.executor().native_dispatch_count()),
                         static_cast<unsigned long long>(machine.executor().native_fallback_count()),
-                        static_cast<unsigned long long>(m.used >> 20));
+                        static_cast<unsigned long long>(m.used >> 20),
+                        static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20);
             }
             if (stop.category != runtime::StopCategory::instruction_budget) break;
             if (exit_swap != 0 && swaps() >= exit_swap) {
