@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <string>
 
-namespace nx::bench {
+namespace nwii::nx::bench {
 
 constexpr uint64_t kFnvOffset = 1469598103934665603ull;
 constexpr uint64_t kFnvPrime = 1099511628211ull;
@@ -53,4 +53,4 @@ inline std::string row(const std::string& tag, const Window& w, uint64_t& fp) {
     return buf;
 }
 
-}  // namespace nx::bench
+}  // namespace nwii::nx::bench

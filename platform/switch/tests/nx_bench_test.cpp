@@ -11,7 +11,7 @@ static void require(bool c, const char* m) {
 }
 
 int main() {
-    using namespace nx::bench;
+    using namespace nwii::nx::bench;
     Window w;
     w.swap_end = 300; w.frames = 300; w.wall_ms = 300 * 20.0; w.guest_ms = 300 * 12.0; w.present_ms = 300 * 6.0;
     w.draw_ms = 300 * 3.0; w.instructions = 300ull * 2'000'000; w.dispatches = 300ull * 50'000; w.fallbacks = 300ull * 7;
