@@ -113,7 +113,8 @@ public:
     // its shard dispatcher. Any per-dispatch diagnostic env keeps 0.
     int native_chain() const { return native_chain_; }
     void set_native_chain(int mode) { native_chain_ = mode; }  // tests
-    // nxperf NWIIU_SLICE_SLACK=<n> (default 0 = off, exact slices): a native block that is larger than the instructions
+    // nxperf (setter only, NO env word: NWIIU_SLICE_SLACK=64 livelocked the Yoshi title in Ryujinx at start-up, not
+    // root-caused; machine.cpp's budget bookkeeping (remaining = budget - executed) assumes exact slices). Default 0: a native block that is larger than the instructions
     // left in the slice still runs natively when it overshoots the slice end by at most n instructions, instead of
     // being interpreted one instruction at a time. The slice (and cpu.instruction_count) then ends up to n
     // instructions late; thread interleaving changes, so it is a per-profile switch, off for reference runs.
