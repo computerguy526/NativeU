@@ -59,6 +59,13 @@ NWIIU_IDLE_SKIP = "1"
 # (interval 1 = 60, 2 = 30); FPS_CAP=60 is a hard ceiling. Never uncapped play.
 NWIIU_SWAP_PACE = "1"
 NWIIU_FPS_CAP = "60"
+# wp12 2026-12-21: audio follows wall time, not the swap count. With swap-clock audio (800 samples
+# per swap) every frame under 60 fps in a level starves the host device: b1 1-1 (level-cold cache,
+# real CoreAudio device, NWIIU_AUDIO_STATS) 11-19 underruns/s, ~1150 in the level = the USER's
+# judder. WALL_CLOCK + a 60 ms cushion: 0 underruns in the same level (only load-screen hitches
+# of 260-650 ms remain). Latency +60 ms.
+NWIIU_AUDIO_WALL_CLOCK = "1"
+NWIIU_AUDIO_CUSHION_MS = "60"
 NWIIU_SWKBD = "1"
 NWIIU_POS_INVARIANT = "1"
 NWIIU_TEX_SRGB = "1"

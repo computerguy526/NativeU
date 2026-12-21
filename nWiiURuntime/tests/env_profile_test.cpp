@@ -902,6 +902,9 @@ void test_yoshi_fast_profile() {
         test::require(has(*vars, "NWIIU_INSTANCE_FETCH", "1") && has(*vars, "NWIIU_INSTANCING", "1") &&
                           has(*vars, "NWIIU_VTX_RANGE", "1"),
                       "yoshi profiles de-instance particle draws (INSTANCE_FETCH + INSTANCING + VTX_RANGE)");
+        // wp12: wall-clock audio + host cushion (swap-clock audio starved the device below 60 fps).
+        test::require(has(*vars, "NWIIU_AUDIO_WALL_CLOCK", "1") && has(*vars, "NWIIU_AUDIO_CUSHION_MS", "60"),
+                      "yoshi profiles: wall-clock audio with a 60 ms host cushion");
     }
 }
 
