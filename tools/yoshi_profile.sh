@@ -7,7 +7,7 @@
 # Env (required): APP=<Yoshi.app>  CFG=<yoshi-eu-v16.toml>  SAVE=<master savedata.dat>  LOCK=<lock file>
 #   laptop: LOCK=$REPO/work/LAPTOP_LOCK (take it properly: owner=..., purpose, time, <= 6 min; this script refuses if held)
 #   b1:     LOCK=$HOME/wiiu/LOCK
-# Optional: ROUTE_ARGS="--map-swap N --gate .. --hops .. --steps-at N" (map walk into the course), OUT=<dir> (default ./yprof/TAG)  SECS=90 (run length)  SAMPLE_AT=60  END_SWAP=11000  CACHE=<shader cache dir>
+# Optional: ROUTE_ARGS="--map-swap N --gate .. --hops .. --steps-at N" (map walk into the course; W1-7 = --map-swap 1300 --gate UP:60 --hops UP,UP,UP --steps-at 1400 --hop-gap 300 --door-every 300, card "WORLD 1-7 Clawda" by swap ~2850), OUT=<dir> (default ./yprof/TAG)  SECS=90 (run length)  SAMPLE_AT=60  END_SWAP=11000  CACHE=<shader cache dir>
 set -u
 COURSE=$1; TAG=$2; shift 2
 T=$(cd "$(dirname "$0")" && pwd); OUT=${OUT:-$PWD/yprof/$TAG}; SECS=${SECS:-90}; SAMPLE_AT=${SAMPLE_AT:-60}
