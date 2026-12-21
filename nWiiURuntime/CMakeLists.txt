@@ -866,6 +866,10 @@ add_test(NAME gx2_tv_mode_test COMMAND gx2_tv_mode_test)
 add_executable(pad_script_test tests/pad_script_test.cpp)
 target_include_directories(pad_script_test PRIVATE include)
 add_test(NAME pad_script_test COMMAND pad_script_test)
+# nxm3: Switch HID -> SDL gamepad mapping (pure logic, runs on the host)
+add_executable(nx_hid_map_test ../platform/switch/tests/nx_hid_map_test.cpp)
+target_include_directories(nx_hid_map_test PRIVATE ../platform/switch/include)
+add_test(NAME nx_hid_map_test COMMAND nx_hid_map_test)
 
 # nu-pad: stick -> four directions, and the lock-free pad thread / latch
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
