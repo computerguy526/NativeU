@@ -7061,6 +7061,9 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                 SwapPacer::kNtscVblankNs, cap);
             pacer_->set_vsync_grace_ns(
                 parse_vsync_grace_ns(NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_US")));
+            if (const char* gi = NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_INTERVAL")) {
+                pacer_->set_grace_max_interval(static_cast<uint32_t>(std::strtoul(gi, nullptr, 10)));
+            }
             const char* phase = NWII_CACHED_GETENV("NWIIU_VSYNC_PHASE");
             pacer_->set_phase_grace(phase && phase[0] == '1' && phase[1] == 0);
             // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.

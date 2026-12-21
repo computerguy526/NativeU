@@ -138,6 +138,12 @@ public:
         phase_enabled_ = enabled;
     }
     bool phase_enabled() const { return phase_enabled_; }
+    // NWIIU_VSYNC_GRACE_INTERVAL=<n> (wp12, default 0 = every interval):
+    // grace applies only while the game's swap interval is <= n. At interval 1
+    // a missed vblank costs a whole extra 16.7 ms; at interval 2+ the grid
+    // shift of every grace hit slows the 30 fps phases instead (Yoshi world
+    // map 29.97 -> 29.2 fps with grace on at interval 2).
+    void set_grace_max_interval(uint32_t n) { grace_max_interval_ = n; }
     void reset_phase() {
         pending_block_ = false;
         phase_vblank_ = 0;
@@ -202,6 +208,7 @@ private:
         const uint64_t eligible = owner == phase_owner_ ? phase_vblank_ : 0;
         reset_phase();
         if (grace_ns_ <= 0 || now <= t0_) return false;
+        if (grace_max_interval_ != 0 && last_interval_ > grace_max_interval_) return false;
         const int64_t since = (now - t0_) % period_ns_;
         if (since == 0 || since > grace_ns_) return false;
         const int64_t index = (now - t0_) / period_ns_;
@@ -236,7 +243,7 @@ private:
     int64_t grace_ns_{};
     uint64_t grace_hits_{};
     uint64_t grace_shift_ns_{}, phase_hits_{}, phase_vblank_{};
-    uint32_t phase_owner_{}, last_interval_{};
+    uint32_t phase_owner_{}, last_interval_{}, grace_max_interval_{};
     bool phase_enabled_{}, pending_block_{};
     int64_t taken_{-1};  // last vblank index a vsync wait returned / slept to
 };
