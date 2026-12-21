@@ -3,6 +3,7 @@
 #include "runtime/frame_cost.h"
 #include "runtime/fs_read_bulk.h"
 #include "runtime/fs_read_ahead.h"
+#include "runtime/load_block.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/cafe_title_locale.h"
 #include "runtime/env_cache.h"
@@ -1473,6 +1474,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const auto result =
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
+        loadblock::note_fs_open(*path, *mode, result);  // yoshiload load signal
         if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FSOPEN result=%d path=%s caller=%08X\n", result,

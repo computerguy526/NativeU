@@ -9072,16 +9072,31 @@ private:
         }
         // yoshiseam NWIIU_PRESENT_HOLD: a swap whose draws were skipped for pending shader builds
         // keeps the last complete frame on screen (the load card, when on, takes precedence).
-        load_block_.step(progress::now_ms(), load_view.show);
-        if (load_block_.config().enabled &&
-            (load_block_.active() != load_block_logged_active_)) {
-            load_block_logged_active_ = load_block_.active();
-            std::fprintf(stderr, "LOAD-BLOCK %s swap=%llu episodes=%llu expired=%llu inline_builds=%llu\n",
-                         load_block_logged_active_ ? "open" : "closed",
-                         static_cast<unsigned long long>(swap_count_),
-                         static_cast<unsigned long long>(load_block_.episodes()),
-                         static_cast<unsigned long long>(load_block_.expired()),
-                         static_cast<unsigned long long>(load_block_inline_));
+        // yoshiload: the window follows the game's content opens (FS HLE) and the card.
+        if (load_block_.config().enabled) {
+            const uint64_t opens = loadblock::open_feed().distinct();
+            loadblock::Evidence ev;
+            ev.now_ms = progress::now_ms();
+            ev.opens = opens - load_block_opens_base_;
+            ev.card = load_view.show;
+            load_block_opens_base_ = opens;
+            load_block_.step(ev);
+            if (load_block_.active() != load_block_logged_active_) {
+                load_block_logged_active_ = load_block_.active();
+                std::fprintf(stderr,
+                             "LOAD-BLOCK %s reason=%s swap=%llu episodes=%llu expired=%llu "
+                             "episode_opens=%llu opens_total=%llu inline_builds=%llu\n",
+                             load_block_logged_active_ ? "open" : "closed",
+                             loadblock::reason_name(load_block_logged_active_
+                                                        ? load_block_.open_reason()
+                                                        : load_block_.close_reason()),
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(load_block_.episodes()),
+                             static_cast<unsigned long long>(load_block_.expired()),
+                             static_cast<unsigned long long>(load_block_.episode_opens()),
+                             static_cast<unsigned long long>(opens),
+                             static_cast<unsigned long long>(load_block_inline_));
+            }
         }
         if (present_hold_step(load_view.show)) {
             return;
@@ -11962,6 +11977,7 @@ private:
     loadblock::Window load_block_{loadblock::config_from_env(
         [](const char* k) { return std::getenv(k); })};
     uint64_t load_block_inline_{};
+    uint64_t load_block_opens_base_{};
     bool load_block_logged_active_{};
     uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
     // pmload NWIIU_LOAD_OVERLAY

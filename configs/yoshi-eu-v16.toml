@@ -145,11 +145,14 @@ NWIIU_SHADER_PREWARM_PRIORITY = "rfab7f38f4347ba71"
 # Off with NWIIU_PRESENT_HOLD=0. Logs PRESENT-HOLD on/off lines.
 NWIIU_PRESENT_HOLD = "1"
 NWIIU_PRESENT_HOLD_MAX_MS = "3000"
-# yoshitrans: loading windows (card showing / swap gap >= 100 ms) build shaders in-line, not async.
+# yoshiload: loading windows build shaders in-line, not async. A window opens on a burst of
+# >= 4 distinct content-file opens within 1 s (FSOpenFile, read) or the load card, closes 750 ms
+# after the last open + 30 presented swaps. Slow frames never open it (gap trigger off).
 # Off with NWIIU_LOAD_BLOCK=0.
 NWIIU_LOAD_BLOCK = "1"
-NWIIU_LOAD_BLOCK_SLOW_MS = "100"
-NWIIU_LOAD_BLOCK_LINGER_MS = "1500"
+NWIIU_LOAD_BLOCK_BURST_OPENS = "4"
+NWIIU_LOAD_BLOCK_QUIET_MS = "750"
+NWIIU_LOAD_BLOCK_TAIL_FRAMES = "30"
 
 # Play profile (wp6 2026-12-20): the shared NativeU speed sets (env_profile.h nativeu-fast /
 # nativeu-threaded) under the correctness set above (title rows listed last win). wp6 2026-12-20,
