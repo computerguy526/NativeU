@@ -49,6 +49,7 @@
 #include "runtime/compile_card.h"
 #include "runtime/load_overlay.h"
 #include "runtime/present_hold.h"
+#include "runtime/load_block.h"
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
@@ -5134,6 +5135,12 @@ private:
                 }
             }
         }
+        // yoshitrans NWIIU_LOAD_BLOCK: inside a loading window build in-line so the level
+        // appears complete (the async skip is for gameplay).
+        if (load_block_.active()) {
+            ++load_block_inline_;
+            return &cached_shader(state);
+        }
         const shader_async::Key akey{
             shader_async::kKindTranslate,
             static_cast<uint64_t>(state.vertex_shader_address) |
@@ -9063,6 +9070,17 @@ private:
         }
         // yoshiseam NWIIU_PRESENT_HOLD: a swap whose draws were skipped for pending shader builds
         // keeps the last complete frame on screen (the load card, when on, takes precedence).
+        load_block_.step(progress::now_ms(), load_view.show);
+        if (load_block_.config().enabled &&
+            (load_block_.active() != load_block_logged_active_)) {
+            load_block_logged_active_ = load_block_.active();
+            std::fprintf(stderr, "LOAD-BLOCK %s swap=%llu episodes=%llu expired=%llu inline_builds=%llu\n",
+                         load_block_logged_active_ ? "open" : "closed",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(load_block_.episodes()),
+                         static_cast<unsigned long long>(load_block_.expired()),
+                         static_cast<unsigned long long>(load_block_inline_));
+        }
         if (present_hold_step(load_view.show)) {
             return;
         }
@@ -11920,6 +11938,11 @@ private:
         [](const char* name) { return std::getenv(name); })};
     uint64_t hold_skipped_base_{};
     bool present_hold_shown_{};
+    // yoshitrans NWIIU_LOAD_BLOCK
+    loadblock::Window load_block_{loadblock::config_from_env(
+        [](const char* k) { return NWII_CACHED_GETENV(k); })};
+    uint64_t load_block_inline_{};
+    bool load_block_logged_active_{};
     uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
     // pmload NWIIU_LOAD_OVERLAY
     loadscreen::Detector load_det_{loadscreen::config_from_env(
