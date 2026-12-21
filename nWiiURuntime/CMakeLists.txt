@@ -101,6 +101,12 @@ target_link_libraries(nwiiu_runtime PUBLIC Threads::Threads)
 target_compile_options(nwiiu_runtime PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 
+# nxm1: Switch platform layer pieces that are platform-neutral (platform/switch), synthetic tests.
+add_executable(nx_granule_map_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_granule_map_test.cpp)
+target_include_directories(nx_granule_map_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
+target_link_libraries(nx_granule_map_test PRIVATE Threads::Threads)
+add_test(NAME nx_granule_map_test COMMAND nx_granule_map_test)
+
 add_executable(memory_test tests/memory_test.cpp)
 target_link_libraries(memory_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_test PRIVATE ../nWiiUAnalyzer/tests)

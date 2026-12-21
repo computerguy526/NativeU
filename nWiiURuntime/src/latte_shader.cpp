@@ -4,7 +4,15 @@
 #include "runtime/latte_shader.h"
 #include "runtime/gx2_raster_state.h"
 
+#if defined(NWIIU_NO_SHADERC)
+// nxm1 (Switch): no GLSL compiler in the console binary. The GLSL text is still produced; the SPIR-V/DKSH
+// step runs offline on the host (deko3d route), so compile() returns no words here.
+enum shaderc_shader_kind {
+    shaderc_glsl_vertex_shader, shaderc_glsl_fragment_shader, shaderc_glsl_compute_shader
+};
+#else
 #include <shaderc/shaderc.hpp>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -1395,6 +1403,10 @@ constexpr const char* kMulHiHelpers =
 
 std::vector<uint32_t> compile(const std::string& source,
                               shaderc_shader_kind kind, const char* name) {
+#if defined(NWIIU_NO_SHADERC)
+    (void)source; (void)kind; (void)name;
+    return {};
+#else
     shaderc::Compiler compiler;
     shaderc::CompileOptions options;
     options.SetTargetEnvironment(shaderc_target_env_vulkan,
@@ -1407,6 +1419,7 @@ std::vector<uint32_t> compile(const std::string& source,
                                  result.GetErrorMessage() + "\n" + source);
     }
     return {result.cbegin(), result.cend()};
+#endif
 }
 } // namespace
 
