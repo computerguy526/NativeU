@@ -6,6 +6,7 @@
 #include "nx/nx_platform.h"
 #include "nx/env_defaults.h"
 #include "nx/granule_map.h"
+#include "nx/usb_log.h"
 
 #include <switch.h>
 #include <sys/mman.h>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #ifndef NWIIU_NX_HEAP_MB
 #define NWIIU_NX_HEAP_MB 1024
@@ -132,6 +134,27 @@ void log_open(const char* path) {
 }
 
 static bool g_echo = false;
+static UsbLogQueue* g_usb_queue = nullptr;  // never freed: the writer thread may be blocked in usbCommsWrite at exit
+
+bool log_usb_start() {
+    if (g_usb_queue != nullptr) return true;
+    if (R_FAILED(usbCommsInitialize())) return false;
+    auto* queue = new UsbLogQueue(256 * 1024);
+    queue->push("NXUSB1 nxperf log channel; build " __DATE__ " " __TIME__);
+    std::thread([queue] {
+        for (;;) {
+            const std::string chunk = queue->wait_chunk(4096);
+            if (chunk.empty()) break;
+            for (size_t off = 0; off < chunk.size();) {
+                const size_t n = usbCommsWrite(chunk.data() + off, chunk.size() - off);
+                if (n == 0) break;
+                off += n;
+            }
+        }
+    }).detach();
+    g_usb_queue = queue;
+    return true;
+}
 void log_echo(bool on) { g_echo = on; }
 
 void log_close() {
@@ -148,6 +171,7 @@ void log(const char* fmt, ...) {
     va_end(args);
     svcOutputDebugString(buffer, std::strlen(buffer));
     if (g_echo) std::fprintf(stderr, "%s\n", buffer);
+    if (g_usb_queue != nullptr) g_usb_queue->push(buffer);
     std::lock_guard lock(g_log_mutex);
     if (g_log != nullptr) {
         std::fprintf(g_log, "%s\n", buffer);

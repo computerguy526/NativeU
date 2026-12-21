@@ -12,6 +12,10 @@ void log_open(const char* path);
 void log_close();
 // nxperf: also print every log line to stderr (set when stdout/stderr are an nxlink socket: `nxlink -s`).
 void log_echo(bool on);
+// nxperf: USB-C log channel (libnx usbComms bulk, VID 057E PID 3000, vendor-class interface 0). Every log line is also
+// queued (bounded, oldest dropped) for a writer thread; the laptop side is tools/nxusb_log.py. Never blocks the game
+// when no host is attached. NWIIU_NX_USBLOG=1 in env.txt enables it (nx_main). Returns false if usbComms failed.
+bool log_usb_start();
 
 // K=V lines from a text file into the process environment (the runtime reads NWIIU_* via getenv).
 int load_env_file(const char* path);

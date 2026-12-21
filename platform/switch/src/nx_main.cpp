@@ -310,6 +310,10 @@ int main(int, char**) {
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
     nx::log_open("sdmc:/nxport/yoshi_log.txt");
+    // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
+    if (const char* u = std::getenv("NWIIU_NX_USBLOG"); u != nullptr && u[0] == '1') {
+        nx::log("nxperf: usb log channel %s", nx::log_usb_start() ? "started" : "FAILED (usbComms)");
+    }
     // nxperf: launched by `nxlink -s <nro>` (hbmenu netloader): stdout/stderr go to the laptop over Wi-Fi and every
     // log line is echoed there; the log file on the SD card is written either way.
     if (__nxlink_host.s_addr != 0 && __nxlink_host.s_addr != INADDR_NONE && R_SUCCEEDED(socketInitializeDefault())) {
