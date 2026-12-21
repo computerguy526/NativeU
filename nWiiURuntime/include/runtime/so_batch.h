@@ -155,6 +155,35 @@ private:
     uint64_t hi_{};
 };
 
+// Hoist write-after-read guard: the memory ranges a (non-hoisted) draw may
+// read, conservatively (every valid binding), and whether a stream-out draw's
+// records would land in any of them. A stream-out may only be hoisted past the
+// draws in between when it writes none of what they read.
+using Range = std::pair<uint64_t, uint64_t>;
+inline void add_draw_reads(const Gx2State& s, std::vector<Range>& out) {
+    const auto add = [&](uint32_t a, uint64_t n) { if (n != 0) out.emplace_back(a, uint64_t{a} + n); };
+    for (const auto& ab : s.attribute_buffers)
+        if (ab.valid) add(ab.address, ab.size);
+    if (s.last_draw.indexed && s.last_draw.indices != 0) add(s.last_draw.indices, uint64_t{s.last_draw.count} * 4u);
+    for (const auto& u : s.vertex_uniform_blocks)
+        if (u.valid) add(u.address, u.size);
+    for (const auto& u : s.pixel_uniform_blocks)
+        if (u.valid) add(u.address, u.size);
+    for (const uint32_t t : s.vertex_texture_addresses)
+        if (t != 0) add(t, 1);
+    for (const uint32_t t : s.pixel_texture_addresses)
+        if (t != 0) add(t, 1);
+}
+inline bool writes_overlap(const Gx2StreamOutState& so, const std::vector<Range>& reads) {
+    for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+        if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+        const uint64_t w0 = so.draw_address[b], w1 = w0 + so.draw_bytes[b];
+        for (const auto& [r0, r1] : reads)
+            if (w0 < r1 && r0 < w1) return true;
+    }
+    return false;
+}
+
 // Render-thread completion rule (Idle): flush before completing a command
 // when nothing else is queued behind it, or the guest waits for this one.
 inline bool flush_before_complete(bool pending, uint64_t submitted, uint64_t completed,

@@ -209,9 +209,30 @@ void test_ring_peek_ahead() {
                                                  ring.waiting_ticket()) == false,
                   "two commands queued: keep batching");
 }
+void test_hoist_war_guard() {
+    std::vector<sobatch::Range> reads;
+    Gx2State d{};
+    d.attribute_buffers[2] = {true, 0x5000, 0x600, 24};  // the yarn draw reads the records
+    d.pixel_texture_addresses[0] = 0x9000;
+    sobatch::add_draw_reads(d, reads);
+    test::require(reads.size() == 2, "attribute + texture reads");
+    Gx2StreamOutState so{};
+    so.draw_mask = 1;
+    so.draw_address[0] = 0x5000;
+    so.draw_bytes[0] = 0x600;
+    test::require(sobatch::writes_overlap(so, reads), "next object's records reuse the read buffer: no hoist");
+    so.draw_address[0] = 0x5600;
+    test::require(!sobatch::writes_overlap(so, reads), "records after the read range: hoist ok");
+    so.draw_address[0] = 0x8FFF;
+    so.draw_bytes[0] = 2;
+    test::require(sobatch::writes_overlap(so, reads), "touches a texture base");
+    so.draw_mask = 0;
+    test::require(!sobatch::writes_overlap(so, reads), "no buffer written");
+}
 }  // namespace
 
 int main() {
+    test_hoist_war_guard();
     test_ring_peek_ahead();
     test_parse();
     test_ranges();

@@ -8176,14 +8176,20 @@ private:
         if (current_view_ == nullptr || live_shadow_ || movie_active()) return;
         uint64_t next = so_hoisted_.empty() ? current_ticket_ : so_hoisted_.back();
         const uint8_t* base = live_snap_ ? live_snap_->base() : nullptr;
+        so_hoist_reads_.clear();
         for (size_t i = 1; i <= so_hoist_depth_; ++i) {
             auto* c = live_ring_->peek_ahead(i);
             if (c == nullptr || c->surface || c->event != Gx2Event::draw) break;
             const uint64_t ticket = current_ticket_ + i;
-            if (ticket <= next) continue;  // queued by an earlier hoist
             const auto& st = c->state;
-            if (st.stream_out.draw_mask == 0) continue;
+            if (ticket <= next) continue;  // queued by an earlier hoist (no draw reads)
+            if (st.stream_out.draw_mask == 0) {
+                // a draw the hoisted records must not overtake (write-after-read)
+                sobatch::add_draw_reads(st, so_hoist_reads_);
+                continue;
+            }
             if (!st.color_buffers[0].valid) break;
+            if (sobatch::writes_overlap(st.stream_out, so_hoist_reads_)) break;
             const rthread::SnapView v(c->snaps.data(), c->snaps.size(), base, &so_hoist_sorted_);
             const auto* saved_live = current_live_;
             current_live_ = c;
@@ -12175,6 +12181,7 @@ private:
     size_t so_hoist_depth_{sobatch::parse_hoist(std::getenv("NWIIU_SO_HOIST"))};
     std::deque<uint64_t> so_hoisted_;  // tickets whose stream-out is already queued
     std::vector<rthread::SnapView::Sorted> so_hoist_sorted_;
+    std::vector<sobatch::Range> so_hoist_reads_;
     const rthread::SnapView* current_view_{};  // render thread only
     uint64_t current_ticket_{};
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
