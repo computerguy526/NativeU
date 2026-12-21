@@ -921,3 +921,8 @@ add_executable(gx2_stream_out_test tests/gx2_stream_out_test.cpp)
 target_link_libraries(gx2_stream_out_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_stream_out_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_stream_out_test COMMAND gx2_stream_out_test)
+
+add_executable(so_batch_test tests/so_batch_test.cpp)
+target_link_libraries(so_batch_test PRIVATE nwiiu_runtime)
+target_include_directories(so_batch_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME so_batch_test COMMAND so_batch_test)
