@@ -7,9 +7,7 @@
 #include "runtime/env_parse.h"
 #include "runtime/gx2_format.h"
 
-#if !defined(NWIIU_NO_SHADERC)
 #include <shaderc/shaderc.hpp>
-#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -1715,9 +1713,7 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
         // compile through this handle: each translator keeps its own compiler
         // and options, including on concurrent prewarm workers. A disk-only
         // launch does not initialize shaderc.
-#if !defined(NWIIU_NO_SHADERC)
         [[maybe_unused]] static const shaderc::Compiler compiler_lifetime;
-#endif
         if (!vhit) {
             vs = stages_.vertex(input.vs_program, input.vs_regs, inputs);
             if (!read_only_) {

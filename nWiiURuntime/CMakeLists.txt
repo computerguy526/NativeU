@@ -115,7 +115,25 @@ add_executable(nx_dk_glsl_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dk
 target_link_libraries(nx_dk_glsl_test PRIVATE nx_dk_glsl PkgConfig::SHADERC)
 add_test(NAME nx_dk_glsl_test COMMAND nx_dk_glsl_test)
 add_executable(nx_dksh_build ${PROJECT_SOURCE_DIR}/platform/switch/tools/nx_dksh_build.cpp)
-target_link_libraries(nx_dksh_build PRIVATE nx_dk_glsl nwiiu_runtime)
+target_link_libraries(nx_dksh_build PRIVATE nx_dk_glsl nwiiu_runtime PkgConfig::SHADERC)
+# nxm2: pure pieces of the Switch SDL3 shim. The CPU canvas needs nothing; the SDL_GPU -> deko3d tables need the
+# SDL3 headers and devkitPro's deko3d.h (plain C). Only that one header is copied into the build tree (never the
+# whole libnx include dir, which would shadow host headers); without devkitPro the table test is skipped.
+add_executable(nx_soft_canvas_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_soft_canvas_test.cpp)
+target_include_directories(nx_soft_canvas_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
+add_test(NAME nx_soft_canvas_test COMMAND nx_soft_canvas_test)
+set(NWIIU_NX_DEVKITPRO "$ENV{DEVKITPRO}" CACHE PATH "devkitPro prefix (for the deko3d.h used by nx_dk_map_test)")
+find_package(SDL3 CONFIG QUIET)
+if(NWIIU_NX_DEVKITPRO AND EXISTS "${NWIIU_NX_DEVKITPRO}/libnx/include/deko3d.h" AND TARGET SDL3::Headers)
+    configure_file(${NWIIU_NX_DEVKITPRO}/libnx/include/deko3d.h ${CMAKE_CURRENT_BINARY_DIR}/nx_deko3d_inc/deko3d.h COPYONLY)
+    add_executable(nx_dk_map_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dk_map_test.cpp)
+    target_include_directories(nx_dk_map_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include
+                                                      ${CMAKE_CURRENT_BINARY_DIR}/nx_deko3d_inc)
+    target_link_libraries(nx_dk_map_test PRIVATE SDL3::Headers)
+    add_test(NAME nx_dk_map_test COMMAND nx_dk_map_test)
+else()
+    message(STATUS "nx_dk_map_test skipped (set NWIIU_NX_DEVKITPRO to a devkitPro prefix with libnx)")
+endif()
 
 add_executable(memory_test tests/memory_test.cpp)
 target_link_libraries(memory_test PRIVATE nwiiu_runtime)

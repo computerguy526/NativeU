@@ -14,9 +14,27 @@ set(CMAKE_CXX_EXTENSIONS ON)   # newlib hides some POSIX bits under strict ISO m
 get_filename_component(NU "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
 find_package(ZLIB REQUIRED)
-find_library(DEKO3D_LIB NAMES deko3d PATHS ${DEVKITPRO}/libnx/lib REQUIRED)
+# nxm2: deko3d built from source with the blend dst-alpha fix (third_party/deko3d-blend-dst-alpha.patch);
+# -DNWIIU_NX_DEKO3D_ROOT=<deko3d checkout with lib/libdeko3d.a>. Without it the packaged 0.5.0 is used
+# (FuncAlphaDst then repeats the colour dst factor).
+if(NWIIU_NX_DEKO3D_ROOT)
+    set(DEKO3D_LIB ${NWIIU_NX_DEKO3D_ROOT}/lib/libdeko3d.a)
+    set(DEKO3D_INCLUDE ${NWIIU_NX_DEKO3D_ROOT}/include)
+    message(STATUS "nxm2: deko3d from ${NWIIU_NX_DEKO3D_ROOT}")
+else()
+    find_library(DEKO3D_LIB NAMES deko3d PATHS ${DEVKITPRO}/libnx/lib REQUIRED)
+    set(DEKO3D_INCLUDE ${DEVKITPRO}/libnx/include)
+endif()
+# Private to the runtime and the shim: the recompiled shards' flags stay unchanged (no 40-min rebuild).
+# nxm2: the SDL3 headers (zlib licence, not vendored) for the renderer + shim: -DNWIIU_NX_SDL3_INCLUDE=<dir
+# containing SDL3/>. No SDL library is linked; src/sdl_nx implements the subset on libnx/deko3d.
 
+# NWIIU_NO_SHADERC is no longer read (nxm2: include/shaderc/shaderc.hpp stands in) but stays defined so the
+# recompiled shards' command lines, and their objects, do not change.
 add_compile_definitions(NWIIU_PLATFORM_SWITCH=1 NWIIU_NO_SHADERC=1)
+# msl_convert.cpp's SPIR-V helpers without its SPIRV-Cross MSL path (only for the files that read it, so the
+# shards' flags do not change)
+set_source_files_properties(${NU}/nWiiURuntime/src/msl_convert.cpp PROPERTIES COMPILE_DEFINITIONS NWIIU_NO_SPIRV_CROSS=1)
 add_compile_options(-ffunction-sections -fdata-sections -Wno-psabi)
 
 # ---- analyzer (RPX loader, hashes) ----
@@ -47,12 +65,34 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
     ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp
+    ${R}/msl_convert.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_shaderc.cpp)
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(nwiiu_runtime PRIVATE ${NU}/nWiiURuntime/third_party/lzma920)
+target_include_directories(nwiiu_runtime BEFORE PRIVATE ${DEKO3D_INCLUDE})
+# Same translator stamp as the Mac build (nWiiURuntime/CMakeLists.txt), so the USER's harvested shader cache
+# (SPIR-V records keyed by it) hits on Switch.
+file(SHA256 ${NU}/nWiiURuntime/src/latte_shader.cpp NX_LATTE_CPP_SHA)
+file(SHA256 ${NU}/nWiiURuntime/include/runtime/latte_shader.h NX_LATTE_H_SHA)
+string(SUBSTRING "${NX_LATTE_CPP_SHA}" 0 16 NX_LATTE_CPP_SHA)
+string(SUBSTRING "${NX_LATTE_H_SHA}" 0 16 NX_LATTE_H_SHA)
+set_source_files_properties(${R}/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
+    "NWIIU_TRANSLATOR_STAMP=\"${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}\"")
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer nwiiu_wua_vfs ${DEKO3D_LIB})
+
+if(NWIIU_NX_SDL3_INCLUDE)
+    add_library(nwiiu_sdl_nx STATIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/sdl_nx/nx_sdl_core.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/sdl_nx/nx_sdl_gpu.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/sdl_nx/nx_sdl_render.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_runtime_stubs.cpp)
+    target_include_directories(nwiiu_sdl_nx PUBLIC ${NWIIU_NX_SDL3_INCLUDE})
+    target_include_directories(nwiiu_sdl_nx BEFORE PRIVATE ${DEKO3D_INCLUDE})
+    target_link_libraries(nwiiu_sdl_nx PUBLIC nwiiu_runtime)
+endif()
 
 add_library(nwiiu_recomp STATIC ${NU}/nWiiURecomp/src/runner_cli.cpp)
 target_include_directories(nwiiu_recomp PUBLIC ${NU}/nWiiURecomp/include)
@@ -82,8 +122,13 @@ if(NWIIU_NX_GENERATED)
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_profile.inc "${nx_profile}")
     add_library(nx_recompiled OBJECT ${NWIIU_NX_GENERATED}/registry.cpp ${nx_shards})
     target_link_libraries(nx_recompiled PRIVATE nwiiu_runtime)
+    if(NOT NWIIU_NX_SDL3_INCLUDE)
+        message(FATAL_ERROR "nxm2: the title runner needs -DNWIIU_NX_SDL3_INCLUDE (SDL3 headers)")
+    endif()
     nwiiu_nx_nro(yoshi_nx ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
     target_include_directories(yoshi_nx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    target_link_libraries(yoshi_nx PRIVATE nwiiu_sdl_nx)
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
 endif()

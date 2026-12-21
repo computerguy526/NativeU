@@ -13,6 +13,8 @@ void log_close();
 
 // K=V lines from a text file into the process environment (the runtime reads NWIIU_* via getenv).
 int load_env_file(const char* path);
+// Lines read from sdmc:/switch/nxport-yoshi/env.txt by the priority-101 constructor (-1 = no file).
+int early_env_lines();
 
 enum class WindowMode : int {
     none = 0,     // no window: memory.cpp uses its page-table store from the libnx heap

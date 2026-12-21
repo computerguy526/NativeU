@@ -8,9 +8,11 @@
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
 #include "runtime/machine.h"
+#include "runtime/wiiu_renderer.h"
 
 #include "nx/nx_platform.h"
 #include "nx/nx_present.h"
+#include "nx/sdl_nx.h"
 
 #include <switch.h>
 #include <sys/stat.h>
@@ -20,7 +22,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -97,6 +101,64 @@ private:
     Clock::time_point t0_;
 };
 
+// nxm2: self-capture of the presented picture (deko3d read-back of the swapchain image, never a desktop
+// screenshot) at fixed present counts, plus per-60-present GPU stats.
+class GpuCapture {
+public:
+    void step() {
+        const uint64_t n = nx_sdl_presents();
+        if (n == last_) return;
+        last_ = n;
+        if (n % 60 == 0 || n == 1) {
+            const auto g = nx_sdl_gpu_stats();
+            const double s = std::chrono::duration<double>(Clock::now() - t0_).count();
+            const uint64_t draws = g.draws - last_draws_;
+            const uint64_t frames = n - last_n_;
+            last_draws_ = g.draws;
+            last_n_ = n;
+            nx::log("nxm2: present=%llu t=%.1fs fps=%.1f draws/frame=%.1f passes=%llu pipelines=%llu failed=%llu "
+                    "shaders=%llu misses=%llu textures=%lld submits=%llu qerr=%llu",
+                    static_cast<unsigned long long>(n), s, s > 0 ? double(n) / s : 0.0,
+                    frames ? double(draws) / double(frames) : 0.0, static_cast<unsigned long long>(g.passes),
+                    static_cast<unsigned long long>(g.pipelines), static_cast<unsigned long long>(g.pipelines_failed),
+                    static_cast<unsigned long long>(g.shaders_loaded), static_cast<unsigned long long>(g.shader_misses),
+                    static_cast<long long>(g.textures), static_cast<unsigned long long>(g.submits),
+                    static_cast<unsigned long long>(g.queue_errors));
+        }
+        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n)) {
+            std::vector<uint8_t> back;
+            if (nx_sdl_read_back(back) && back.size() >= size_t{1280} * 720 * 4) {
+                char path[96];
+                std::snprintf(path, sizeof path, "sdmc:/nxport/frame_%05llu.ppm", static_cast<unsigned long long>(n));
+                const bool ok = nx::write_ppm(path, back.data(), 1280, 720, 1);
+                uint64_t sum = 0;
+                for (size_t i = 0; i < back.size(); i += 4) sum += back[i] + back[i + 1] + back[i + 2];
+                nx::log("nxm2: capture present=%llu ppm=%s mean=%.1f centre=%u,%u,%u",
+                        static_cast<unsigned long long>(n), ok ? "ok" : "fail",
+                        double(sum) / double(back.size() / 4 * 3), back[(360 * 1280 + 640) * 4],
+                        back[(360 * 1280 + 640) * 4 + 1], back[(360 * 1280 + 640) * 4 + 2]);
+            }
+        }
+    }
+
+private:
+    // NWIIU_NX_CAPTURE=a,b,c: extra present counts to capture.
+    static bool is_listed(uint64_t n) {
+        const char* v = std::getenv("NWIIU_NX_CAPTURE");
+        if (!v) return false;
+        for (const char* p = v; *p;) {
+            char* end = nullptr;
+            const unsigned long long x = std::strtoull(p, &end, 10);
+            if (end == p) break;
+            if (x == n) return true;
+            p = *end ? end + 1 : end;
+        }
+        return false;
+    }
+    uint64_t last_{0}, last_draws_{0}, last_n_{0};
+    Clock::time_point t0_{Clock::now()};
+};
+
 std::atomic<int> g_exit_code{0};
 
 void run_title(void*) {
@@ -118,7 +180,20 @@ void run_title(void*) {
         auto m = nx::memory_totals();
         nx::log("nxm1: machine ready, %llu blocks registered path; mem used=%llu/%llu MiB",
                 0ull, static_cast<unsigned long long>(m.used >> 20), static_cast<unsigned long long>(m.total >> 20));
-        NxRenderer display(machine.cafe_runtime());
+        // nxm2: NWIIU_NX_RENDER=gpu (default) runs NativeU's own renderer (wiiu_renderer.h) on the SDL3 shim
+        // (SDL_GPU -> deko3d); =scan keeps the M1 path (guest scan buffer copied to the presenter).
+        const char* render_mode = std::getenv("NWIIU_NX_RENDER");
+        const bool gpu = render_mode == nullptr || std::strcmp(render_mode, "scan") != 0;
+        std::unique_ptr<NxRenderer> scan_display;
+        std::unique_ptr<runtime::WiiURenderer> gpu_display;
+        if (gpu) {
+            gpu_display = std::make_unique<runtime::WiiURenderer>(image, machine.cafe_runtime());
+        } else {
+            scan_display = std::make_unique<NxRenderer>(machine.cafe_runtime());
+        }
+        nx::log("nxm2: renderer=%s", gpu ? "gpu (wiiu_renderer + deko3d SDL_GPU shim)" : "scan (M1)");
+        auto swaps = [&]() -> uint64_t { return gpu ? nx_sdl_presents() : scan_display->swaps(); };
+        GpuCapture capture;
 
         runtime::ExecutionStop stop;
         uint64_t executed = 0;
@@ -126,17 +201,21 @@ void run_title(void*) {
         while (appletMainLoop()) {
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
             executed += stop.instruction_count;
+            if (gpu) {
+                if (!gpu_display->pump_events()) break;
+                capture.step();
+            }
             if (Clock::now() - last_beat > std::chrono::seconds(5)) {
                 last_beat = Clock::now();
                 m = nx::memory_totals();
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB",
-                        static_cast<unsigned long long>(executed), static_cast<unsigned long long>(display.swaps()),
+                        static_cast<unsigned long long>(executed), static_cast<unsigned long long>(swaps()),
                         static_cast<unsigned long long>(machine.executor().native_dispatch_count()),
                         static_cast<unsigned long long>(machine.executor().native_fallback_count()),
                         static_cast<unsigned long long>(m.used >> 20));
             }
             if (stop.category != runtime::StopCategory::instruction_budget) break;
-            if (exit_swap != 0 && display.swaps() >= exit_swap) {
+            if (exit_swap != 0 && swaps() >= exit_swap) {
                 nx::log("nxm1: NWIIU_EXIT_SWAP %llu reached", static_cast<unsigned long long>(exit_swap));
                 break;
             }
@@ -156,7 +235,12 @@ int main(int, char**) {
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
     nx::log_open("sdmc:/nxport/yoshi_log.txt");
-    const int env = nx::load_env_file("/switch/nxport-yoshi/env.txt");
+    // env.txt was read by the priority-101 constructor (nx_platform.cpp), before the profile constructor.
+    const int env = nx::early_env_lines();
+    if (const char* p = std::getenv("NWIIU_PROFILE")) {
+        nx::log("nxm2: NWIIU_PROFILE=%s NWIIU_DL_PATCH_SHADERS=%s (profile applied at start-up)", p,
+                std::getenv("NWIIU_DL_PATCH_SHADERS") ? std::getenv("NWIIU_DL_PATCH_SHADERS") : "(unset)");
+    }
     const auto m = nx::memory_totals();
     nx::log("nxm1: NativeU on Horizon, build " __DATE__ " " __TIME__ "; env lines=%d; mem total=%llu MiB used=%llu MiB "
             "alias=%llu MiB sysres=%llu KiB",

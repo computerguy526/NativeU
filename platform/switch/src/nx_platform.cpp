@@ -168,6 +168,18 @@ int load_env_file(const char* path) {
     return count;
 }
 
+// nxm2: env.txt must be in the environment before any static constructor reads it: gx2_runtime.cpp applies
+// NWIIU_PROFILE (and the title config's [env_profile.*] rows) from a default-priority constructor. libnx mounts
+// sdmc in __appInit, before __libc_init_array runs the constructors, so priority 101 (first) can read the card.
+namespace {
+int g_early_env_lines = -2;
+__attribute__((constructor(101))) void nx_early_env() {
+    g_early_env_lines = load_env_file("/switch/nxport-yoshi/env.txt");
+}
+}  // namespace
+
+int early_env_lines() { return g_early_env_lines; }
+
 WindowMode window_mode_from_env() {
     // eager (default): memory.cpp commits each guest mapping (nwiiu_platform_commit). lazy additionally
     // commits on first touch from the exception handler (hardware; Ryujinx's AppleHv backend aborts the host

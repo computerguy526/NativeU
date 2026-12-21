@@ -3,11 +3,20 @@
 // machine; it is never shipped. Usage:
 //   nx_dksh_build <shader cache dir> <out dir> [uam path] [jobs]
 // Writes <out>/<key>.<vert|frag>.glsl/.dksh and <out>/report.tsv (key, stage, glsl, uam, bytes, first error line).
+// nxm2: nx_dksh_build --spv <dir of <hash>.<stage>.spv> <out dir> [uam] [jobs]: the SPIR-V the Switch renderer
+// dumped on a DKSH miss (sdmc:/nxport/spv); the output keeps the hash name the shim looks up
+// (<hash>.<vert|frag>.dksh, hash = FNV-1a 64 of the SPIR-V bytes, nx/code_hash.h).
+// nxm2: nx_dksh_build --glsl <glsl dir> <spv out dir> <dksh out dir> [uam] [jobs]: GLSL the console could not
+// compile (sdmc:/nxport/glsl) -> SPIR-V for the console's shaderc stand-in + the DKSH of that SPIR-V.
 #include "dk_glsl.h"
+#include "../include/nx/code_hash.h"  // not the include dir: it holds the Switch shaderc stand-in
 #include "runtime/latte_shader.h"
 #include "runtime/shader_cache.h"
 
+#include <shaderc/shaderc.hpp>
+
 #include <atomic>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,6 +71,33 @@ int main(int argc, char** argv) {
         std::cerr << "usage: nx_dksh_build <cache dir> <out dir> [uam] [jobs]\n";
         return 2;
     }
+    // --hash <cache dir> <out>: the cache's tr/st SPIR-V, named by SPIR-V hash (what the Switch SDL_GPU shim
+    // loads) instead of by cache key, duplicates built once.
+    const bool hash_names = std::strcmp(argv[1], "--hash") == 0;
+    if (hash_names) {
+        ++argv;
+        --argc;
+    }
+    const bool spv_mode = std::strcmp(argv[1], "--spv") == 0;
+    const bool glsl_mode = std::strcmp(argv[1], "--glsl") == 0;
+    fs::path glsl_spv_out;
+    if (spv_mode || glsl_mode) {
+        ++argv;
+        --argc;
+        if (glsl_mode) {
+            if (argc < 4) {
+                std::cerr << "usage: nx_dksh_build --glsl <glsl dir> <spv out dir> <dksh out dir> [uam] [jobs]\n";
+                return 2;
+            }
+            glsl_spv_out = argv[2];
+            argv[2] = argv[1];  // the GLSL dir takes the input slot below
+            ++argv;
+            --argc;
+        } else if (argc < 3) {
+            std::cerr << "usage: nx_dksh_build --spv <spv dir> <out dir> [uam] [jobs]\n";
+            return 2;
+        }
+    }
     const fs::path cache = argv[1], out = argv[2];
     const std::string uam = argc > 3 ? argv[3] : "uam";
     const unsigned jobs = argc > 4 ? unsigned(std::atoi(argv[4])) : 4;
@@ -69,7 +105,60 @@ int main(int argc, char** argv) {
 
     std::vector<Job> work;
     size_t unreadable = 0;
-    if (fs::exists(cache / "tr"))
+    if (spv_mode) {
+        for (const auto& entry : fs::directory_iterator(cache)) {
+            if (entry.path().extension() != ".spv") continue;
+            const std::string stem = entry.path().stem().string();  // <hash>.<stage>
+            const std::string hash = stem.substr(0, stem.find('.'));
+            const std::string stage = stem.substr(stem.find('.') + 1);
+            if (fs::exists(out / (hash + "." + stage + ".dksh"))) continue;
+            const auto bytes = read_all(entry.path());
+            if (bytes.size() < 20 || bytes.size() % 4 != 0) { ++unreadable; continue; }
+            std::vector<uint32_t> words(bytes.size() / 4);
+            std::memcpy(words.data(), bytes.data(), bytes.size());
+            work.push_back({hash, std::move(words)});
+        }
+    }
+    if (glsl_mode) {
+        // <glsl_key>.<stage>.glsl (dumped by the console's shaderc stand-in) -> <glsl_key>.spv with the
+        // runtime's own compile options (latte_shader.cpp compile()), then -> DKSH named by the SPIR-V hash.
+        fs::create_directories(glsl_spv_out);
+        shaderc::Compiler compiler;
+        shaderc::CompileOptions options;
+        options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_0);
+        options.SetTargetSpirv(shaderc_spirv_version_1_0);
+        options.SetWarningsAsErrors();
+        size_t failed = 0;
+        for (const auto& entry : fs::directory_iterator(cache)) {
+            if (entry.path().extension() != ".glsl") continue;
+            const std::string stem = entry.path().stem().string();  // <key>.<stage>
+            const std::string key = stem.substr(0, stem.find('.'));
+            const std::string stage = stem.substr(stem.find('.') + 1);
+            const auto bytes = read_all(entry.path());
+            const std::string text(bytes.begin(), bytes.end());
+            const auto kind = stage == "vert" ? shaderc_glsl_vertex_shader
+                              : stage == "frag" ? shaderc_glsl_fragment_shader
+                                                : shaderc_glsl_compute_shader;
+            const auto r = compiler.CompileGlslToSpv(text, kind, key.c_str(), options);
+            if (r.GetCompilationStatus() != shaderc_compilation_status_success) {
+                std::cerr << key << ": " << r.GetErrorMessage().substr(0, 200) << "\n";
+                ++failed;
+                continue;
+            }
+            std::vector<uint32_t> words(r.cbegin(), r.cend());
+            std::ofstream(glsl_spv_out / (key + ".spv"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * 4));
+            if (stage == "comp") continue;  // compute has no deko3d route yet
+            char hex[17];
+            nwii::nx::hex16(nwii::nx::fnv1a64(std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4)),
+                            hex);
+            if (fs::exists(out / (std::string(hex) + "." + stage + ".dksh"))) continue;
+            work.push_back({hex, std::move(words)});
+        }
+        std::cerr << "nx_dksh_build --glsl: " << failed << " GLSL failed to compile\n";
+    }
+    if (!spv_mode && !glsl_mode && fs::exists(cache / "tr"))
         for (const auto& entry : fs::directory_iterator(cache / "tr")) {
             if (entry.path().extension() != ".nwtr") continue;
             nwii::runtime::LatteTranslation t;
@@ -79,7 +168,7 @@ int main(int argc, char** argv) {
             if (!t.vertex_spirv.empty()) work.push_back({key + ".tr.vs", std::move(t.vertex_spirv)});
             if (!t.fragment_spirv.empty()) work.push_back({key + ".tr.ps", std::move(t.fragment_spirv)});
         }
-    if (fs::exists(cache / "st"))
+    if (!spv_mode && !glsl_mode && fs::exists(cache / "st"))
         for (const auto& entry : fs::directory_iterator(cache / "st")) {
             if (entry.path().extension() != ".nwst") continue;
             nwii::runtime::LatteStage s;
@@ -87,6 +176,19 @@ int main(int argc, char** argv) {
             if (!nwii::runtime::shcache::deserialize_stage(payload_of(bytes), s)) { ++unreadable; continue; }
             if (!s.spirv.empty()) work.push_back({entry.path().stem().string() + ".st", std::move(s.spirv)});
         }
+    if (hash_names) {
+        std::vector<Job> named;
+        std::set<std::string> seen;
+        for (auto& job : work) {
+            char hex[17];
+            nwii::nx::hex16(nwii::nx::fnv1a64(std::span<const uint8_t>(
+                                reinterpret_cast<const uint8_t*>(job.spirv.data()), job.spirv.size() * 4)),
+                            hex);
+            if (!seen.insert(hex).second) continue;
+            named.push_back({hex, std::move(job.spirv)});
+        }
+        work = std::move(named);
+    }
     std::cerr << "nx_dksh_build: " << work.size() << " stages, " << unreadable << " unreadable records\n";
 
     std::mutex report_mutex;
