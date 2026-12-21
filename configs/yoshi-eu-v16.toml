@@ -153,6 +153,9 @@ NWIIU_LOAD_BLOCK = "1"
 NWIIU_LOAD_BLOCK_BURST_OPENS = "4"
 NWIIU_LOAD_BLOCK_QUIET_MS = "750"
 NWIIU_LOAD_BLOCK_TAIL_FRAMES = "30"
+# yoshiload: corner badge "COMPILING n" + bar while async shader/pipeline builds are pending
+# (code default on; =0 hides it).
+NWIIU_COMPILE_OVERLAY = "1"
 
 # Play profile (wp6 2026-12-20): the shared NativeU speed sets (env_profile.h nativeu-fast /
 # nativeu-threaded) under the correctness set above (title rows listed last win). wp6 2026-12-20,

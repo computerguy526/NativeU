@@ -3905,8 +3905,13 @@ private:
         }
         if (progress::card_enabled()) {
             const uint64_t now = progress::now_ms();
-            progress::draw_card(
-                renderer_, progress_overlay_.step(progress::read(), now), now);
+            auto snap = progress::read();
+            if (shader_async::enabled()) {  // yoshiload NWIIU_COMPILE_OVERLAY corner badge
+                const auto st = shader_async::queue().stats();
+                snap.async_queued = st.queued;
+                snap.async_finished = st.built + st.failed;
+            }
+            progress::draw_card(renderer_, progress_overlay_.step(snap, now), now);
         }
         return true;
     }
@@ -11564,7 +11569,7 @@ private:
     std::string audio_experiment_mode_;
     std::unique_ptr<WiiUGpu> gpu_;
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
-    progress::Overlay progress_overlay_;
+    progress::Overlay progress_overlay_{progress::async_overlay_enabled()};
     WiiUGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
     std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
