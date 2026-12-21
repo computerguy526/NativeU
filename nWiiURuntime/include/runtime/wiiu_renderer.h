@@ -53,6 +53,7 @@
 #include "runtime/compile_card.h"
 #include "runtime/load_overlay.h"
 #include "runtime/present_hold.h"
+#include "runtime/frame_spike.h"
 #include "runtime/load_block.h"
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
@@ -3731,17 +3732,22 @@ private:
             }
         }
         const bool prio_mode = !prio_tag.empty();
-        const auto log_prewarm = [hold, start](const shcache::PrewarmResult& done) {
+        const auto log_prewarm = [this, hold, start](const shcache::PrewarmResult& done) {
             std::fprintf(stderr,
                          "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
-                         "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d\n",
+                         "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d "
+                         "unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu pipelines=%zu\n",
                          static_cast<unsigned long long>(done.entries),
                          static_cast<unsigned long long>(done.built),
                          static_cast<unsigned long long>(done.skipped),
                          static_cast<unsigned long long>(done.failed), hold ? 1 : 0,
                          static_cast<unsigned long long>(SDL_GetTicks() - start),
                          static_cast<unsigned long long>(spirvopt::runs()),
-                         msl::opt_cache_enabled() ? 1 : 0);
+                         msl::opt_cache_enabled() ? 1 : 0,
+                         static_cast<unsigned long long>(done.unresolved_vs),
+                         static_cast<unsigned long long>(done.unresolved_ps),
+                         static_cast<unsigned long long>(done.unresolved_legacy),
+                         gpu_ ? gpu_->pipeline_count() : size_t{0});
         };
         const auto commit_scan_marker = [pending = scan_marker_pending,
                                          dir = cache->disk().dir()](const shcache::PrewarmResult& r) {
@@ -9154,6 +9160,7 @@ private:
         }
         ++swap_count_;
         event_pump_.presented();
+        spike_step();  // yoshismooth NWIIU_SPIKE_LOG
         swap_base_draw_ = state.draw_count;
         if (swap_count_ % progress::kLiveCountSwaps == 0) {  // csshaderlist S0
             framelog::print("%s\n",
@@ -9491,6 +9498,30 @@ private:
     }
 
     // yoshiseam NWIIU_PRESENT_HOLD: true = skip this swap's present (window keeps the previous frame).
+    // yoshismooth: per-flip spike log (NWIIU_SPIKE_LOG=1, threshold NWIIU_SPIKE_MS, default 20).
+    void spike_step() {
+        static const bool on = framespike::parse_enabled(NWII_CACHED_GETENV("NWIIU_SPIKE_LOG"));
+        if (!on) return;
+        if (!spike_log_.on()) {
+            spike_log_ = framespike::Log(true, framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_SPIKE_MS"), 20));
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - spike_last_).count();
+        spike_last_ = now;
+        framespike::Sample c;
+        if (shader_async::enabled()) c.async_skipped = shader_async::queue().stats().skipped_draws;
+        const auto pc = progress::read();
+        c.async_built = pc.live_async;
+        c.live_pipeline = pc.live_pipeline;
+        c.live_translate = pc.live_translate;
+        if (gpu_) c.pipelines = gpu_->pipeline_count();
+        c.tex_late = tex_preload_stats_.miss_announced + tex_preload_stats_.miss_unknown;
+        c.tex_adopt_ns = tex_preload_stats_.ns_adopt;
+        c.holds = spike_holds_;
+        const std::string line = spike_log_.step(swap_count_, ms, c);
+        if (!line.empty()) framelog::print("%s\n", line.c_str());
+    }
+
     bool present_hold_step(bool card_showing) {
         static const bool swap_log = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_SWAP_SKIP_LOG");
@@ -9515,6 +9546,7 @@ private:
         const bool was = hold_gate_.holding();
         const bool hold = hold_gate_.step(progress::now_ms(), delta,
                                           present_hold_shown_ && !card_showing);
+        if (hold) ++spike_holds_;
         const uint64_t built = shader_async::queue().stats().built;
         const uint64_t now = progress::now_ms();
         if (swap_log && (delta != 0 || hold)) {
@@ -12270,6 +12302,9 @@ private:
         [](const char* name) { return std::getenv(name); })};
     uint64_t hold_skipped_base_{};
     bool present_hold_shown_{};
+    framespike::Log spike_log_;
+    std::chrono::steady_clock::time_point spike_last_{};
+    uint64_t spike_holds_{};
     // yoshitrans NWIIU_LOAD_BLOCK
     loadblock::Window load_block_{loadblock::config_from_env(
         [](const char* k) { return std::getenv(k); })};
