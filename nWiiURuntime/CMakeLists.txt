@@ -10,6 +10,11 @@ foreach(lib spirv-cross-c spirv-cross-msl spirv-cross-glsl spirv-cross-hlsl spir
     list(APPEND SPIRV_CROSS_LIBS ${SPVX_${lib}})
 endforeach()
 
+# zstd (BSD-3-Clause): compressed shader cache entries (zcache.h). Static when a
+# libzstd.a is installed, so a built app has no extra dylib to ship.
+find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
+find_library(ZSTD_LIBRARY NAMES libzstd.a zstd REQUIRED)
+
 # Public-domain LZMA SDK 9.20, matching the guest lzma920 import ABI.
 set(lzma920_sources third_party/lzma920/LzmaDec.c third_party/lzma920/Lzma2Dec.c)
 set_source_files_properties(${lzma920_sources} PROPERTIES LANGUAGE CXX)
@@ -27,7 +32,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
-                                  src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
+                                  src/shader_cache.cpp src/zcache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp src/sharc.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
@@ -55,7 +60,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set_source_files_properties(src/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NWIIU_LATTE_CPP_SHA}-${NWIIU_LATTE_H_SHA}\"")
 target_include_directories(nwiiu_runtime PUBLIC include)
-target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR} third_party/lzma920)
+target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR} ${ZSTD_INCLUDE_DIR} third_party/lzma920)
+target_link_libraries(nwiiu_runtime PUBLIC ${ZSTD_LIBRARY})
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC
                                            ${SPIRV_CROSS_LIBS})
 # Optional: shader optimization stays opt-in and has an identity fallback on
@@ -437,6 +443,10 @@ add_executable(native_movie_test tests/native_movie_test.cpp)
 target_link_libraries(native_movie_test PRIVATE nwiiu_runtime)
 target_include_directories(native_movie_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME native_movie_test COMMAND native_movie_test)
+add_executable(zcache_test tests/zcache_test.cpp)
+target_link_libraries(zcache_test PRIVATE nwiiu_runtime)
+target_include_directories(zcache_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME zcache_test COMMAND zcache_test)
 add_executable(shader_cache_test tests/shader_cache_test.cpp)
 target_link_libraries(shader_cache_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_cache_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -786,6 +796,8 @@ add_executable(heap_replay tools/heap_replay.cpp)
 target_link_libraries(heap_replay PRIVATE nwiiu_runtime)
 add_executable(nwiiu_shader_scan tools/shader_scan.cpp)
 target_link_libraries(nwiiu_shader_scan PRIVATE nwiiu_runtime)
+add_executable(nwiiu_cache_pack tools/cache_pack.cpp)
+target_link_libraries(nwiiu_cache_pack PRIVATE nwiiu_runtime)
 add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
 target_link_libraries(nwiiu_pipeline_merge PRIVATE nwiiu_runtime)
 
