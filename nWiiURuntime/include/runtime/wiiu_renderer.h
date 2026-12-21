@@ -9212,16 +9212,29 @@ private:
         const bool was = hold_gate_.holding();
         const bool hold = hold_gate_.step(progress::now_ms(), delta,
                                           present_hold_shown_ && !card_showing);
+        const uint64_t built = shader_async::queue().stats().built;
+        const uint64_t now = progress::now_ms();
+        if (!hold && delta != 0) {
+            hold_leaked_ += delta;  // a frame with skipped draws was presented after all
+        }
         if (hold && !was) {
+            hold_on_swap_ = swap_count_;
+            hold_on_ms_ = now;
+            hold_built_base_ = built;
             std::fprintf(stderr, "PRESENT-HOLD on swap=%llu skipped=%u\n",
                          static_cast<unsigned long long>(swap_count_), delta);
         } else if (was && !hold) {
             std::fprintf(stderr,
-                         "PRESENT-HOLD off swap=%llu episodes=%llu held=%llu expired=%llu\n",
+                         "PRESENT-HOLD off swap=%llu held_swaps=%llu ms=%llu built_during=%llu "
+                         "episodes=%llu held_total=%llu expired=%llu leaked_skipped=%llu\n",
                          static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(swap_count_ - hold_on_swap_),
+                         static_cast<unsigned long long>(now - hold_on_ms_),
+                         static_cast<unsigned long long>(built - hold_built_base_),
                          static_cast<unsigned long long>(hold_gate_.episodes()),
                          static_cast<unsigned long long>(hold_gate_.held_swaps()),
-                         static_cast<unsigned long long>(hold_gate_.expired()));
+                         static_cast<unsigned long long>(hold_gate_.expired()),
+                         static_cast<unsigned long long>(hold_leaked_));
         }
         return hold;
     }
@@ -11907,6 +11920,7 @@ private:
         [](const char* name) { return std::getenv(name); })};
     uint64_t hold_skipped_base_{};
     bool present_hold_shown_{};
+    uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
     // pmload NWIIU_LOAD_OVERLAY
     loadscreen::Detector load_det_{loadscreen::config_from_env(
         [](const char* name) { return std::getenv(name); })};
