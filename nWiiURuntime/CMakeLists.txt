@@ -722,6 +722,13 @@ if(TARGET SDL3::SDL3)
     add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
     set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
 
+    # nu-pad: stick emulation bits through VPADRead, SDL virtual pad -> pad thread -> guest
+    add_executable(pad_stick_e2e_test tests/pad_stick_e2e_test.cpp)
+    target_link_libraries(pad_stick_e2e_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(pad_stick_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME pad_stick_e2e_test COMMAND pad_stick_e2e_test)
+    set_tests_properties(pad_stick_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(sdl_present_geometry_test tests/sdl_present_geometry_test.cpp)
     target_link_libraries(sdl_present_geometry_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(sdl_present_geometry_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -806,6 +813,17 @@ add_test(NAME gx2_tv_mode_test COMMAND gx2_tv_mode_test)
 add_executable(pad_script_test tests/pad_script_test.cpp)
 target_include_directories(pad_script_test PRIVATE include)
 add_test(NAME pad_script_test COMMAND pad_script_test)
+
+# nu-pad: stick -> four directions, and the lock-free pad thread / latch
+add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
+target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)
+add_test(NAME stick_dpad_test COMMAND stick_dpad_test)
+
+add_executable(pad_fast_test tests/pad_fast_test.cpp)
+target_include_directories(pad_fast_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(pad_fast_test PRIVATE ZLIB::ZLIB Threads::Threads)
+add_test(NAME pad_fast_test COMMAND pad_fast_test)
 
 add_executable(load_overlay_test tests/load_overlay_test.cpp)
 target_link_libraries(load_overlay_test PRIVATE nwiiu_runtime)

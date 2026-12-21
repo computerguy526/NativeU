@@ -237,6 +237,9 @@ public:
 #endif
         run_startup_prewarm();
         input_controls_.initialize();
+        // nu-pad: the gamepad is sampled on its own thread, the guest reads the
+        // latest state lock-free (NWIIU_PAD_THREAD=0 = sample on this thread).
+        cafe_.set_fast_pad(input_controls_.fast_latch());
         gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
