@@ -18,7 +18,7 @@ if [ -e "$LOCK" ] && ! head -c4 "$LOCK" | grep -q '^free'; then echo "LOCK held:
 mkdir -p "$OUT/home/saves/slot-255"
 python3 "$T/yoshi_save.py" edit "$SAVE" "$OUT/home/saves/slot-255/savedata.dat" --at "$COURSE" >/dev/null || exit 4
 python3 "$T/yoshi_route.py" "$OUT/pad.txt" --style rightrun --end ${END_SWAP:-11000} || exit 4
-echo "owner=yoshi_profile purpose=$TAG $COURSE ${SECS}s since=$(date +%H:%M)" > "$LOCK"
+echo "owner=${OWNER:-yoshi_profile} purpose=\"AUTOMATED TEST\" $TAG $COURSE ${SECS}s since=$(date +%H:%M)" > "$LOCK"
 trap 'echo "free (yoshi_profile $TAG done $(date +%H:%M))" > "$LOCK"; [ "${LOCK##*/}" = LOCK ] && rm -f "$LOCK"' EXIT
 export NWIIU_USER_DIR=$OUT/home NWIIU_MUTE=1 NWIIU_RUMBLE=0 NWIIU_HAPTICS=0 NWIIU_TITLE_FPS=1 SDL_AUDIO_DRIVER=dummy
 export NWIIU_PROFILE=${NWIIU_PROFILE:-yoshi-fast} NWIIU_TITLE_CONFIG=$CFG NWIIU_PAD_SCRIPT=$OUT/pad.txt
