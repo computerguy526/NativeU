@@ -12,7 +12,7 @@ import argparse
 
 
 def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60, jump_every=50, hold=100, steps=None,
-          style="plain"):
+          style="plain", door_every=0):
     out = []
     wander = style == "wander"
     t = 200
@@ -31,6 +31,19 @@ def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60,
         out.append("%d RIGHT %d" % (t, hold))
         t += hold
     t = walk_from
+    if style == "rightrun" and door_every:
+        # nucps1: W1-7 parks Yoshi at a door (enter = UP alone). Every door_every swaps the RIGHT hold stops 25 swaps
+        # early and UP is tapped alone in the gap, so doors on the way right get entered.
+        out = [l for l in out if not (l.split()[1] == "RIGHT" and int(l.split()[0]) >= walk_from)]
+        t = walk_from
+        while t < end:
+            if (t - walk_from) % door_every == door_every - hold:
+                out.append("%d RIGHT %d" % (t, hold - 25))
+                out.append("%d UP 10" % (t + hold - 20))
+            else:
+                out.append("%d RIGHT %d" % (t, hold))
+            t += hold
+        t = walk_from
     if style == "rightrun":
         # yoshiperf: deterministic profile route. RIGHT held all the time, a jump (A held 14 frames) every 90 swaps
         # (~1.5 s at 60 fps), a dash/yarn tap (Y) every 360 swaps.
@@ -122,6 +135,7 @@ def main():
     ap.add_argument("--gate", help="gate walk, e.g. UP:40,RIGHT:15,DOWN:10 (World 1 -> 1-1)")
     ap.add_argument("--hops", help="node hops after the gate walk, e.g. LEFT,UP (1-1 -> 1-2 -> 1-4)")
     ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander", "rightrun"])
+    ap.add_argument("--door-every", type=int, default=0, help="rightrun: tap UP alone every N swaps (enter doors)")
     ap.add_argument("--steps-at", type=int, default=3300,
                     help="swap of the first gate move (map_steps t0); nucps1: 1400 when the map is up by ~1200")
     ap.add_argument("--steps", help="file with the map-walk + enter lines (replaces the plain A presses)")
@@ -131,7 +145,7 @@ def main():
         gate = [(x.split(":")[0], int(x.split(":")[1])) for x in a.gate.split(",") if x]
         steps, a.walk_from = map_steps(gate, [h for h in (a.hops or "").split(",") if h], t0=a.steps_at)
     with open(a.out, "w") as f:
-        f.write("\n".join(route(a.map_swap, a.card_swap, a.walk_from, a.end, steps=steps, style=a.style)) + "\n")
+        f.write("\n".join(route(a.map_swap, a.card_swap, a.walk_from, a.end, steps=steps, style=a.style, door_every=a.door_every)) + "\n")
 
 
 if __name__ == "__main__":

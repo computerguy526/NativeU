@@ -42,6 +42,17 @@ class RouteTest(unittest.TestCase):
                                 "--style", style, "--end", "5000"], check=True, capture_output=True)
                 self.assertTrue(os.path.getsize(out) > 0)
 
+    def test_rightrun_door_every_taps_up_alone(self):
+        # nucps1: W1-7 needs UP alone at the first door; RIGHT must be released before every UP tap.
+        r = parse(R.route(walk_from=3000, end=6000, style="rightrun", door_every=300))
+        ups = [x for x in r if x[1] == "UP"]
+        self.assertEqual(len(ups), 10)
+        for t, _, n in ups:
+            held = [x for x in r if x[1] == "RIGHT" and x[0] <= t < x[0] + x[2]]
+            self.assertEqual(held, [], "RIGHT held during UP at %d" % t)
+        self.assertEqual(parse(R.route(walk_from=3000, end=6000, style="rightrun")),
+                         parse(R.route(walk_from=3000, end=6000, style="rightrun", door_every=0)))
+
     def test_flutter_style_has_held_jumps(self):
         r = parse(R.route(end=5000, style="flutter"))
         self.assertTrue(any(x[1] == "A" and x[2] >= 40 for x in r))
