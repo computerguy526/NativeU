@@ -20,8 +20,8 @@ class TapRouteTest(unittest.TestCase):
         r = parse(R.tap_route("UP:25,LEFT:25", end=6000))
         taps = [x for x in r if x[1] in ("UP", "LEFT") and x[0] < 3600]
         self.assertEqual(taps, [(3300, "UP", 25), (3400, "LEFT", 25)])
-        late_a = [x for x in r if 3500 <= x[0] < 4200 and x[1] == "A"]
-        self.assertEqual(len(late_a), 4)
+        late_a = [x for x in r if 3500 <= x[0] < 4900 and x[1] == "A"]
+        self.assertEqual(len(late_a), 10)
         self.assertEqual([x[0] for x in r], sorted(x[0] for x in r))
         self.assertTrue(all(x[0] < 6000 + 300 for x in r))  # wander cycles may overshoot `end` slightly
 

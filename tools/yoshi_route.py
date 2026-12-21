@@ -91,10 +91,10 @@ def tap_route(spec, end=4900, g0=3300, style="wander", boot_step=60):
         out.append("%d %s %s" % (t, d, n))
         t += 100
     t += 300  # the walk to the node takes longer in some worlds (W3: ~400 swaps); an early A is lost
-    for i in range(4):
+    for i in range(10):  # repeated A: how long the walk to the node takes depends on wall time (frame dumps, load)
         out.append("%d A 4" % (t + 120 * i))
     if style == "wander":
-        out += wander_lines(t + 480 + 600, end)
+        out += wander_lines(t + 1200 + 300, end)
     return sorted(out, key=lambda l: int(l.split()[0]))
 
 
