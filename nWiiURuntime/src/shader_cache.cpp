@@ -1,3 +1,4 @@
+#include "runtime/thread_role.h"
 #include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
 #include "runtime/zcache.h"
@@ -1503,6 +1504,7 @@ ShaderCache* ShaderCache::instance() {
                     c->disk().set_page_in_journal(journal);
                 }
                 std::thread([dir = default_dir(), cap, mode, listed = std::move(listed), journal] {
+                    ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
                     const auto t0 = std::chrono::steady_clock::now();
                     uint64_t files = 0;
                     std::vector<std::string> missing;
@@ -2155,7 +2157,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     const unsigned n = std::max(1u, threads != 0 ? threads : default_threads());
     std::vector<std::thread> pool;
     for (unsigned i = 1; i < n; ++i) {
-        pool.emplace_back(worker);
+        pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); });
     }
     worker();
     for (auto& t : pool) {

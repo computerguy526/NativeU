@@ -76,6 +76,10 @@ public:
     CPUContext& context(uint32_t thread_address);
     const CPUContext& context(uint32_t thread_address) const;
 
+    // nxspeed: nanoseconds the coop guest thread spent inside run() (NWIIU_RENDER_THREAD=1); 0 when the
+    // guest runs on the caller. With the live render thread the caller's wall time in run() is max(guest,
+    // render); this is the guest's own share (bench rows on the Switch).
+    uint64_t coop_guest_ns() const;
     ExecutionStop run(uint64_t global_instruction_budget,
                       uint64_t quantum);
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/thread_role.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
@@ -2382,6 +2383,7 @@ private:
                 std::vector<std::exception_ptr> errors(bands);
                 for (uint32_t t = 1; t < bands; ++t) {
                     workers.emplace_back([&, t] {
+                        ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
                         const auto [lo, hi] = bcn_band(t, bands, value.height);
                         Use use(value.image, value.image_size, bulk.data(), lo, hi);
                         try {

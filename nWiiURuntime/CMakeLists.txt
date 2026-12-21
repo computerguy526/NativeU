@@ -129,6 +129,11 @@ add_executable(nx_usb_log_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_us
 target_include_directories(nx_usb_log_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
 target_link_libraries(nx_usb_log_test PRIVATE Threads::Threads)
 add_test(NAME nx_usb_log_test COMMAND nx_usb_log_test)
+# nxspeed: host thread roles -> cores (Switch pinning hook), header-only.
+add_executable(thread_role_test tests/thread_role_test.cpp)
+target_include_directories(thread_role_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(thread_role_test PRIVATE Threads::Threads)
+add_test(NAME thread_role_test COMMAND thread_role_test)
 add_executable(nx_env_defaults_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_env_defaults_test.cpp)
 target_include_directories(nx_env_defaults_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
 add_test(NAME nx_env_defaults_test COMMAND nx_env_defaults_test)
