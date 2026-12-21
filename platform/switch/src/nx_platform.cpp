@@ -131,6 +131,9 @@ void log_open(const char* path) {
     if (g_log == nullptr) g_log = std::fopen(path, "w");
 }
 
+static bool g_echo = false;
+void log_echo(bool on) { g_echo = on; }
+
 void log_close() {
     std::lock_guard lock(g_log_mutex);
     if (g_log != nullptr) std::fclose(g_log);
@@ -144,6 +147,7 @@ void log(const char* fmt, ...) {
     std::vsnprintf(buffer, sizeof buffer, fmt, args);
     va_end(args);
     svcOutputDebugString(buffer, std::strlen(buffer));
+    if (g_echo) std::fprintf(stderr, "%s\n", buffer);
     std::lock_guard lock(g_log_mutex);
     if (g_log != nullptr) {
         std::fprintf(g_log, "%s\n", buffer);

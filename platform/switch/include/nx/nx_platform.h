@@ -10,6 +10,8 @@ namespace nwii::nx {
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void log_open(const char* path);
 void log_close();
+// nxperf: also print every log line to stderr (set when stdout/stderr are an nxlink socket: `nxlink -s`).
+void log_echo(bool on);
 
 // K=V lines from a text file into the process environment (the runtime reads NWIIU_* via getenv).
 int load_env_file(const char* path);
