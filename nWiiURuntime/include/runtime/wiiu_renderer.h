@@ -8141,6 +8141,42 @@ private:
         so_stats_.wait_ns += cpprof::now_ns() - t0;
         so_batch_.clear();
     }
+    // yoshidraw NWIIU_SO_HOIST=<depth> (needs NWIIU_SO_BATCH): after queueing a
+    // stream-out draw, queue the stream-out of the following queued draw
+    // commands too (in order, each under its own snapshot view), so the yarn
+    // draws in between find all their records in ONE flush. Stops at the first
+    // non-draw command (clears, copies, surface ops, swaps may move memory),
+    // at a stream-out draw that reads a pending record, or after `depth`.
+    void so_hoist() {
+        if (current_view_ == nullptr || live_shadow_ || movie_active()) return;
+        uint64_t next = so_hoisted_.empty() ? current_ticket_ : so_hoisted_.back();
+        const uint8_t* base = live_snap_ ? live_snap_->base() : nullptr;
+        for (size_t i = 1; i <= so_hoist_depth_; ++i) {
+            auto* c = live_ring_->peek_ahead(i);
+            if (c == nullptr || c->surface || c->event != Gx2Event::draw) break;
+            const uint64_t ticket = current_ticket_ + i;
+            if (ticket <= next) continue;  // queued by an earlier hoist
+            const auto& st = c->state;
+            if (st.stream_out.draw_mask == 0) continue;
+            if (!st.color_buffers[0].valid || so_batch_.reads_pending(st)) break;
+            const rthread::SnapView v(c->snaps.data(), c->snaps.size(), base, &so_hoist_sorted_);
+            const auto* saved_live = current_live_;
+            current_live_ = c;
+            mem_.overlay(&v);
+            try {
+                run_stream_out(st);
+            } catch (...) {
+                mem_.overlay(current_view_);
+                current_live_ = saved_live;
+                throw;
+            }
+            mem_.overlay(current_view_);
+            current_live_ = saved_live;
+            so_hoisted_.push_back(ticket);
+            next = ticket;
+            ++so_stats_.hoisted;
+        }
+    }
     void so_report(unsigned long long swap) {
         if (so_batch_mode_ == 0 || so_stats_.flushes == 0) return;
         std::string reasons;
@@ -8150,8 +8186,9 @@ private:
                           static_cast<unsigned long long>(so_stats_.reasons[i]));
             reasons += text;
         }
-        framelog::print("SO-BATCH swap=%llu jobs=%llu flushes=%llu jobs_per_flush=%.2f ms_per_flush=%.3f%s\n",
+        framelog::print("SO-BATCH swap=%llu jobs=%llu hoisted=%llu flushes=%llu jobs_per_flush=%.2f ms_per_flush=%.3f%s\n",
                         swap, static_cast<unsigned long long>(so_stats_.jobs),
+                        static_cast<unsigned long long>(so_stats_.hoisted),
                         static_cast<unsigned long long>(so_stats_.flushes),
                         static_cast<double>(so_stats_.jobs) / static_cast<double>(so_stats_.flushes),
                         so_stats_.wait_ns / 1e6 / static_cast<double>(so_stats_.flushes), reasons.c_str());
@@ -8162,8 +8199,20 @@ private:
         framecost::Scope draw_cost(framecost::Draw);
         // yoshidraw NWIIU_SO_BATCH: pending stream-out records this draw (or
         // this stream-out draw's own inputs) read must be in memory first.
-        if (!so_batch_.empty() && so_batch_.reads_pending(state)) so_flush(sobatch::Read);
-        if (state.stream_out.draw_mask != 0) run_stream_out(state);
+        bool so_hoisted = false;
+        while (!so_hoisted_.empty() && so_hoisted_.front() < current_ticket_) so_hoisted_.pop_front();
+        if (current_live_ != nullptr && !so_hoisted_.empty() && so_hoisted_.front() == current_ticket_) {
+            so_hoisted_.pop_front();
+            so_hoisted = true;  // yoshidraw NWIIU_SO_HOIST: its stream-out already queued
+        }
+        // A hoisted stream-out draw of a primitive the GPU path skips reads nothing.
+        const bool reads = !(so_hoisted && !drawprep::triangle_expandable(state.last_draw.mode) &&
+                             !draws_lines(state.last_draw.mode));
+        if (reads && !so_batch_.empty() && so_batch_.reads_pending(state)) so_flush(sobatch::Read);
+        if (state.stream_out.draw_mask != 0 && !so_hoisted) {
+            run_stream_out(state);
+            if (so_hoist_depth_ != 0 && so_batching()) so_hoist();
+        }
         if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
@@ -11536,6 +11585,8 @@ private:
                         }
                         swap = command->event == Gx2Event::swap_scan_buffers;
                         current_live_ = command;
+                        current_view_ = &view;
+                        current_ticket_ = live_ring_->completed() + 1;
                         mem_.overlay(&view);
                         if (cpprof::on()) {
                             cpprof::prof().event(cpprof::EvIntake, static_cast<uint64_t>(
@@ -11545,6 +11596,7 @@ private:
                         execute(command->event, command->state, nullptr);
                         mem_.overlay(nullptr);
                         current_live_ = nullptr;
+                        current_view_ = nullptr;
                         if (checked) {
                             mem_.check(nullptr);
                             live_check_.end();
@@ -11552,7 +11604,9 @@ private:
                     }
                 } catch (...) {
                     current_live_ = nullptr;
+                    current_view_ = nullptr;
                     so_batch_.clear();
+                    so_hoisted_.clear();
                     mem_.overlay(nullptr);
                     mem_.check(nullptr);
                     if (live_check_.active()) live_check_.end();
@@ -12090,6 +12144,11 @@ private:
     int so_batch_mode_{sobatch::parse_mode(std::getenv("NWIIU_SO_BATCH"))};
     sobatch::Batch so_batch_;
     sobatch::Stats so_stats_;
+    size_t so_hoist_depth_{sobatch::parse_hoist(std::getenv("NWIIU_SO_HOIST"))};
+    std::deque<uint64_t> so_hoisted_;  // tickets whose stream-out is already queued
+    std::vector<rthread::SnapView::Sorted> so_hoist_sorted_;
+    const rthread::SnapView* current_view_{};  // render thread only
+    uint64_t current_ticket_{};
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
         ? std::make_unique<Gx2StreamPool>() : nullptr};
     uint64_t prep_seen_invalidates_{};

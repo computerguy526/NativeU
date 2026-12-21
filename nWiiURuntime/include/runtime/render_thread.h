@@ -207,6 +207,14 @@ public:
         if (tail == head_.load(std::memory_order_seq_cst)) return nullptr;
         return &slots_[tail & mask_];
     }
+    // yoshidraw NWIIU_SO_HOIST: the i-th queued command after the oldest
+    // (i = 0 is peek()), or nullptr past the newest published one. Consumer only;
+    // the producer never writes a published slot before it is completed.
+    T* peek_ahead(size_t i) {
+        const uint64_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail + i >= head_.load(std::memory_order_seq_cst)) return nullptr;
+        return &slots_[(tail + i) & mask_];
+    }
     // Marks the command from peek() finished and releases its fence.
     void complete() {
         const auto completed = tail_.load(std::memory_order_relaxed) + 1;

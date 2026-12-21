@@ -3,6 +3,7 @@
 // bases, and a CPU model showing that a batched schedule leaves every reader
 // and the final memory exactly as one-round-trip-per-draw does.
 #include "runtime/so_batch.h"
+#include "runtime/render_thread.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -29,6 +30,9 @@ void test_parse() {
     test::require(sobatch::parse_mode("") == 0 && sobatch::parse_mode("0") == 0, "0 / empty = off");
     test::require(sobatch::parse_mode("1") == 1, "1 = on");
     test::require(sobatch::parse_mode("2") == 2, "2 = own queue");
+    test::require(sobatch::parse_hoist(nullptr) == 0 && sobatch::parse_hoist("0") == 0, "hoist off");
+    test::require(sobatch::parse_hoist("1") == 256 && sobatch::parse_hoist("64") == 64, "hoist depth");
+    test::require(sobatch::parse_hoist("99999") == 2048, "hoist depth capped at the ring");
 }
 
 void test_ranges() {
@@ -187,9 +191,28 @@ void test_equivalence() {
     test::require(rb[1][0] == value(1, 8) && rb[1][15] == value(2, 7), "read spans two jobs");
     test::require(rb[2][0] == value(5, 0) && rb[2][4] == value(4, 4), "overlapping later job wins");
 }
+// Ring::peek_ahead (hoist look-ahead) and waiting_ticket (Idle rule input).
+void test_ring_peek_ahead() {
+    rthread::Ring<int> ring(8, 0);
+    test::require(ring.peek_ahead(0) == nullptr, "empty ring");
+    for (int i = 0; i < 3; ++i) {
+        ring.begin() = 10 + i;
+        ring.commit();
+    }
+    test::require(ring.peek_ahead(0) == ring.peek() && *ring.peek_ahead(0) == 10, "0 = oldest");
+    test::require(*ring.peek_ahead(2) == 12 && ring.peek_ahead(3) == nullptr, "newest published");
+    ring.complete();
+    test::require(*ring.peek_ahead(0) == 11 && *ring.peek_ahead(1) == 12 && ring.peek_ahead(2) == nullptr,
+                  "moves with the tail");
+    test::require(ring.waiting_ticket() == 0, "nobody parked");
+    test::require(sobatch::flush_before_complete(true, ring.submitted(), ring.completed(),
+                                                 ring.waiting_ticket()) == false,
+                  "two commands queued: keep batching");
+}
 }  // namespace
 
 int main() {
+    test_ring_peek_ahead();
     test_parse();
     test_ranges();
     test_reserve();

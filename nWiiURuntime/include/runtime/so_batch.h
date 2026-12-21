@@ -164,8 +164,16 @@ inline bool flush_before_complete(bool pending, uint64_t submitted, uint64_t com
     return submitted <= this_ticket || waiting_ticket == this_ticket;
 }
 
+// NWIIU_SO_HOIST: how many queued commands to look ahead (0 off, "1" = 256).
+inline size_t parse_hoist(const char* v) {
+    if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+    const unsigned long n = std::strtoul(v, nullptr, 10);
+    return n <= 1 ? 256 : std::min<unsigned long>(n, 2048);
+}
+
 struct Stats {
     uint64_t jobs{};
+    uint64_t hoisted{};
     uint64_t flushes{};
     std::array<uint64_t, kReasons> reasons{};
     uint64_t wait_ns{};
