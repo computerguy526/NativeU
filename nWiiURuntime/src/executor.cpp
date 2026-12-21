@@ -170,6 +170,10 @@ Executor::Executor(ExecutionImage& image)
         const long value = std::strtol(mode, nullptr, 10);
         native_chain_ = value < 0 ? 0 : (value > 2 ? 2 : static_cast<int>(value));
     }
+    if (const char* slack = std::getenv("NWIIU_SLICE_SLACK"); slack != nullptr) {
+        const long value = std::strtol(slack, nullptr, 10);
+        slice_slack_ = value < 0 ? 0 : (value > 1024 ? 1024 : static_cast<uint32_t>(value));
+    }
 }
 
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
@@ -1716,7 +1720,8 @@ ExecutionSlice Executor::run_slice(
         }
         if (native != nullptr &&
             native->instruction_count <=
-                absolute_instruction_endpoint - cpu.instruction_count) {
+                absolute_instruction_endpoint - cpu.instruction_count +
+                    slice_slack_) {
             ++counts.dispatches;
             cpu.current_instruction.reset();
             cpu.native_instruction_endpoint = absolute_instruction_endpoint;
