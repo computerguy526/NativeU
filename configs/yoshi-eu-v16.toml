@@ -58,6 +58,11 @@ NWIIU_IDLE_SKIP = "1"
 # the 1-4 yarn-wall section (10 fps; sample: 84 % in the IDLE_SKIP sleep). 0 = never sleep while a
 # thread is runnable; untied (boot before pacing) keeps the legacy jump. runtime/idle_skip.h.
 NWIIU_IDLE_SKIP_TIED_US = "0"
+# yoshicolour 2026-12-21: the game clears its post-effect targets with GX2 special state 8 ("clear colour as
+# depth": colour memory bound as depth, one rect, clear value in pixel uniform register 0). Ignored, the glow
+# chain head was never cleared and stale content was blurred over the frame (washed-out picture). 1 = treat
+# a state-8 draw as a full-surface clear of the colour targets at that base. runtime/special_state.h.
+NWIIU_SPECIAL_STATE = "1"
 # Pacing: the console runs levels at 60 fps and the world map/hub at 30 fps
 # (Digital Foundry); forcing 60 on the hub doubles game speed (Cemu reports).
 # SWAP_PACE paces to the game's own GX2 swap interval on the 59.94 Hz grid

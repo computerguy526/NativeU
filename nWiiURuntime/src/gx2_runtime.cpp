@@ -5576,6 +5576,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetSpecialState", [this](CPUContext& cpu, GuestMemory&) {
             state_.special_state = {true, {cpu.gpr[3], cpu.gpr[4]}};
+            state_.special_flags =
+                specialstate::apply(state_.special_flags, cpu.gpr[3], cpu.gpr[4]);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

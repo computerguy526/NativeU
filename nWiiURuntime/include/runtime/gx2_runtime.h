@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include "runtime/gx2_stream_out.h"
+#include "runtime/special_state.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_visibility.h"
@@ -283,6 +284,8 @@ struct Gx2State {
     Gx2ScalarState<2> drc_scale;
     Gx2ScalarState<2> default_allocator;
     Gx2ScalarState<2> special_state;
+    // yoshicolour: on/off flag per GX2 special state id 0..8 (runtime/special_state.h).
+    uint16_t special_flags{};
     uint32_t swap_interval{1};
     uint64_t vsync_wait_count{};
     uint32_t swap_count{};

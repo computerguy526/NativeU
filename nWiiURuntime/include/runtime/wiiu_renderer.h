@@ -43,6 +43,7 @@
 #include "runtime/gx2_surface_copy.h"
 #include "runtime/gx2_surface_readback.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/special_state.h"
 #include "runtime/gx2_texture_extent.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
@@ -4744,6 +4745,9 @@ private:
         k.word((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
         k.word((uint64_t{d.index_type} << 32) ^ d.offset);
         k.word(e.instances);
+        if (uint64_t sw = 0; specialstate::prep_key_word(special_state_on_, state.special_flags, sw)) {
+            k.word(sw);  // yoshicolour: a reused plan never crosses a special-state change
+        }
         if (d.indexed && index_memo_mode_ != prepdraw::MemoMode::Off &&
             prepdraw::fast_index_hash_enabled()) {
             // nucp S1 NWIIU_PREP_INDEX_MEMO: same key words, digest memoised per swap.
@@ -7628,6 +7632,90 @@ private:
         }
     }
 
+    // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h): census of
+    // draws under special states; a state-8 (clear colour as depth) draw is a
+    // full-surface clear of every host colour target at the bound depth image
+    // to pixel uniform register 0. Returns true when the draw was consumed.
+    bool special_state_draw(const Gx2State& state) {
+        special_census_.add(state.special_flags);
+        for (const auto& line : special_census_.lines(swap_count_)) {
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+        if (specialstate::draw_action(true, state.special_flags) !=
+            specialstate::DrawAction::clear_as_depth) {
+            return false;
+        }
+        const uint32_t depth_image = state.depth_buffer_address != 0
+            ? depth_view_surface(state.depth_buffer_address).image : 0u;
+        const auto value = specialstate::clear_value(state.uniforms.pixel().data(),
+                                                     state.uniforms.pixel_valid());
+        target_dump_event(DumpEvent::clear);
+        std::vector<specialstate::TargetRef> refs;
+        std::vector<TargetKey> keys;
+        for (const auto& [key, texture] : gpu_targets_) {
+            refs.push_back({key[0], key[1], key[2], key[8]});
+            keys.push_back(key);
+        }
+        for (const auto& [key, software] : targets_) {
+            if (gpu_targets_.contains(key)) continue;
+            refs.push_back({key[0], key[1], key[2], key[8]});
+            keys.push_back(key);
+        }
+        const auto picks = specialstate::clear_targets(depth_image, refs);
+        ++special_clears_;
+        for (const size_t i : picks) {
+            const auto& key = keys[i];
+            const auto software = targets_.find(key);
+            if (const auto gpu = gpu_targets_.find(key); gpu != gpu_targets_.end() && gpu_) {
+                if (software != targets_.end()) pending_clears_.erase(software->second.texture);
+                gpu_->clear(gpu->second, value);
+                mark_color_write(key, 0);
+            } else if (software != targets_.end()) {
+                pending_clears_[software->second.texture] = value;
+            }
+            ++rt_.clears;
+            if (special_logged_ < 4) {
+                ++special_logged_;
+                std::fprintf(stderr, "SPECIAL-STATE 8 clear image=%08X %ux%u value=%g,%g,%g,%g\n",
+                             key[0], key[1], key[2], value[0], value[1], value[2], value[3]);
+            }
+        }
+        if (picks.empty() && special_logged_ < 4) {
+            ++special_logged_;
+            std::fprintf(stderr, "SPECIAL-STATE 8 no colour target image=%08X (no-op)\n",
+                         depth_image);
+        }
+        if (visual_trace_active()) {
+            std::fprintf(stderr, "VISSPECIAL8 swap=%llu d=%llu image=%08X targets=%zu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(state.draw_count), depth_image,
+                         picks.size());
+        }
+        return true;
+    }
+    // The helper leaves its colour-as-depth alias bound: a later draw whose
+    // depth image is also one of its colour images gets no depth attachment
+    // (it would depth-test against a stale host depth texture). Returns the
+    // unaliased copy, or nullptr when the draw is not aliased.
+    const Gx2State* special_state_unalias(const Gx2State& state) {
+        if (state.depth_buffer_address == 0) return nullptr;
+        std::array<uint32_t, 8> images{};
+        size_t count = 0;
+        for (const auto& buffer : state.color_buffers) {
+            if (buffer.valid && buffer.args[0] != 0) images[count++] = color_surface(buffer.args[0]).image;
+        }
+        const uint32_t depth_image = depth_view_surface(state.depth_buffer_address).image;
+        if (!specialstate::depth_aliases_color(true, depth_image, images.data(), count)) return nullptr;
+        if (!special_unalias_) special_unalias_ = std::make_unique<Gx2State>();
+        *special_unalias_ = state;
+        special_unalias_->depth_buffer_address = 0;
+        if (++special_unaliased_ <= 4) {
+            std::fprintf(stderr, "SPECIAL-STATE alias depth dropped image=%08X d=%llu\n",
+                         depth_image, static_cast<unsigned long long>(state.draw_count));
+        }
+        return special_unalias_.get();
+    }
+
     void clear(const Gx2State& state) {
         const auto descriptor = state.last_color_clear.args[0];
         if (color_array_on_ && gpu_ && desc_read32(descriptor) == kGx2SurfaceDim2DArray) {
@@ -9635,6 +9723,13 @@ private:
                     break;
                 }
                 dump_draw(state);
+                if (special_state_on_) {  // yoshicolour NWIIU_SPECIAL_STATE
+                    if (special_state_draw(state)) break;
+                    if (const Gx2State* unaliased = special_state_unalias(state)) {
+                        draw(*unaliased);
+                        break;
+                    }
+                }
                 draw(state);
                 break;
             case Gx2Event::copy_scan_buffer:
@@ -12084,6 +12179,12 @@ private:
     std::map<SDL_Texture*, std::array<float, 4>> pending_clears_;
     // pmrender: NWIIU_RASTER_STATE=1 (default off) - depth + raster state.
     bool raster_on_{raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"))};
+    // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h); off = legacy.
+    bool special_state_on_{envparse::flag(NWII_CACHED_GETENV("NWIIU_SPECIAL_STATE"))};
+    specialstate::Census special_census_;
+    uint64_t special_clears_{}, special_unaliased_{};
+    unsigned special_logged_{};
+    std::unique_ptr<Gx2State> special_unalias_;
     std::map<DepthMapKey, DepthEntry> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;
     struct RasterTrace {

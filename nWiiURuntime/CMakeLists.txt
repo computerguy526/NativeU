@@ -231,6 +231,10 @@ add_executable(idle_census_test tests/idle_census_test.cpp)
 target_include_directories(idle_census_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME idle_census_test COMMAND idle_census_test)
 
+add_executable(special_state_test tests/special_state_test.cpp)
+target_include_directories(special_state_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME special_state_test COMMAND special_state_test)
+
 add_executable(idle_skip_test tests/idle_skip_test.cpp)
 target_include_directories(idle_skip_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME idle_skip_test COMMAND idle_skip_test)
