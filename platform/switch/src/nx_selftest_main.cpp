@@ -82,6 +82,26 @@ int main(int, char**) {
               "GuestMemory legacy map/read/write (BE)");
     }
 
+    // runtime guest memory in fast (arena) mode: the arena is the Horizon window, map() commits it
+    {
+        runtime::GuestMemory memory(runtime::GmemMode::fast);
+        const bool arena = memory.has_arena();
+        nx::log("nxm1-selftest: fast GuestMemory arena=%d", arena);
+        if (arena) {
+            memory.map(0x10000000, 0x01000000, {true, true, false});  // 16 MiB "MEM2"
+            memory.map(0xF4000000, 0x00200000, {true, true, false});  // "MEM1"
+            memory.write32(0x10FFFFFC, 0xCAFEF00D, 0);
+            memory.write32(0xF4000040, 0x01020304, 0);
+            const auto w = nx::window_stats();
+            nx::log("nxm1-selftest: window committed=%llu MiB", (unsigned long long)(w.committed_bytes >> 20));
+            check(memory.read32(0x10FFFFFC, 0) == 0xCAFEF00D && memory.read32(0xF4000040, 0) == 0x01020304 &&
+                      w.committed_bytes >= (18ull << 20) && w.committed_bytes <= (24ull << 20),
+                  "GuestMemory fast arena on the Horizon window (eager commit per map)");
+        } else {
+            check(true, "fast GuestMemory fell back to legacy (no window on this host)");
+        }
+    }
+
     // threads: std::thread on libnx pthreads
     int value = 0;
     std::thread t([&] { value = 42; });

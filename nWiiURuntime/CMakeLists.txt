@@ -107,6 +107,16 @@ target_include_directories(nx_granule_map_test PRIVATE ${PROJECT_SOURCE_DIR}/pla
 target_link_libraries(nx_granule_map_test PRIVATE Threads::Threads)
 add_test(NAME nx_granule_map_test COMMAND nx_granule_map_test)
 
+# nxm1: host side of the deko3d shader route (SPIR-V -> deko3d GLSL -> uam), never part of a shipped app.
+add_library(nx_dk_glsl STATIC ${PROJECT_SOURCE_DIR}/platform/switch/tools/dk_glsl.cpp)
+target_include_directories(nx_dk_glsl PUBLIC ${PROJECT_SOURCE_DIR}/platform/switch/tools ${SPIRV_CROSS_INCLUDE_DIR})
+target_link_libraries(nx_dk_glsl PUBLIC ${SPIRV_CROSS_LIBS})
+add_executable(nx_dk_glsl_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dk_glsl_test.cpp)
+target_link_libraries(nx_dk_glsl_test PRIVATE nx_dk_glsl PkgConfig::SHADERC)
+add_test(NAME nx_dk_glsl_test COMMAND nx_dk_glsl_test)
+add_executable(nx_dksh_build ${PROJECT_SOURCE_DIR}/platform/switch/tools/nx_dksh_build.cpp)
+target_link_libraries(nx_dksh_build PRIVATE nx_dk_glsl nwiiu_runtime)
+
 add_executable(memory_test tests/memory_test.cpp)
 target_link_libraries(memory_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_test PRIVATE ../nWiiUAnalyzer/tests)

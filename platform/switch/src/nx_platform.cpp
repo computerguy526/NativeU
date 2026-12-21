@@ -19,7 +19,7 @@
 #include <string>
 
 #ifndef NWIIU_NX_HEAP_MB
-#define NWIIU_NX_HEAP_MB 1280
+#define NWIIU_NX_HEAP_MB 1024
 #endif
 // libnx sizes its heap from this before main(); the rest of the process pool backs the guest window.
 extern "C" {
@@ -169,9 +169,12 @@ int load_env_file(const char* path) {
 }
 
 WindowMode window_mode_from_env() {
+    // eager (default): memory.cpp commits each guest mapping (nwiiu_platform_commit). lazy additionally
+    // commits on first touch from the exception handler (hardware; Ryujinx's AppleHv backend aborts the host
+    // on guest data aborts instead of delivering them, probe 2026-12-21).
     const char* value = std::getenv("NWIIU_NX_WINDOW");
-    if (value == nullptr || std::strcmp(value, "lazy") == 0) return WindowMode::lazy;
-    if (std::strcmp(value, "eager") == 0) return WindowMode::eager;
+    if (value == nullptr || std::strcmp(value, "eager") == 0) return WindowMode::eager;
+    if (std::strcmp(value, "lazy") == 0) return WindowMode::lazy;
     return WindowMode::none;
 }
 
@@ -233,6 +236,10 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
         std::fflush(g_log);
     }
     svcExitProcess();
+}
+
+extern "C" bool nwiiu_platform_commit(void* address, uint64_t size) {
+    return nwii::nx::window_commit(address, size);
 }
 
 // ---- <sys/mman.h> ----
