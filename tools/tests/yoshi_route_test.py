@@ -32,6 +32,16 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(any(x[1] == "Y" for x in r))
         self.assertTrue(all(x[0] < 6000 for x in r))
 
+    def test_cli_accepts_every_style(self):
+        # nucps1: the CLI choices missed rightrun (yoshi_profile.sh failed before the boot).
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            for style in ("plain", "flutter", "wander", "rightrun"):
+                out = os.path.join(d, style + ".txt")
+                subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "yoshi_route.py"), out,
+                                "--style", style, "--end", "5000"], check=True, capture_output=True)
+                self.assertTrue(os.path.getsize(out) > 0)
+
     def test_flutter_style_has_held_jumps(self):
         r = parse(R.route(end=5000, style="flutter"))
         self.assertTrue(any(x[1] == "A" and x[2] >= 40 for x in r))

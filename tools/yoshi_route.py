@@ -121,7 +121,7 @@ def main():
     ap.add_argument("--end", type=int, default=9000)
     ap.add_argument("--gate", help="gate walk, e.g. UP:40,RIGHT:15,DOWN:10 (World 1 -> 1-1)")
     ap.add_argument("--hops", help="node hops after the gate walk, e.g. LEFT,UP (1-1 -> 1-2 -> 1-4)")
-    ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander"])
+    ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander", "rightrun"])
     ap.add_argument("--steps", help="file with the map-walk + enter lines (replaces the plain A presses)")
     a = ap.parse_args()
     steps = open(a.steps).read().splitlines() if a.steps else None
