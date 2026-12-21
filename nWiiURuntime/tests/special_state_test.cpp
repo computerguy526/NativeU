@@ -69,6 +69,13 @@ int main() {
     const std::vector<ss::TargetRef> twins{{0x20000000, 320, 180, 0}, {0x20000000, 640, 360, 0}};
     test::require(ss::clear_targets(0x20000000, twins).size() == 2, "every target at the base clears");
 
+    // Missing target: created from the bound alias colour buffer only.
+    test::require(ss::create_from_bound(0x20000000, 0x20000000, 0, 854, 480), "alias bound: create");
+    test::require(!ss::create_from_bound(0x20000000, 0x30000000, 0, 854, 480), "other colour: no-op");
+    test::require(!ss::create_from_bound(0x20000000, 0x20000000, 1, 854, 480), "slice view: no-op");
+    test::require(!ss::create_from_bound(0, 0, 0, 854, 480), "nothing bound: no-op");
+    test::require(!ss::create_from_bound(0x20000000, 0x20000000, 0, 0, 0), "empty surface: no-op");
+
     // Depth alias drop.
     const std::array<uint32_t, 2> colours{0x20000000, 0x30000000};
     test::require(ss::depth_aliases_color(true, 0x20000000, colours.data(), colours.size()),

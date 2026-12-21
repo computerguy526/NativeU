@@ -7638,8 +7638,16 @@ private:
     // to pixel uniform register 0. Returns true when the draw was consumed.
     bool special_state_draw(const Gx2State& state) {
         special_census_.add(state.special_flags);
-        for (const auto& line : special_census_.lines(swap_count_)) {
-            std::fprintf(stderr, "%s\n", line.c_str());
+        if (const auto lines = special_census_.lines(swap_count_); !lines.empty()) {
+            for (const auto& line : lines) std::fprintf(stderr, "%s\n", line.c_str());
+            std::fprintf(stderr,
+                         "SPECIAL-STATE 8 totals swap=%llu draws=%llu targets_cleared=%llu created=%llu "
+                         "alias_depth_dropped=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(special_clears_),
+                         static_cast<unsigned long long>(special_targets_cleared_),
+                         static_cast<unsigned long long>(special_created_),
+                         static_cast<unsigned long long>(special_unaliased_));
         }
         if (specialstate::draw_action(true, state.special_flags) !=
             specialstate::DrawAction::clear_as_depth) {
@@ -7661,7 +7669,19 @@ private:
             refs.push_back({key[0], key[1], key[2], key[8]});
             keys.push_back(key);
         }
-        const auto picks = specialstate::clear_targets(depth_image, refs);
+        auto picks = specialstate::clear_targets(depth_image, refs);
+        // No host target at that base yet: the legacy path would have created
+        // one from the bound alias colour buffer (its draw); create it and clear.
+        const uint32_t cb0 = state.color_buffers[0].valid ? state.color_buffers[0].args[0] : 0u;
+        const auto bound = cb0 != 0 ? color_surface(cb0) : Surface{};
+        if (picks.empty() && gpu_ &&
+            specialstate::create_from_bound(depth_image, bound.image, bound.color_slice,
+                                            bound.width, bound.height)) {
+            gpu_target_unseeded(cb0);
+            keys.push_back(target_key(bound));
+            picks.push_back(keys.size() - 1);
+            ++special_created_;
+        }
         ++special_clears_;
         for (const size_t i : picks) {
             const auto& key = keys[i];
@@ -7674,14 +7694,15 @@ private:
                 pending_clears_[software->second.texture] = value;
             }
             ++rt_.clears;
+            ++special_targets_cleared_;
             if (special_logged_ < 4) {
                 ++special_logged_;
                 std::fprintf(stderr, "SPECIAL-STATE 8 clear image=%08X %ux%u value=%g,%g,%g,%g\n",
                              key[0], key[1], key[2], value[0], value[1], value[2], value[3]);
             }
         }
-        if (picks.empty() && special_logged_ < 4) {
-            ++special_logged_;
+        if (picks.empty() && special_noop_logged_ < 4) {
+            ++special_noop_logged_;
             std::fprintf(stderr, "SPECIAL-STATE 8 no colour target image=%08X (no-op)\n",
                          depth_image);
         }
@@ -12182,8 +12203,8 @@ private:
     // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h); off = legacy.
     bool special_state_on_{envparse::flag(NWII_CACHED_GETENV("NWIIU_SPECIAL_STATE"))};
     specialstate::Census special_census_;
-    uint64_t special_clears_{}, special_unaliased_{};
-    unsigned special_logged_{};
+    uint64_t special_clears_{}, special_unaliased_{}, special_targets_cleared_{}, special_created_{};
+    unsigned special_logged_{}, special_noop_logged_{};
     std::unique_ptr<Gx2State> special_unalias_;
     std::map<DepthMapKey, DepthEntry> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;

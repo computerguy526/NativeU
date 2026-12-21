@@ -74,6 +74,15 @@ inline std::vector<size_t> clear_targets(uint32_t depth_image, const std::vector
     return out;
 }
 
+// No host target at the depth base yet: create one from the bound colour
+// buffer when it is the helper's alias (same image, whole surface, sized), as
+// the legacy draw would have, so the clear is not lost.
+inline bool create_from_bound(uint32_t depth_image, uint32_t bound_image, uint32_t bound_slice,
+                              uint32_t width, uint32_t height) {
+    return depth_image != 0 && bound_image == depth_image && bound_slice == 0 && width != 0 &&
+           height != 0;
+}
+
 // True when the bound depth image is also one of the bound colour images
 // (the helper leaves its alias bound): the attachment is dropped (word on).
 inline bool depth_aliases_color(bool word, uint32_t depth_image, const uint32_t* color_images,
