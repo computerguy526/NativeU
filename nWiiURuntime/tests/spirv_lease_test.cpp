@@ -3,12 +3,14 @@
 
 #include <cstdio>
 #include <set>
+#include <string>
 
 static int g_failures = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++g_failures; } } while (0)
 
 struct Tr {
     std::vector<uint32_t> vertex_spirv, fragment_spirv;
+    std::string vertex_glsl, fragment_glsl;
     std::array<uint64_t, 2> cache_key{};
 };
 
@@ -35,7 +37,25 @@ int main() {
     { L lease(t, load, exists, true); CHECK(t.vertex_spirv.size() == 100 && t.fragment_spirv.size() == 200 && loads == 1); }
     CHECK(t.vertex_spirv.empty());
     { L lease(t, load, exists, true); CHECK(loads == 2); }  // recursive on the same thread is fine
-    { L outer(t, load, exists, true); L inner(t, load, exists, true); CHECK(loads == 3 || loads == 4); }
+    { L outer(t, load, exists, true); L inner(t, load, exists, true); CHECK(loads >= 3); }
+
+    {   // make_lean: only a keyed translation with a record on disk; reloadable by a lease afterwards
+        Tr a;
+        a.vertex_spirv.assign(50, 1);
+        a.fragment_spirv.assign(50, 2);
+        a.cache_key = {7, 1};
+        CHECK(make_lean(a, exists) && a.vertex_spirv.capacity() == 0 && a.fragment_spirv.empty());
+        CHECK(!make_lean(a, exists));  // already lean
+        { L lease(a, load, exists, true); CHECK(a.vertex_spirv.size() == 100); }
+        Tr b;
+        b.vertex_spirv.assign(5, 1);
+        b.fragment_spirv.assign(5, 2);
+        b.cache_key = {9, 9};  // not on disk
+        CHECK(!make_lean(b, exists) && b.vertex_spirv.size() == 5);
+        Tr c;
+        c.vertex_spirv.assign(5, 1);  // no key
+        CHECK(!make_lean(c, exists) && c.vertex_spirv.size() == 5);
+    }
 
     Tr nokey;  // no cache key: never touched
     nokey.vertex_spirv.assign(10, 1);

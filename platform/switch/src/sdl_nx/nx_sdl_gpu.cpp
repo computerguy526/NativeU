@@ -107,7 +107,15 @@ public:
         if (!a.block) return;
         live_ -= std::min<uint64_t>(live_, a.size);
         a.block->alloc.release(a.offset, a.size);
-        if (a.block->dedicated) {
+        // nxm4: an emptied arena goes back to the heap (blocks live in the libnx malloc heap) unless it is the
+        // pool's only arena, so a level's textures do not leave reserved-but-empty arenas behind.
+        bool destroy = a.block->dedicated;
+        if (!destroy && a.block->alloc.used() == 0) {
+            size_t shared = 0;
+            for (auto& b : blocks_) shared += b->dedicated ? 0 : 1;
+            destroy = shared > 1;
+        }
+        if (destroy) {
             for (auto it = blocks_.begin(); it != blocks_.end(); ++it) {
                 if (it->get() == a.block) {
                     reserved_ -= (*it)->size;
@@ -186,10 +194,10 @@ constexpr uint32_t kComputeRwBase = 8;  // SSBO slot of read-write set 1 binding
 struct SDL_GPUDevice {
     DkDevice dev{};
     DkQueue queue{};
-    Pool images{"image", DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, 64u << 20};
-    Pool buffers{"buffer", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, 32u << 20};
-    Pool host{"host", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, 32u << 20};
-    Pool code{"code", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code, 16u << 20,
+    Pool images{"image", DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, 16u << 20};
+    Pool buffers{"buffer", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, 4u << 20};
+    Pool host{"host", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, 4u << 20};
+    Pool code{"code", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code, 4u << 20,
               DK_SHADER_CODE_UNUSABLE_SIZE};
     Alloc image_desc, sampler_desc;
     IndexPool image_ids{kImageDescriptors}, sampler_ids{kSamplerDescriptors};

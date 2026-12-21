@@ -123,13 +123,13 @@ public:
             last_draws_ = g.draws;
             last_n_ = n;
             nx::log("nxm2: present=%llu t=%.1fs fps=%.1f draws/frame=%.1f passes=%llu pipelines=%llu failed=%llu "
-                    "shaders=%llu misses=%llu textures=%lld submits=%llu qerr=%llu",
+                    "shaders=%llu misses=%llu textures=%lld submits=%llu qerr=%llu dispatches=%llu",
                     static_cast<unsigned long long>(n), s, s > 0 ? double(n) / s : 0.0,
                     frames ? double(draws) / double(frames) : 0.0, static_cast<unsigned long long>(g.passes),
                     static_cast<unsigned long long>(g.pipelines), static_cast<unsigned long long>(g.pipelines_failed),
                     static_cast<unsigned long long>(g.shaders_loaded), static_cast<unsigned long long>(g.shader_misses),
                     static_cast<long long>(g.textures), static_cast<unsigned long long>(g.submits),
-                    static_cast<unsigned long long>(g.queue_errors));
+                    static_cast<unsigned long long>(g.queue_errors), static_cast<unsigned long long>(g.dispatches));
         }
         if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n)) {
             std::vector<uint8_t> back;
@@ -285,6 +285,9 @@ void run_title(void*) {
                 const struct mallinfo mi = mallinfo();
                 static unsigned long long last_dump_heap = 0;
                 const auto gs = nx_sdl_gpu_stats();
+                nx::log("nxm4: heap arena=%u MiB free_in_arena=%u MiB window_committed=%llu MiB",
+                        static_cast<unsigned>(mi.arena) >> 20, static_cast<unsigned>(mi.fordblks) >> 20,
+                        static_cast<unsigned long long>(nx::window_stats().committed_bytes >> 20));
                 nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
                         (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
                         (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,

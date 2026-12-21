@@ -887,6 +887,9 @@ add_test(NAME nx_alloc_track_test COMMAND nx_alloc_track_test)
 add_executable(spirv_lease_test tests/spirv_lease_test.cpp)
 target_include_directories(spirv_lease_test PRIVATE include)
 add_test(NAME spirv_lease_test COMMAND spirv_lease_test)
+add_executable(tex_budget_test tests/tex_budget_test.cpp)
+target_include_directories(tex_budget_test PRIVATE include)
+add_test(NAME tex_budget_test COMMAND tex_budget_test)
 
 # nu-pad: stick -> four directions, and the lock-free pad thread / latch
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)

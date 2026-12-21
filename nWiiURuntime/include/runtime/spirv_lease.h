@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace nwii::runtime::spirvlease {
@@ -21,6 +22,21 @@ namespace nwii::runtime::spirvlease {
 inline std::recursive_mutex& mutex() {
     static std::recursive_mutex m;
     return m;
+}
+
+// Drops the SPIR-V (and diagnostic GLSL) of a translation that can be reloaded from the disk cache. Returns true
+// when it did. Used where a translation enters the renderer's memos: nothing reads the words until a pipeline
+// is built, and a Lease reloads them then.
+template <class T, class Exists>
+bool make_lean(T& t, Exists&& exists) {
+    if (t.cache_key[0] == 0 && t.cache_key[1] == 0) return false;
+    if (t.vertex_spirv.empty() && t.fragment_spirv.empty()) return false;
+    if (!exists(t.cache_key)) return false;
+    std::vector<uint32_t>().swap(t.vertex_spirv);
+    std::vector<uint32_t>().swap(t.fragment_spirv);
+    t.vertex_glsl = std::string();
+    t.fragment_glsl = std::string();
+    return true;
 }
 
 template <class T, class Load, class Exists>
