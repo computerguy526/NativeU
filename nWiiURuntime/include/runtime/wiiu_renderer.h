@@ -10318,6 +10318,7 @@ private:
             // next draw (its unplanned bytes are read live, racing the guest). Copy everything for this key.
             seen.content = content;
             seen.full = true;
+            seen.published = true;
             auto use = std::make_shared<rthread::DrawUse>();
             use->full = true;
             use->content = content;
