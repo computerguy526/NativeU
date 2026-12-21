@@ -23,6 +23,18 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(any(x[1] == "RIGHT" and x[0] >= 3700 for x in r))
         self.assertTrue(all(x[0] < 4000 for x in r))
 
+    def test_flutter_style_has_held_jumps(self):
+        r = parse(R.route(end=5000, style="flutter"))
+        self.assertTrue(any(x[1] == "A" and x[2] >= 40 for x in r))
+        self.assertTrue(any(x[1] == "Y" for x in r))
+        self.assertTrue(all(x[0] < 5000 for x in r))
+
+    def test_wander_style_backs_off_and_stays_in_range(self):
+        r = parse(R.route(end=6000, style="wander"))
+        self.assertTrue(any(x[1] == "LEFT" for x in r))
+        self.assertTrue(any(x[1] == "A" and x[2] == 70 for x in r))
+        self.assertEqual([x[0] for x in r], sorted(x[0] for x in r))
+
     def test_map_steps_hops_in_order(self):
         steps, walk = R.map_steps([("UP", 40), ("RIGHT", 15)], ["LEFT", "UP"])
         p = parse(steps)
