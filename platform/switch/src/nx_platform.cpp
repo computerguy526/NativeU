@@ -4,6 +4,7 @@
 //  * granules of 2 MiB are backed with svcMapPhysicalMemory, on first touch from the libnx exception
 //    handler (lazy) or on request (eager); the libnx heap is capped so physical memory stays free for this.
 #include "nx/nx_platform.h"
+#include "nx/env_defaults.h"
 #include "nx/granule_map.h"
 
 #include <switch.h>
@@ -175,6 +176,9 @@ namespace {
 int g_early_env_lines = -2;
 __attribute__((constructor(101))) void nx_early_env() {
     g_early_env_lines = load_env_file("/switch/nxport-yoshi/env.txt");
+    // nxm2b: bring-up defaults fill only names env.txt left unset (nx/env_defaults.h)
+    apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
+                       [](const char* n, const char* v) { setenv(n, v, 0); });
 }
 }  // namespace
 

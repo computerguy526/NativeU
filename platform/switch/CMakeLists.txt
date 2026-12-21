@@ -81,6 +81,10 @@ string(SUBSTRING "${NX_LATTE_CPP_SHA}" 0 16 NX_LATTE_CPP_SHA)
 string(SUBSTRING "${NX_LATTE_H_SHA}" 0 16 NX_LATTE_H_SHA)
 set_source_files_properties(${R}/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}\"")
+# nxm2b: logged at start-up (nx_main) so a stale b1 source sync (m2f1: an old latte_shader.cpp gave another stamp,
+# every cache record was re-keyed and re-translated with no SPIR-V) is visible in the first lines of the log.
+set(NX_TRANSLATOR_STAMP "${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}")
+message(STATUS "nx translator stamp ${NX_TRANSLATOR_STAMP}")
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer nwiiu_wua_vfs ${DEKO3D_LIB})
 
 if(NWIIU_NX_SDL3_INCLUDE)
@@ -131,4 +135,6 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS
+        "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
 endif()

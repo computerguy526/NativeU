@@ -7,6 +7,7 @@
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
+#include "runtime/latte_shader.h"
 #include "runtime/machine.h"
 #include "runtime/wiiu_renderer.h"
 
@@ -192,6 +193,30 @@ void run_title(void*) {
             scan_display = std::make_unique<NxRenderer>(machine.cafe_runtime());
         }
         nx::log("nxm2: renderer=%s", gpu ? "gpu (wiiu_renderer + deko3d SDL_GPU shim)" : "scan (M1)");
+        // nxm2b: the renderer's built-in GLSL (view/copy helpers, not game shaders) goes through the same offline
+        // SPIR-V lookup as Latte stages. Ask for all of them once so a miss is dumped to sdmc:/nxport/glsl on the
+        // first run (NWIIU_NX_BUILTINS=1 is a bring-up default; a miss is logged, never fatal).
+        if (const char* b = std::getenv("NWIIU_NX_BUILTINS"); b != nullptr && b[0] == '1') {
+            int ok = 0, missing = 0;
+            const auto want = [&](const char* name, auto&& make) {
+                try {
+                    const auto t = make();
+                    ++ok;
+                    (void)t;
+                } catch (const std::exception&) {
+                    ++missing;
+                    nx::log("nxm2b: built-in shader %s has no offline SPIR-V yet (GLSL dumped)", name);
+                }
+            };
+            want("depth view", [] { return runtime::latte_depth_view_translation(); });
+            want("rgba8 view", [] { return runtime::latte_rgba8_view_translation(false); });
+            want("rgba8 view srgb", [] { return runtime::latte_rgba8_view_translation(true); });
+            want("depth bits view", [] { return runtime::latte_depth_bits_view_translation(); });
+            nx::log("nxm2b: built-in shaders ok=%d missing=%d", ok, missing);
+        }
+#ifdef NWIIU_NX_TRANSLATOR_STAMP
+        nx::log("nxm2b: translator stamp %s (must equal the Mac cache's)", NWIIU_NX_TRANSLATOR_STAMP);
+#endif
         auto swaps = [&]() -> uint64_t { return gpu ? nx_sdl_presents() : scan_display->swaps(); };
         GpuCapture capture;
 
