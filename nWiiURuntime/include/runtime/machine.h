@@ -245,6 +245,7 @@ private:
     CafeZlib zlib_;
     CafeMisc misc_;
     GuestClockTie* clock_tie_{};
+    bool idle_skip_jump_{};  // census: advance_idle_to called from IDLE_SKIP
     CafeRuntime cafe_runtime_;
     Executor executor_;
     NativeHookSession native_hooks_;

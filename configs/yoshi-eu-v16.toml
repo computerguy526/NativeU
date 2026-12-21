@@ -53,6 +53,11 @@ lean_guard       = true
 # configs/wwhd-eu-v0.toml), no title-specific rows yet.
 [env_profile.yoshi]
 NWIIU_IDLE_SKIP = "1"
+# yoshistall 2026-12-21: with the wall-clock tie IDLE_SKIP slept the host until the next 8-16 ms
+# poller (NFP tagDetect / ErrorViewer) while game threads were still runnable: ~80 ms per frame in
+# the 1-4 yarn-wall section (10 fps; sample: 84 % in the IDLE_SKIP sleep). 0 = never sleep while a
+# thread is runnable; untied (boot before pacing) keeps the legacy jump. runtime/idle_skip.h.
+NWIIU_IDLE_SKIP_TIED_US = "0"
 # Pacing: the console runs levels at 60 fps and the world map/hub at 30 fps
 # (Digital Foundry); forcing 60 on the hub doubles game speed (Cemu reports).
 # SWAP_PACE paces to the game's own GX2 swap interval on the 59.94 Hz grid
