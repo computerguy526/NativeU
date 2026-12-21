@@ -308,6 +308,8 @@ public:
                 // (default off).
                 // stage 2d (=2): only the bytes the shaders read (snap_plan.h).
                 live_snap_level_ = rthread::parse_snap(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP"));
+                if (const char* ff = NWII_CACHED_GETENV("NWIIU_SNAP_FLIP_FULL"))
+                    live_snap_flip_full_ = static_cast<uint32_t>(std::strtoul(ff, nullptr, 10));
                 // level 2 is only correct with by-value draw inputs
                 if (const uint32_t level = rthread::effective_surf_async(
                         live_surf_async_, live_snap_level_, live_serial_);
@@ -10310,6 +10312,18 @@ private:
                                          state.fetch_shader_address};
         auto& seen = live_use_seen_[key];
         if (seen.published && seen.content == content) return;
+        if (seen.published) ++seen.flips;
+        if (rthread::flips_make_full(seen.flips, live_snap_flip_full_)) {
+            // content keeps changing under one address triple: a plan from the last content is wrong for the
+            // next draw (its unplanned bytes are read live, racing the guest). Copy everything for this key.
+            seen.content = content;
+            seen.full = true;
+            auto use = std::make_shared<rthread::DrawUse>();
+            use->full = true;
+            use->content = content;
+            live_uses_.publish(key, std::move(use));
+            return;
+        }
         std::vector<uint8_t> instance(translated.vertex_inputs.size(), 0);
         if (instance_fetch_on()) {
             const auto& rates = fetch_rates(state);
@@ -11105,7 +11119,10 @@ private:
     // stage 2d (NWIIU_RENDER_THREAD_SNAP=2)
     uint32_t live_snap_level_{};
     rthread::UseTable live_uses_;               // render thread publishes, guest reads
-    struct LiveUseSeen { uint64_t content{}; bool full{}; bool published{}; };
+    struct LiveUseSeen { uint64_t content{}; bool full{}; bool published{}; uint32_t flips{}; };
+    // NWIIU_SNAP_FLIP_FULL=<n> (yoshiperf 2026-12-21, default 0 = off): a shader address triple whose program
+    // content changed n times (shared fetch-shader / material scratch) is published as a full-copy plan.
+    uint32_t live_snap_flip_full_{};
     std::unordered_map<rthread::UseTable::Key, LiveUseSeen, rthread::UseTable::KeyHash>
         live_use_seen_;                         // render thread only
     std::vector<LivePlanned> live_snap_plan_;   // guest thread only

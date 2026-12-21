@@ -31,6 +31,17 @@ def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60,
         out.append("%d RIGHT %d" % (t, hold))
         t += hold
     t = walk_from
+    if style == "rightrun":
+        # yoshiperf: deterministic profile route. RIGHT held all the time, a jump (A held 14 frames) every 90 swaps
+        # (~1.5 s at 60 fps), a dash/yarn tap (Y) every 360 swaps.
+        while t < end:
+            out.append("%d A 14" % t)
+            t += 90
+        t = walk_from + 45
+        while t < end:
+            out.append("%d Y 6" % t)
+            t += 360
+        return sorted(out, key=lambda l: int(l.split()[0]))
     if style == "flutter":
         # wp13: Yoshi stuck on the first obstacle with plain 8-frame hops. Short hops every 60 swaps, every 3rd one
         # a held flutter jump (A held 40 frames), a yarn throw (Y) every 130 swaps, a down+A ground pound every 400.

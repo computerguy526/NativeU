@@ -23,6 +23,15 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(any(x[1] == "RIGHT" and x[0] >= 3700 for x in r))
         self.assertTrue(all(x[0] < 4000 for x in r))
 
+    def test_rightrun_is_periodic_and_deterministic(self):
+        a = R.route(end=6000, style="rightrun")
+        self.assertEqual(a, R.route(end=6000, style="rightrun"))
+        r = parse(a)
+        jumps = [x[0] for x in r if x[1] == "A" and x[0] >= 3700]
+        self.assertTrue(all(b - a_ == 90 for a_, b in zip(jumps, jumps[1:])))
+        self.assertTrue(any(x[1] == "Y" for x in r))
+        self.assertTrue(all(x[0] < 6000 for x in r))
+
     def test_flutter_style_has_held_jumps(self):
         r = parse(R.route(end=5000, style="flutter"))
         self.assertTrue(any(x[1] == "A" and x[2] >= 40 for x in r))
