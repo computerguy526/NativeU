@@ -4,12 +4,17 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#include <atomic>
 #include <cstdlib>
 #include <string>
 
 namespace nwii::runtime::framespike {
 
 inline constexpr uint64_t kSummarySwaps = 600;
+
+// Pacing sleeps in ns, monotonic, published by the GX2 runtime at every flip (host wait for the vblank).
+inline std::atomic<int64_t> g_pace_sleep_ns{0};
+inline std::atomic<int64_t> g_idle_sleep_ns{0};
 
 // Monotonic counters sampled once per swap.
 struct Sample {
@@ -22,7 +27,28 @@ struct Sample {
     uint64_t tex_adopt_ns = 0;    // ns spent adopting/uploading preloaded textures at swap
     uint64_t holds = 0;           // frames the present hold kept back
     uint64_t audio_underruns = 0;
+    // per-frame time breakdown (monotonic ns; the delta over a flip interval is printed on spikes)
+    uint64_t rt_busy_ns = 0;      // render thread busy (encode + waits inside commands)
+    uint64_t guest_wait_ns = 0;   // guest blocked on render-thread fences (DrawDone / swap)
+    int64_t pace_ns = 0;          // host sleep for vsync/flip pacing
+    int64_t idle_ns = 0;          // guest idle sleep (nothing runnable)
+    uint64_t cmds = 0;            // render commands executed
+    uint64_t swap_ns = 0;         // last swap processing time (instantaneous, not monotonic)
 };
+
+// Dominant cost of a flip interval: the frame's work = ms - pacing sleeps. "rt" = render thread busy covers
+// most of it, "gwait" = guest blocked on fences, "guest" = guest CPU (the rest), "idle" = mostly pacing.
+inline const char* dominant(double ms, const Sample& p, const Sample& c) {
+    const double rt = (c.rt_busy_ns - p.rt_busy_ns) / 1e6;
+    const double gw = (c.guest_wait_ns - p.guest_wait_ns) / 1e6;
+    const double sl = ((c.pace_ns - p.pace_ns) + (c.idle_ns - p.idle_ns)) / 1e6;
+    const double work = ms - sl;
+    const double guest = work - gw;
+    if (work < 0.5 * ms) return "idle";
+    if (rt >= 0.8 * work) return "rt";
+    if (gw >= guest && gw >= 0.25 * work) return "gwait";
+    return "guest";
+}
 
 inline bool parse_enabled(const char* v) { return v != nullptr && v[0] != '\0' && v[0] != '0'; }
 inline uint64_t parse_ms(const char* v, uint64_t def) {
@@ -68,26 +94,40 @@ public:
                 if (tg.find("tex_") != std::string::npos) ++by_tex_;
                 if (tg.find("pipe_") != std::string::npos || tg.find("translate") != std::string::npos) ++by_pipe_;
                 if (tg.find("held") != std::string::npos) ++by_hold_;
-                char b[256];
-                std::snprintf(b, sizeof(b), "SPIKE swap=%llu ms=%.1f cause=%s",
-                              static_cast<unsigned long long>(swap), ms, tg.c_str());
+                const double rt = (cur.rt_busy_ns - prev_.rt_busy_ns) / 1e6;
+                const double gw = (cur.guest_wait_ns - prev_.guest_wait_ns) / 1e6;
+                const double pace = (cur.pace_ns - prev_.pace_ns) / 1e6;
+                const double idle = (cur.idle_ns - prev_.idle_ns) / 1e6;
+                const char* dom = dominant(ms, prev_, cur);
+                if (dom[0] == 'r') ++dom_rt_; else if (dom[0] == 'g' && dom[1] == 'w') ++dom_gwait_;
+                else if (dom[0] == 'g') ++dom_guest_; else ++dom_idle_;
+                char b[320];
+                std::snprintf(b, sizeof(b),
+                              "SPIKE swap=%llu ms=%.1f cause=%s rt=%.1f gwait=%.1f guest=%.1f pace=%.1f idle=%.1f "
+                              "cmds=%llu swap_ms=%.1f dom=%s",
+                              static_cast<unsigned long long>(swap), ms, tg.c_str(), rt, gw,
+                              ms - gw - pace - idle, pace, idle,
+                              static_cast<unsigned long long>(cur.cmds - prev_.cmds), cur.swap_ns / 1e6, dom);
                 out = b;
             }
             if (frames_ >= kSummarySwaps) {
                 char b[320];
                 std::snprintf(b, sizeof(b),
                               "SPIKE-SUMMARY swap=%llu frames=%llu spikes=%llu spikes_per_min=%.2f worst_ms=%.1f "
-                              "async_skip=%llu tex=%llu pipe=%llu held=%llu unexplained=%llu thresh_ms=%llu",
+                              "async_skip=%llu tex=%llu pipe=%llu held=%llu unexplained=%llu thresh_ms=%llu "
+                              "dom_rt=%llu dom_gwait=%llu dom_guest=%llu dom_idle=%llu",
                               static_cast<unsigned long long>(swap), static_cast<unsigned long long>(frames_),
                               static_cast<unsigned long long>(spikes_),
                               window_ms_ > 0 ? spikes_ * 60000.0 / window_ms_ : 0.0, worst_,
                               static_cast<unsigned long long>(by_async_), static_cast<unsigned long long>(by_tex_),
                               static_cast<unsigned long long>(by_pipe_), static_cast<unsigned long long>(by_hold_),
                               static_cast<unsigned long long>(unexplained_),
-                              static_cast<unsigned long long>(thresh_ms_));
+                              static_cast<unsigned long long>(thresh_ms_),
+                              static_cast<unsigned long long>(dom_rt_), static_cast<unsigned long long>(dom_gwait_),
+                              static_cast<unsigned long long>(dom_guest_), static_cast<unsigned long long>(dom_idle_));
                 if (!out.empty()) out += '\n';
                 out += b;
-                frames_ = spikes_ = by_async_ = by_tex_ = by_pipe_ = by_hold_ = unexplained_ = 0;
+                frames_ = spikes_ = by_async_ = by_tex_ = by_pipe_ = by_hold_ = unexplained_ = dom_rt_ = dom_gwait_ = dom_guest_ = dom_idle_ = 0;
                 window_ms_ = worst_ = 0;
             }
         }
@@ -99,7 +139,7 @@ public:
 private:
     bool on_ = false, have_prev_ = false;
     uint64_t thresh_ms_ = 20, frames_ = 0, spikes_ = 0, by_async_ = 0, by_tex_ = 0, by_pipe_ = 0, by_hold_ = 0,
-             unexplained_ = 0;
+             unexplained_ = 0, dom_rt_ = 0, dom_gwait_ = 0, dom_guest_ = 0, dom_idle_ = 0;
     double window_ms_ = 0, worst_ = 0;
     Sample prev_;
 };

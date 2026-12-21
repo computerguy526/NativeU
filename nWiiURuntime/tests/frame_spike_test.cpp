@@ -32,5 +32,21 @@ int main() {
     test::require(last.find("SPIKE-SUMMARY") != std::string::npos && last.find("spikes=1 ") != std::string::npos &&
                       last.find("async_skip=1") != std::string::npos,
                   "summary after the window: " + last);
+    // breakdown: render-thread bound, guest-wait bound, guest bound, idle
+    fs::Sample p0, q;
+    q.rt_busy_ns = 30'000'000; q.guest_wait_ns = 5'000'000;
+    test::require(std::string(fs::dominant(33.4, p0, q)) == "rt", "rt dominant");
+    q = p0; q.rt_busy_ns = 5'000'000; q.guest_wait_ns = 20'000'000;
+    test::require(std::string(fs::dominant(33.4, p0, q)) == "gwait", "gwait dominant");
+    q = p0; q.rt_busy_ns = 4'000'000; q.guest_wait_ns = 2'000'000;
+    test::require(std::string(fs::dominant(33.4, p0, q)) == "guest", "guest dominant");
+    q = p0; q.pace_ns = 25'000'000;
+    test::require(std::string(fs::dominant(33.4, p0, q)) == "idle", "mostly sleeping = idle");
+    fs::Log l2(true, 20);
+    l2.step(1, 16.0, p0);
+    q = p0; q.rt_busy_ns = 30'000'000; q.cmds = 7;
+    const std::string s2 = l2.step(2, 33.4, q);
+    test::require(s2.find("rt=30.0") != std::string::npos && s2.find("cmds=7") != std::string::npos &&
+                      s2.find("dom=rt") != std::string::npos, "breakdown fields: " + s2);
     return 0;
 }

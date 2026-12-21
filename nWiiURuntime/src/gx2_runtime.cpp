@@ -13,6 +13,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/frame_spike.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/gx2_uniform_words.h"
 #include "runtime/gx2_sampler_init.h"
@@ -7115,6 +7116,8 @@ void Gx2Runtime::attach_clock_tie() {
 // NWIIU_SWAP_PACE_STATS=1: once per wall second, flips/s and how fast the
 // guest clock ran against wall time (1.0 = guest timebase equals wall).
 void Gx2Runtime::pace_stats(uint64_t flips) {
+    framespike::g_pace_sleep_ns.store(pace_sleep_ns_, std::memory_order_relaxed);  // yoshismooth SPIKE breakdown
+    framespike::g_idle_sleep_ns.store(clock_tie_ ? clock_tie_->idle_sleep_ns() : 0, std::memory_order_relaxed);
     if (NWII_CACHED_GETENV("NWIIU_SWAP_PACE_STATS") == nullptr) {
         return;
     }

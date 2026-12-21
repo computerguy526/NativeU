@@ -9518,6 +9518,12 @@ private:
         c.tex_late = tex_preload_stats_.miss_announced + tex_preload_stats_.miss_unknown;
         c.tex_adopt_ns = tex_preload_stats_.ns_adopt;
         c.holds = spike_holds_;
+        c.rt_busy_ns = live_busy_total_ns_.load(std::memory_order_relaxed);
+        c.guest_wait_ns = live_fence_total_ns_.load(std::memory_order_relaxed);
+        c.cmds = live_cmds_total_.load(std::memory_order_relaxed);
+        c.pace_ns = framespike::g_pace_sleep_ns.load(std::memory_order_relaxed);
+        c.idle_ns = framespike::g_idle_sleep_ns.load(std::memory_order_relaxed);
+        c.swap_ns = last_swap_ns_;
         const std::string line = spike_log_.step(swap_count_, ms, c);
         if (!line.empty()) framelog::print("%s\n", line.c_str());
     }
