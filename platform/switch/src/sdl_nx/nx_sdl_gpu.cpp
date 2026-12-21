@@ -972,6 +972,7 @@ void SDL_EndGPURenderPass(SDL_GPURenderPass* pass) {
 void SDL_BindGPUGraphicsPipeline(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* p) {
     NX_LOCK;
     auto* cb = cb_of(pass);
+    if (cb->pipeline == p) return;  // shadow: same pipeline in this pass, all its state is already bound
     cb->pipeline = p;
     const DkShader* shaders[2] = {&p->vs->shader, &p->fs->shader};
     dkCmdBufBindShaders(cb->cmd, DkStageFlag_GraphicsMask, shaders, 2);
