@@ -70,6 +70,17 @@ public:
     std::optional<std::filesystem::path>
     resolve_content_path(std::string_view guest_path) const noexcept;
 
+    // nxload: path-resolution cost counters (tests + FRAME-COST style logs).
+    // probes = std::filesystem metadata calls made while resolving/opening.
+    struct ResolveStats {
+        uint64_t probes{};
+        uint64_t fast{};        // resolved without weakly_canonical
+        uint64_t slow{};        // symlink / missing component: full check
+        uint64_t cache_hits{};  // content resolve served from the cache
+        uint64_t stat_hits{};   // FSGetStat(File) served from the cache
+    };
+    const ResolveStats& resolve_stats() const { return stats_; }
+
     CafeLocale locale() const { return locale_; }
 
     // True when the title root is a .wua archive served in place.
@@ -126,6 +137,7 @@ private:
     struct ResolvedPath {
         std::filesystem::path path;
         bool writable{};
+        bool regular{};  // lstat of the final component said: plain file, no link
     };
 
     static bool contains(const std::filesystem::path& root,
@@ -138,7 +150,8 @@ private:
 
     std::optional<std::filesystem::path> resolve_under(
         const std::filesystem::path& root, std::string_view relative,
-        bool allow_missing, int32_t& detail) const noexcept;
+        bool allow_missing, int32_t& detail,
+        bool* regular = nullptr) const noexcept;
     std::optional<ResolvedPath> resolve_content(
         std::string_view guest_path, bool allow_missing,
         int32_t& detail, uint32_t client = 0) const noexcept;
@@ -211,5 +224,6 @@ private:
     std::map<std::string, std::function<int32_t(CPUContext&)>> sync_ops_;
     AsyncPost async_post_;
     AsyncCallback async_callback_;
+    mutable ResolveStats stats_;
 };
 } // namespace nwii::runtime

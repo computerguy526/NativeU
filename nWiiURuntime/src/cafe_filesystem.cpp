@@ -376,8 +376,11 @@ int32_t CafeFilesystem::error_from_code(const std::error_code& error) {
 
 std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
     const std::filesystem::path& root, std::string_view relative,
-    bool allow_missing, int32_t& detail) const noexcept {
+    bool allow_missing, int32_t& detail, bool* regular) const noexcept {
     detail = kErrorInvalidPath;
+    if (regular) {
+        *regular = false;
+    }
     if (root.empty() || invalid_relative(relative)) {
         return std::nullopt;
     }
@@ -385,47 +388,69 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
         const std::filesystem::path lexical_relative{std::string{relative}};
         std::error_code error;
         auto resolved = root;
+        // nxload: one lstat per component (was exists + symlink_status), and
+        // when every component exists and none is a link the lexical path IS
+        // the canonical one (root is canonical, ".." is rejected above), so
+        // weakly_canonical + the final exists() are skipped. On the Switch SD
+        // each of those calls is a ~0.5 ms FAT directory walk.
+        bool missing = false;
+        bool linked = false;
+        bool last_regular = false;
         for (const auto& component : lexical_relative) {
             if (component.empty() || component == ".") {
                 continue;
             }
             auto next = resolved / component;
-            if (!std::filesystem::exists(next, error)) {
-                error.clear();
-                const auto requested = component.string();
-                for (std::filesystem::directory_iterator entry{resolved, error},
-                     end;
-                     !error && entry != end; entry.increment(error)) {
-                    const auto actual = entry->path().filename().string();
-                    if (requested.size() == actual.size() &&
-                        std::equal(
-                            requested.begin(), requested.end(), actual.begin(),
-                            [](unsigned char lhs, unsigned char rhs) {
-                                return std::tolower(lhs) == std::tolower(rhs);
-                            })) {
-                        next = entry->path();
-                        break;
-                    }
-                }
-                if (error == std::errc::no_such_file_or_directory) {
+            std::filesystem::file_status link_status;
+            if (!missing) {
+                ++stats_.probes;
+                link_status = std::filesystem::symlink_status(next, error);
+                if (error || link_status.type() == std::filesystem::file_type::not_found) {
                     error.clear();
-                } else if (error) {
-                    detail = error_from_code(error);
-                    return std::nullopt;
+                    const auto requested = component.string();
+                    for (std::filesystem::directory_iterator entry{resolved, error},
+                         end;
+                         !error && entry != end; entry.increment(error)) {
+                        const auto actual = entry->path().filename().string();
+                        if (requested.size() == actual.size() &&
+                            std::equal(
+                                requested.begin(), requested.end(), actual.begin(),
+                                [](unsigned char lhs, unsigned char rhs) {
+                                    return std::tolower(lhs) == std::tolower(rhs);
+                                })) {
+                            next = entry->path();
+                            break;
+                        }
+                    }
+                    ++stats_.probes;
+                    if (error == std::errc::no_such_file_or_directory) {
+                        error.clear();
+                    } else if (error) {
+                        detail = error_from_code(error);
+                        return std::nullopt;
+                    }
+                    link_status = std::filesystem::symlink_status(next, error);
+                    ++stats_.probes;
+                    if (error == std::errc::no_such_file_or_directory) {
+                        error.clear();
+                        missing = true;
+                    } else if (error) {
+                        detail = error_from_code(error);
+                        return std::nullopt;
+                    } else if (link_status.type() == std::filesystem::file_type::not_found) {
+                        missing = true;
+                    }
                 }
             }
             resolved = std::move(next);
-            const auto link_status =
-                std::filesystem::symlink_status(resolved, error);
-            if (error == std::errc::no_such_file_or_directory) {
-                error.clear();
+            if (missing) {
                 continue;
             }
-            if (error) {
-                detail = error_from_code(error);
-                return std::nullopt;
-            }
+            last_regular = link_status.type() == std::filesystem::file_type::regular;
             if (std::filesystem::is_symlink(link_status)) {
+                linked = true;
+                last_regular = false;
+                ++stats_.probes;
                 const auto target_status =
                     std::filesystem::status(resolved, error);
                 if (error) {
@@ -438,6 +463,18 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
             }
         }
 
+        if (!missing && !linked) {
+            if (!contains(root, resolved)) {
+                return std::nullopt;
+            }
+            ++stats_.fast;
+            if (regular) {
+                *regular = last_regular;
+            }
+            detail = kErrorOk;
+            return resolved;
+        }
+        ++stats_.slow;
         const auto candidate =
             std::filesystem::weakly_canonical(resolved, error);
         if (error) {
@@ -518,8 +555,9 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
         if (wua_) {
             return resolve_wua(name, detail);
         }
-        if (auto path = resolve_under(content_root_, name, allow_missing, detail)) {
-            return ResolvedPath{std::move(*path), false};
+        bool regular = false;
+        if (auto path = resolve_under(content_root_, name, allow_missing, detail, &regular)) {
+            return ResolvedPath{std::move(*path), false, regular};
         }
         return std::nullopt;
     };
@@ -1096,15 +1134,20 @@ int32_t CafeFilesystem::open_file(
         }
     }
     std::error_code error;
-    const auto status = std::filesystem::status(resolved->path, error);
-    if (error && error != std::errc::no_such_file_or_directory) {
-        return finish(client, error_from_code(error), error_mask);
-    }
-    if (!error && std::filesystem::is_directory(status)) {
-        return finish(client, kErrorNotFile, error_mask);
-    }
-    if (!parsed->create && (error || !std::filesystem::exists(status))) {
-        return finish(client, kErrorNotFound, error_mask);
+    // nxload: resolve_under already lstat'ed the final component (plain file,
+    // not a link): no second status() per open.
+    if (!resolved->regular) {
+        ++stats_.probes;
+        const auto status = std::filesystem::status(resolved->path, error);
+        if (error && error != std::errc::no_such_file_or_directory) {
+            return finish(client, error_from_code(error), error_mask);
+        }
+        if (!error && std::filesystem::is_directory(status)) {
+            return finish(client, kErrorNotFile, error_mask);
+        }
+        if (!parsed->create && (error || !std::filesystem::exists(status))) {
+            return finish(client, kErrorNotFound, error_mask);
+        }
     }
     if (parsed->create) {
         const auto parent = resolved->path.parent_path();

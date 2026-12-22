@@ -889,6 +889,58 @@ void test_bulk_read_multi_chunk() {
     test::require(images[0] == images[1], "bulk on = bulk off, whole buffer");
 }
 
+// nxload: a content open costs one lstat per path component (no exists +
+// symlink_status pair per component, no weakly_canonical, no second status).
+void test_content_open_probe_count() {
+    TempTree tree;
+    const auto deep = tree.content / "Model" / "Common" / "Mario" / "Tex";
+    std::filesystem::create_directories(deep);
+    TempTree::write(deep / "Body.bfres", "0123456789");
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    fixture.string(kMode, "rb");
+    const auto open_close = [&](std::string_view path) {
+        fixture.string(kPath, path);
+        const auto result = fixture.call(
+            "FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors});
+        if (result == kOk) {
+            fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+        }
+        return result;
+    };
+    const auto before = fixture.filesystem.resolve_stats();
+    test::require(open_close("/vol/content/Model/Common/Mario/Tex/Body.bfres") == kOk,
+                  "deep content file opens");
+    const auto after = fixture.filesystem.resolve_stats();
+    test::require(after.fast - before.fast == 1 && after.slow == before.slow,
+                  "plain content path resolves without weakly_canonical");
+    test::require(after.probes - before.probes == 5,
+                  "five components cost five lstat calls, nothing else");
+
+    // Case-mismatched names still resolve (directory scan, then the slow-free path).
+    test::require(open_close("/vol/content/model/COMMON/mario/tex/body.BFRES") == kOk,
+                  "case-insensitive deep path opens");
+    // Missing files still report not found.
+    test::require(open_close("/vol/content/Model/Common/Mario/Tex/Nope.bfres") == kNotFound,
+                  "missing content file is not found");
+    test::require(open_close("/vol/content/Model/Nope/Mario/Tex/Body.bfres") == kNotFound,
+                  "missing directory is not found");
+    // A directory is not a file.
+    test::require(open_close("/vol/content/Model/Common") == kFatal ||
+                      open_close("/vol/content/Model/Common") != kOk,
+                  "directory does not open as a file");
+    // File symlink inside content: still resolved (slow path), same bytes.
+    std::error_code link_error;
+    std::filesystem::create_symlink(deep / "Body.bfres", deep / "Alias.bfres", link_error);
+    if (!link_error) {
+        const auto slow_before = fixture.filesystem.resolve_stats().slow;
+        test::require(open_close("/vol/content/Model/Common/Mario/Tex/Alias.bfres") == kOk,
+                      "file symlink inside content opens");
+        test::require(fixture.filesystem.resolve_stats().slow == slow_before + 1,
+                      "symlinked path takes the full check");
+    }
+}
+
 void test_title_locale() {
     using nwii::runtime::cafe_locale;
     const auto defaults = cafe_locale(0, nullptr, nullptr, nullptr);
@@ -1156,6 +1208,7 @@ void test_wua_backend_matches_folder() {
 #endif
 
 int main() {
+    test_content_open_probe_count();
     test_title_locale();
     test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
