@@ -38,7 +38,7 @@ constexpr uint32_t kRet = 0x02100100;   // ResDicFind return address (observer)
 constexpr uint32_t kData = 0x10000000;  // heap nodes, strings, dictionary
 constexpr uint32_t kDataSize = 0x40000;
 constexpr uint32_t kHigh = 0x90000000;  // nodes with the sign bit set
-constexpr uint32_t kStack = 0x31000000;
+constexpr uint32_t kStack = 0x0C000000;  // below the Machine heap arena (0x10520000+)
 constexpr uint32_t kStackSize = 0x10000;
 constexpr uint32_t kR1 = kStack + 0x8000;
 
