@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <mutex>
 #include <set>
 #include <string>
@@ -195,6 +196,11 @@ struct Rig {
     }
     void run(const char* what) {
         const auto stop = machine->run(400'000'000, 64);
+        if (stop.category != StopCategory::deadlock || done.load() != 3) {
+            std::fprintf(stderr, "%s: stop=%s done=%u counter=%u\n", what, stop.reason.c_str(), done.load(),
+                         image.memory.read32(kCounter, 0));
+            machine->dump_threads(std::cerr);
+        }
         test::require(stop.category == StopCategory::deadlock && done.load() == 3,
                       std::string(what) + ": all three cores finish (stop: " + stop.reason + ")");
     }
