@@ -111,7 +111,8 @@ constexpr uint32_t kSend = kImports + 0x0C, kRecv = kImports + 0x10, kWait = kIm
 constexpr uint32_t kData = 0x10000000;
 constexpr uint32_t kMutex = kData + 0x000, kCounter = kData + 0x100, kQueue = kData + 0x200,
                    kQueueBuf = kData + 0x300, kMsgOut = kData + 0x400, kMsgIn = kData + 0x480,
-                   kEventA = kData + 0x500, kEventB = kData + 0x540, kBlock = kData + 0x800;
+                   kEventA = kData + 0x500, kEventB = kData + 0x540, kFlag = kData + 0x600,
+                   kBlock = kData + 0x800;
 
 constexpr uint32_t d_form(uint32_t op, uint32_t rt, uint32_t ra, int32_t d) {
     return op << 26 | rt << 21 | ra << 16 | (static_cast<uint32_t>(d) & 0xFFFF);
@@ -133,6 +134,14 @@ struct Asm {
     void bl(uint32_t to) { op(18u << 26 | ((to - here()) & 0x03FFFFFC) | 1); }
     void b(uint32_t to) { op(18u << 26 | ((to - here()) & 0x03FFFFFC)); }
     void bne(uint32_t to) { op(16u << 26 | 4u << 21 | 2u << 16 | ((to - here()) & 0xFFFC)); }
+    void beq(uint32_t to) { op(16u << 26 | 12u << 21 | 2u << 16 | ((to - here()) & 0xFFFC)); }
+    // spin until the word at (ra) is non-zero (lwz / cmpwi / beq)
+    void wait_flag(uint32_t ra) {
+        const uint32_t spin = here();
+        op(lwz(5, 0, ra));
+        op(11u << 26 | 5u << 16);  // cmpwi cr0, r5, 0
+        beq(spin);
+    }
     void map(ExecutionImage& image) const {
         std::vector<uint8_t> bytes;
         for (uint32_t w : words)
@@ -253,6 +262,18 @@ void test_message_queue() {
     Rig rig;
     std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
     std::array<std::array<uint32_t, 32>, 3> regs{};
+    // core 1 initialises the queue through OSInitMessageQueue and raises a flag; cores 0 and 2 wait for it
+    progs[1].op(mr(3, 30));
+    progs[1].op(addi(4, 0, 0));
+    progs[1].op(addi(5, 0, 4));
+    progs[1].op(d_form(15, 4, 0, static_cast<int32_t>(kQueueBuf >> 16)));  // lis r4, hi(kQueueBuf)
+    progs[1].op(d_form(24, 4, 4, static_cast<int32_t>(kQueueBuf & 0xFFFF)));  // ori r4, r4, lo
+    progs[1].bl(kQInit);
+    progs[1].op(addi(5, 0, 1));
+    progs[1].op(stw(5, 0, 24));
+    progs[0].wait_flag(24);
+    progs[2].wait_flag(24);
+    for (uint32_t c = 0; c < 3; ++c) regs[c][24] = kFlag;
     for (uint32_t c : {0u, 1u}) {  // producers
         auto& a = progs[c];
         const uint32_t loop = a.here();
@@ -286,18 +307,8 @@ void test_message_queue() {
         regs[2][30] = kQueue;
         regs[2][31] = 2 * kIters;
     }
-    rig.create(progs);
-    {   // OSInitMessageQueue(queue, buffer, 4) through the import, on the main thread, before the programs start
-        auto& cpu = rig.machine->main_context();
-        cpu.pc = kQInit;
-        cpu.lr = progs[1].base;
-        cpu.gpr[3] = kQueue;
-        cpu.gpr[4] = kQueueBuf;
-        cpu.gpr[5] = 4;
-        rig.machine->run(1, 1);
-        test::require(cpu.pc == progs[1].base, "queue initialised");
-    }
     rig.start(progs, regs);
+    rig.image.memory.write32(kFlag, 0, 0);
     rig.image.memory.write32(kCounter, 0, 0);
     rig.run("message queue");
     const uint32_t expect = 2 * (kIters * (kIters + 1) / 2);
