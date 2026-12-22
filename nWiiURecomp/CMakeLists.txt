@@ -120,6 +120,22 @@ target_compile_definitions(native_hot_layout_test PRIVATE
 target_compile_options(native_hot_layout_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME native_hot_layout_test COMMAND native_hot_layout_test)
+# pinregs: the same suite over --chain-blocks --batch-accounting --lean-guard
+# --pinned-args (runtime/pinned_args.h).
+add_executable(chain_pinned_test tests/chain_test.cpp
+    tests/generated/chain_project_pinned_fixture.cpp
+    tests/generated/pinned_fault_fixture.cpp)
+target_link_libraries(chain_pinned_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_pinned_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_pinned_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_PINNED=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_pinned_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/pinned_fault_fixture.cpp")
+target_compile_options(chain_pinned_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_pinned_test COMMAND chain_pinned_test)
 
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)

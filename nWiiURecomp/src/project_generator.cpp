@@ -808,6 +808,13 @@ ProjectSummary generate_native_project(
                 block_options.warm_blocks.insert(pc);
         }
     }
+    block_options.pinned_args = options.pinned_args;
+    if (options.pinned_args &&
+        (!options.chain_blocks || !options.batch_accounting ||
+         !options.lean_guard || train || fuse || emit_leaf_chains()))
+        throw std::invalid_argument(
+            "--pinned-args needs --chain-blocks --batch-accounting --lean-guard "
+            "and excludes trace fusion, edge training and NWIIU_CHAIN_LEAVES");
     if (options.chain_blocks) {
         block_options.chain = true;
         const bool leaves = emit_leaf_chains();

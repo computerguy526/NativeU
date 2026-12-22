@@ -44,6 +44,11 @@ struct NativeBlockOptions {
     std::set<uint32_t> hot_blocks;
     // --hot-tiers (nxcode): blocks of tier 2+ carry NWII_WARM_BLOCK instead.
     std::set<uint32_t> warm_blocks;
+    // Recompiler option --pinned-args (pinregs): blocks take the pinned
+    // convention of runtime/pinned_args.h (memory table, budget and five hot
+    // GPRs as tail-call arguments); the plain symbol stays as the entry.
+    // Needs chain + batch_accounting + lean_guard.
+    bool pinned_args{false};
     // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
     // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
     // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part
