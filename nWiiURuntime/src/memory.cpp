@@ -1,6 +1,7 @@
 #include "runtime/memory.h"
 #include "runtime/memory_commit.h"
 #include "runtime/memory_watch.h"
+#include "runtime/gmem_census.h"
 #include "runtime/env_cache.h"
 
 #include <algorithm>
@@ -711,6 +712,7 @@ void GuestMemory::trace_sync_write(uint32_t address, uint32_t width,
 }
 
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(1);
     if (external()) {
         return callbacks_.read8(callbacks_.context, address);
     }
@@ -721,6 +723,7 @@ uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint16_t GuestMemory::read16_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(2);
     if (external()) {
         return callbacks_.read16(callbacks_.context, address);
     }
@@ -743,6 +746,7 @@ uint16_t GuestMemory::read16_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint32_t GuestMemory::read32_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(4);
     if (external()) {
         return callbacks_.read32(callbacks_.context, address);
     }
@@ -766,6 +770,7 @@ uint32_t GuestMemory::read32_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(8);
     if (external()) {
         return callbacks_.read64(callbacks_.context, address);
     }
@@ -792,6 +797,7 @@ uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
 }
 
 void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
+    gmemcensus::count_write(1);
     trace_sync_write(address, 1, value, pc);
     if (external()) {
         callbacks_.write8(callbacks_.context, address, value);
@@ -821,6 +827,7 @@ void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
 }
 
 void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
+    gmemcensus::count_write(2);
     trace_sync_write(address, 2, value, pc);
     if (external()) {
         callbacks_.write16(callbacks_.context, address, value);
@@ -851,6 +858,7 @@ void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
 }
 
 void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
+    gmemcensus::count_write(4);
     trace_sync_write(address, 4, value, pc);
     if (external()) {
         callbacks_.write32(callbacks_.context, address, value);
@@ -894,6 +902,7 @@ void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
 }
 
 void GuestMemory::write64_slow(uint32_t address, uint64_t value, uint32_t pc) {
+    gmemcensus::count_write(8);
     trace_sync_write(address, 8, value, pc);
     if (external()) {
         callbacks_.write64(callbacks_.context, address, value);

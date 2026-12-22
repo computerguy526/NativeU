@@ -9,6 +9,7 @@
 #include "nwiiu/recomp/runner_cli.h"
 #include "runtime/pad_read_stats.h"
 #include "runtime/latte_shader.h"
+#include "runtime/gmem_census.h"
 #include "runtime/machine.h"
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
@@ -579,6 +580,12 @@ void run_title(void*) {
                                     double(c.bail_class[3] - last_c.bail_class[3]) / fr,
                                     double(c.bail_class[4] - last_c.bail_class[4]) / fr, c.bail_page);
                             last_c = c;
+                        }
+                        // nxover: guest accesses on the paged store's slow path per frame (NWIIU_GMEM_SLOW_CENSUS=1)
+                        if (runtime::gmemcensus::enabled()) {
+                            static runtime::gmemcensus::Snapshot last_g{};
+                            nx::log("nxover: %s swap=%llu %s", bench_tag, static_cast<unsigned long long>(sw),
+                                    runtime::gmemcensus::take_line(last_g, bw.frames).c_str());
                         }
                         last_soft = now;
                         last_downloads = gst.downloads;
