@@ -30,6 +30,8 @@
 #include "runtime/frame_cost.h"
 #include "runtime/cp_prof.h"
 #include "runtime/so_batch.h"
+#include "runtime/so_guest.h"
+#include "runtime/memory_watch.h"
 #include "runtime/uniform_direct.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
@@ -8078,6 +8080,8 @@ private:
             job.input = std::move(input);
             job.vertices = vertices;
             job.vs = state.vertex_shader_address;
+            job.ticket = current_ticket_;
+            if (so_audit_) job.uni_fnv = so_fnv(job.uniforms.data(), job.uniforms.size() * 4, 0xcbf29ce484222325ull);
             uint32_t rebased = 0;
             for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
                 if ((so.draw_mask & (1u << b)) == 0) continue;
@@ -8087,7 +8091,10 @@ private:
                 job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b],
                                                  vertices * (so.draw_stride[b] / 4u) * 4u};
             }
-            if (so_batch_.empty()) so_batch_gpu_ = so_gpu_active();
+            if (so_batch_.empty()) {
+                so_batch_gpu_ = so_gpu_active();
+                so_pending_min_.store(std::max<uint64_t>(1, current_ticket_), std::memory_order_seq_cst);  // sogpu
+            }
             so_batch_.add(std::move(job));
             if (so_batch_gpu_) {
                 // yoshidraw2 NWIIU_SO_GPU: the GPU side owns inputs and uniforms now
@@ -8119,6 +8126,8 @@ private:
                                       std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
             stream_cache_.invalidate_range(so.draw_address[b],
                                            so.draw_address[b] + so.draw_bytes[b]);
+            if (so_audit_) so_audit_land(state.vertex_shader_address, current_ticket_, so_fnv(uniforms.data(), uniforms.size() * 4, 0xcbf29ce484222325ull),
+                                         so.draw_address[b], bytes, so.draw_bytes[b]);
         }
         ++so_draws_;
         if (swap_trace) {
@@ -8231,6 +8240,7 @@ private:
     }
     void so_batch_reset() {
         so_batch_.clear();
+        so_pending_min_.store(0, std::memory_order_seq_cst);
         if (so_batch_gpu_ && gpu_) gpu_->so_gpu_drop();
         so_gpu_draw_ = false;
     }
@@ -8256,6 +8266,7 @@ private:
                     const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + w.out_dword);
                     image_.memory.write_bytes(w.address, std::span<const uint8_t>(bytes, w.bytes), 0);
                     stream_cache_.invalidate_range(w.address, w.address + w.bytes);
+                    if (so_audit_) so_audit_land(job.vs, job.ticket, job.uni_fnv, w.address, bytes, w.bytes);
                 }
                 ++so_draws_;
                 cpprof::count(cpprof::SoDraws);
@@ -8266,7 +8277,28 @@ private:
         ++so_stats_.reasons[why];
         so_stats_.wait_ns += cpprof::now_ns() - t0;
         so_batch_.clear();
+        so_pending_min_.store(0, std::memory_order_seq_cst);  // sogpu: records are in guest memory
         so_gpu_draw_ = false;
+    }
+    // sogpu NWIIU_SO_AUDIT: landed records, in landing (= job) order.
+    void so_audit_land(uint32_t vs, uint64_t ticket, uint64_t uni, uint32_t address, const uint8_t* bytes,
+                       uint32_t size) {
+        const uint64_t out = so_fnv(bytes, size, 0xcbf29ce484222325ull);
+        so_audit_hash_ = so_fnv(&address, 4, so_audit_hash_);
+        so_audit_hash_ = so_fnv(&out, 8, so_audit_hash_);
+        ++so_audit_jobs_;
+        so_audit_bytes_ += size;
+        if (swap_count_ >= so_audit_jobs_window_.first && swap_count_ <= so_audit_jobs_window_.second)
+            std::fprintf(stderr, "SO-AJ swap=%llu t=%llu vs=%08X at=%08X+%u uni=%016llx out=%016llx\n",
+                         static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(ticket), vs,
+                         address, size, static_cast<unsigned long long>(uni), static_cast<unsigned long long>(out));
+    }
+    void so_audit_swap() {
+        std::fprintf(stderr, "SO-AUDIT swap=%llu landed=%llu bytes=%llu out=%016llx\n",
+                     static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(so_audit_jobs_),
+                     static_cast<unsigned long long>(so_audit_bytes_), static_cast<unsigned long long>(so_audit_hash_));
+        so_audit_hash_ = 0xcbf29ce484222325ull;
+        so_audit_jobs_ = so_audit_bytes_ = 0;
     }
     // yoshidraw NWIIU_SO_HOIST=<depth> (needs NWIIU_SO_BATCH): after queueing a
     // stream-out draw, queue the stream-out of the following queued draw
@@ -10213,6 +10245,7 @@ private:
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
         // yoshidraw NWIIU_SO_BATCH: clears, copies and swaps see every record.
         if (!so_batch_.empty() && event != Gx2Event::draw) so_flush(sobatch::NonDraw);
+        if (so_audit_ && event == Gx2Event::swap_scan_buffers) so_audit_swap();  // sogpu
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
@@ -11128,6 +11161,90 @@ private:
         }
     }
 
+    // ---- sogpu (so_guest.h): guest CPU access to stream-out targets ----
+    // Guest thread. Installs the page watch once (live render thread only).
+    void so_guest_setup() {
+        so_watch_on_ = true;
+        so_guest_tid_ = std::this_thread::get_id();
+        set_guest_access_watch(&WiiURenderer::so_guest_watch, this);
+        std::fprintf(stderr, "SO-GUEST on sync=%d audit=%d\n", so_guest_sync_ ? 1 : 0, so_audit_ ? 1 : 0);
+    }
+    // Guest thread, after commit: the targets this draw writes; summary per 300 swaps.
+    void so_guest_note(Gx2Event event, const Gx2State& state, uint64_t ticket) {
+        if (event == Gx2Event::swap_scan_buffers) {
+            so_guest_swap_ = state.swap_count;
+            if (state.swap_count % 300 == 0) {
+                const auto& st = so_guest_stats_;
+                std::fprintf(stderr,
+                             "SO-GUEST-SUM swap=%llu reads=%llu writes=%llu pending_reads=%llu pending_writes=%llu "
+                             "host=%llu waits=%llu wait_ms=%.3f rounds=%llu stuck=%llu targets=%zu\n",
+                             static_cast<unsigned long long>(state.swap_count),
+                             static_cast<unsigned long long>(st.reads), static_cast<unsigned long long>(st.writes),
+                             static_cast<unsigned long long>(st.pending_reads),
+                             static_cast<unsigned long long>(st.pending_writes),
+                             static_cast<unsigned long long>(st.host), static_cast<unsigned long long>(st.waits),
+                             st.wait_ns / 1e6, static_cast<unsigned long long>(st.rounds),
+                             static_cast<unsigned long long>(st.stuck), so_targets_.size());
+                so_guest_stats_ = {};
+            }
+            return;
+        }
+        if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((state.stream_out.draw_mask & (1u << b)) == 0 || state.stream_out.draw_bytes[b] == 0) continue;
+            so_targets_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b], ticket,
+                             state.swap_count);
+            watch_guest_pages(image_.memory, state.stream_out.draw_address[b], state.stream_out.draw_bytes[b]);
+        }
+    }
+    static void so_guest_watch(void* ctx, uint32_t address, uint32_t size, uint32_t pc, bool write) {
+        auto* self = static_cast<WiiURenderer*>(ctx);
+        if (self->so_in_record_ || std::this_thread::get_id() != self->so_guest_tid_) return;
+        self->so_guest_access(address, size, pc, write);
+    }
+    void so_guest_access(uint32_t address, uint32_t size, uint32_t pc, bool write) {
+        const uint64_t t = so_targets_.newest(address, size);
+        if (t == 0) return;
+        auto& st = so_guest_stats_;
+        ++(write ? st.writes : st.reads);
+        if (pc == 0) ++st.host;
+        const uint64_t c = live_ring_->completed();
+        const uint64_t pm = so_pending_min_.load(std::memory_order_seq_cst);
+        const bool pending = !soguest::landed(t, c, pm);
+        if (pending) ++(write ? st.pending_writes : st.pending_reads);
+        if (so_guest_logged_ < 400 && (pending || so_guest_logged_ < 40)) {
+            ++so_guest_logged_;
+            const auto* r = so_targets_.find(address, size);
+            std::fprintf(stderr,
+                         "SO-GUEST %s pc=%08X at=%08X+%u range=%08llX+%llu t=%llu completed=%llu pmin=%llu "
+                         "submitted=%llu swap=%llu pending=%d\n",
+                         write ? "write" : "read", pc, address, size,
+                         static_cast<unsigned long long>(r ? r->begin : 0),
+                         static_cast<unsigned long long>(r ? r->end - r->begin : 0),
+                         static_cast<unsigned long long>(t), static_cast<unsigned long long>(c),
+                         static_cast<unsigned long long>(pm),
+                         static_cast<unsigned long long>(live_ring_->submitted()),
+                         static_cast<unsigned long long>(so_guest_swap_), pending ? 1 : 0);
+        }
+        if (!pending || !so_guest_sync_) return;
+        struct Ops {
+            WiiURenderer* r;
+            uint64_t completed() { return r->live_ring_->completed(); }
+            uint64_t submitted() { return r->live_ring_->submitted(); }
+            uint64_t pending_min() { return r->so_pending_min_.load(std::memory_order_seq_cst); }
+            void request() { r->so_flush_req_.store(true, std::memory_order_seq_cst); }
+            bool wait(uint64_t ticket) { r->live_wait(ticket, rthread::kFenceDrawDone); return true; }
+        } ops{this};
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t rounds = 0;
+        const bool ok = soguest::sync_until_landed(t, ops, &rounds);
+        ++st.waits;
+        st.rounds += rounds;
+        st.wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        if (!ok) ++st.stuck;
+    }
+
     // Guest thread: block until `ticket` commands are executed.
     void live_wait(uint64_t ticket, int kind) {
         if (live_ring_->completed() >= ticket) return;
@@ -11151,6 +11268,9 @@ private:
     // console's command buffer carries); memory it points at is read live.
     void live_record(Gx2Event event, const Gx2State& state) {
         if (live_ring_->failed()) live_rethrow();
+        if ((so_guest_sync_ || so_audit_) && !so_watch_on_) so_guest_setup();  // sogpu
+        so_in_record_ = true;
+        struct InRecord { bool& b; ~InRecord() { b = false; } } in_record{so_in_record_};
         LiveCommand& command = live_ring_->begin();
         command.surface = false;
         command.event = event;
@@ -11205,6 +11325,7 @@ private:
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();
+        if (so_watch_on_) so_guest_note(event, state, ticket);  // sogpu
         if (timeline::enabled() && ((ticket & 127) == 0 || event == Gx2Event::swap_scan_buffers)) {
             const bool swap = event == Gx2Event::swap_scan_buffers;
             timeline::log(swap ? "publish" : "produce", {state.swap_count + !swap, ticket});
@@ -11823,8 +11944,11 @@ private:
                 timeline::log(swap ? "presentReturn" : "complete", tag, live_busy_ns_);
             // yoshidraw NWIIU_SO_BATCH: the guest never sees a completed command
             // whose stream-out records are still pending (Idle rule).
+            // sogpu NWIIU_SO_GUEST_SYNC: a guest access to a pending target asked for a flush.
             if (sobatch::flush_before_complete(!so_batch_.empty(), live_ring_->submitted(),
-                                               live_ring_->completed(), live_ring_->waiting_ticket())) {
+                                               live_ring_->completed(), live_ring_->waiting_ticket()) ||
+                (!so_batch_.empty() && so_flush_req_.load(std::memory_order_seq_cst) &&
+                 so_flush_req_.exchange(false, std::memory_order_seq_cst))) {
                 try {
                     so_flush(sobatch::Idle);
                 } catch (...) {
@@ -12334,6 +12458,27 @@ private:
     std::vector<sobatch::Range> so_hoist_reads_;
     const rthread::SnapView* current_view_{};  // render thread only
     uint64_t current_ticket_{};
+    // sogpu (so_guest.h): guest CPU access to stream-out targets.
+    // NWIIU_SO_GUEST_SYNC=1 waits for pending records; NWIIU_SO_AUDIT=1 counts/logs.
+    const bool so_guest_sync_{soguest::parse_sync(std::getenv("NWIIU_SO_GUEST_SYNC"))};
+    const bool so_audit_{soguest::parse_sync(std::getenv("NWIIU_SO_AUDIT"))};
+    bool so_watch_on_{};                       // guest watch installed
+    soguest::Targets so_targets_;              // guest thread only
+    soguest::Stats so_guest_stats_;            // guest thread only
+    uint32_t so_guest_logged_{};
+    uint64_t so_guest_swap_{};                 // guest thread
+    std::thread::id so_guest_tid_{};
+    bool so_in_record_{};                      // guest thread: inside live_record
+    std::atomic<uint64_t> so_pending_min_{0};  // render: ticket of the oldest pending job
+    std::atomic<bool> so_flush_req_{false};    // guest -> render: flush before the next completion
+    uint64_t so_audit_hash_{0xcbf29ce484222325ull}, so_audit_jobs_{}, so_audit_bytes_{};  // render thread
+    std::pair<uint64_t, uint64_t> so_audit_jobs_window_{
+        [] {
+            const char* v = std::getenv("NWIIU_SO_AUDIT_JOBS");
+            if (v == nullptr || std::strchr(v, '-') == nullptr) return std::pair<uint64_t, uint64_t>{1, 0};
+            return std::pair<uint64_t, uint64_t>{std::strtoull(v, nullptr, 10),
+                                                 std::strtoull(std::strchr(v, '-') + 1, nullptr, 10)};
+        }()};
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
         ? std::make_unique<Gx2StreamPool>() : nullptr};
     uint64_t prep_seen_invalidates_{};

@@ -63,6 +63,8 @@ struct Job {
     std::array<Write, kGx2StreamOutBuffers> writes{};
     uint32_t write_count{};
     uint32_t vs{};                           // vertex shader address (trace only)
+    uint64_t ticket{};                       // sogpu: ring ticket of the queuing command
+    uint64_t uni_fnv{};                      // sogpu NWIIU_SO_AUDIT: uniform words hash
 };
 
 struct Limits {
