@@ -66,11 +66,14 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
     ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp
     ${R}/msl_convert.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
+    ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_shaderc.cpp)
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# nxbest: SO_CPU kernels must match the GPU path bit for bit (no fused multiply-add contraction), as on the Mac.
+set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
 target_include_directories(nwiiu_runtime PRIVATE ${NU}/nWiiURuntime/third_party/lzma920)
 target_include_directories(nwiiu_runtime BEFORE PRIVATE ${DEKO3D_INCLUDE})
 # Same translator stamp as the Mac build (nWiiURuntime/CMakeLists.txt), so the USER's harvested shader cache
