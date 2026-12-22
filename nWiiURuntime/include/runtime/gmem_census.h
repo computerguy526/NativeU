@@ -5,6 +5,8 @@
 // with (host independent: a Ryujinx run gives the hardware count). Off costs one load of a global bool per slow access.
 // Kept out of memory.h on purpose: every recompiled shard includes memory.h.
 
+#include "runtime/hot_inline.h"
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -22,10 +24,11 @@ inline std::atomic<uint64_t> g_writes[4]{};
 // width 1/2/4/8 -> slot 0..3
 constexpr unsigned slot(unsigned width) { return width >= 8 ? 3u : width >= 4 ? 2u : width >= 2 ? 1u : 0u; }
 
-inline void count_read(unsigned width) {
+// Forced inline: GCC -Os otherwise emits a call per guest access just to test the flag.
+NWII_FORCE_INLINE void count_read(unsigned width) {
     if (g_on) [[unlikely]] g_reads[slot(width)].fetch_add(1, std::memory_order_relaxed);
 }
-inline void count_write(unsigned width) {
+NWII_FORCE_INLINE void count_write(unsigned width) {
     if (g_on) [[unlikely]] g_writes[slot(width)].fetch_add(1, std::memory_order_relaxed);
 }
 inline void set_enabled(bool on) { g_on = on; }
