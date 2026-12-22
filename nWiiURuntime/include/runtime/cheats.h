@@ -26,7 +26,10 @@
 //    The address must start a recompiled block (a branch target); the
 //    generator emits the patch test there from the same row.
 //
-// 2. Data cheats: a [cheats] table, applied at every GX2 swap.
+// 2. Data cheats: a [cheats] table, applied at every GX2 swap, read from
+//    NWIIU_CHEATS_FILE (a sidecar such as configs/<title>/cheats.toml), else
+//    from NWIIU_TITLE_CONFIG. Until the analyzer accepts a [cheats] table in the
+//    title profile (it rejects unknown tables), keep data cheats in the sidecar.
 //
 //      [cheats]
 //      lives = "freeze u8 [1030A000]+12 = 63; once u32 10400000 = 1"
@@ -101,7 +104,7 @@ struct DataCheat {
 std::vector<DataCheat> parse_cheats_table(std::string_view toml_text,
                                           const char* enabled_env);
 
-// Swap hook: on the first call reads NWIIU_CHEATS + NWIIU_TITLE_CONFIG and
+// Swap hook: on the first call reads NWIIU_CHEATS + the cheats file and
 // logs one CHEATS line; then applies the data cheats. Free when no cheat is on.
 void on_swap(GuestMemory& memory);
 

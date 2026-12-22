@@ -317,7 +317,9 @@ void on_swap(GuestMemory& memory) {
         if (state == 0) {
             const char* env = std::getenv("NWIIU_CHEATS");
             if (any_enabled()) {
-                if (const char* cfg = std::getenv("NWIIU_TITLE_CONFIG"); cfg && *cfg) {
+                const char* file = std::getenv("NWIIU_CHEATS_FILE");
+                if (file == nullptr || *file == '\0') file = std::getenv("NWIIU_TITLE_CONFIG");
+                if (const char* cfg = file; cfg && *cfg) {
                     std::ifstream f(cfg);
                     std::stringstream ss;
                     ss << f.rdbuf();
