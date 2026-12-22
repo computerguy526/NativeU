@@ -35,6 +35,8 @@
 #include "runtime/machine.h"
 #include "runtime/env_cache.h"
 #include "runtime/hle_time_profile.h"
+#include "runtime/guest_cores.h"
+#include "runtime/frame_cost.h"
 
 #include <algorithm>
 #include <array>
@@ -213,6 +215,12 @@ struct Machine::HostThreads final : HleGate {
 
 void Machine::HostThreadsDeleter::operator()(HostThreads* host) const {
     delete host;
+}
+
+bool Machine::host_threads_parked() const {
+    if (host_ == nullptr) return true;
+    std::lock_guard control(host_->ctl);
+    return host_->paused && host_->parked == host_->workers.size() && host_->requests.empty();
 }
 
 void Machine::sleep_host_until(int64_t deadline_ns) {
@@ -461,6 +469,14 @@ void Machine::host_worker(uint32_t worker) {
         }
     }
     size_t next_core = 0;
+    // multicore: host placement. Switch: the guest-core hook pins this worker to application core n (Cafe core n
+    // -> host core n, the MK8D layout). Mac/other: no pinning, QoS user-interactive (the P cores, like the coop
+    // guest thread with the live render thread).
+    guestcores::apply_core(cores.front());
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    const bool frame_cost = framecost::on();
     const bool trace = NWII_CACHED_GETENV("NWIIU_HOST_THREADS_TRACE") != nullptr;
     const bool profile = NWII_CACHED_GETENV("NWIIU_THREAD_SLICE_PROFILE") != nullptr;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_profile;
@@ -568,12 +584,19 @@ void Machine::host_worker(uint32_t worker) {
         const uint32_t entry_pc = selected->cpu.pc;
         const auto slice_start = profile ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
+        const uint32_t slice_core = current_core_;
+        const uint64_t cost_t0 = frame_cost ? framecost::now_ns() : 0;
         lock.unlock();
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
         const auto slice_end = profile ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
+        const uint64_t cost_ns = cost_t0 != 0 ? framecost::now_ns() - cost_t0 : 0;
         lock.lock();
+        // multicore: per-Cafe-core / per-thread slice time (FRAME-COST c0..c2, thr=) as in the cooperative loop;
+        // under the gate because the per-thread table is not atomic. With parallel cores c0+c1+c2 may exceed
+        // the frame's wall time.
+        if (cost_t0 != 0) framecost::add_slice(slice_core, selected->address, cost_ns);
         --host.busy;
         host.active[worker] = nullptr;
         if (selected->state == ThreadState::ready) notify_host_threads();

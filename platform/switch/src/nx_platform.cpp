@@ -9,6 +9,7 @@
 #include "nx/granule_map.h"
 #include "nx/usb_log.h"
 #include "runtime/thread_role.h"
+#include "runtime/guest_cores.h"
 
 #include <switch.h>
 #include <malloc.h>
@@ -367,6 +368,25 @@ void role_hook(nwii::runtime::threadrole::Role role) {
 }
 }  // namespace
 
+// multicore: NWIIU_GUEST_CORES=2|3 runs one host worker per Cafe core; pin it (guest_cores.h host_core_for). The
+// worker keeps the default libnx priority (0x3B, the only time-sliced level).
+namespace {
+void guest_core_hook(uint32_t cafe_core) {
+    using nwii::runtime::threadrole::Role;
+    const int core = nwii::runtime::guestcores::host_core_for(
+        cafe_core, std::getenv("NWIIU_NX_CAFE_CORES"), g_cores.core[static_cast<size_t>(Role::guest)],
+        g_cores.core[static_cast<size_t>(Role::worker)], 2);
+    if (core < 0) {
+        log("multicore: NWIIU_NX_CAFE_CORES malformed: Cafe core %u worker not pinned", cafe_core);
+        return;
+    }
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    s32 prio = -1;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    log("multicore: Cafe core %u worker -> core %d prio 0x%x rc=0x%x", cafe_core, core, prio, rc);
+}
+}  // namespace
+
 bool install_thread_roles() {
     const char* v = std::getenv("NWIIU_NX_CORES");
     if (!nwii::runtime::threadrole::parse_cores(v, 2, g_cores)) {
@@ -374,6 +394,7 @@ bool install_thread_roles() {
         return false;
     }
     nwii::runtime::threadrole::set_hook(&role_hook);
+    nwii::runtime::guestcores::set_core_hook(&guest_core_hook);
     log("nxspeed: thread roles guest=%d render=%d worker=%d", g_cores.core[0], g_cores.core[1], g_cores.core[2]);
     return true;
 }
