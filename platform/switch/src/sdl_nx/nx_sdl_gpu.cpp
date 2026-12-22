@@ -13,10 +13,13 @@
 // Binding layout (SDL_GPU SPIR-V sets, dropped by dk_glsl): per stage, sampler binding N -> texture slot N,
 // uniform buffer binding N -> UBO slot N; vertex attribute location N -> attribute N.
 // Clip/depth: deko3d's default device (OriginUpperLeft, NDC +Y up, depth 0..1) is SDL_GPU's convention.
+#include "nx/bc_mask.h"
 #include "nx/dk_map.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
 #include "nx/submit_ring.h"
+#include "nx/tile_pick.h"
+#include "nx/uniform_bind.h"
 
 #include <SDL3/SDL.h>
 #include <deko3d.h>
@@ -290,6 +293,7 @@ struct SDL_GPUCommandBuffer {
     uint32_t uniform_cursor{0};
     SDL_GPUGraphicsPipeline* pipeline{};
     bool in_pass{false};
+    bool in_compute{false};  // nxpic: a compute pass is open (compute pushes bind at once)
     uint8_t stencil_ref{0};
     struct Ubo {
         bool set{false};
@@ -398,8 +402,12 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     u.addr = chunk.gpu() + cb->uniform_cursor;
     u.size = size;
     cb->uniform_cursor += size;
-    if (cb->in_pass && stage < 2)
-        dkCmdBufBindUniformBuffer(cb->cmd, stage == 0 ? DkStage_Vertex : DkStage_Fragment, slot, u.addr, u.size);
+    // nxpic (nx/uniform_bind.h): a push inside an open pass of its stage reaches the next draw/dispatch.
+    const auto pass = cb->in_pass ? nwii::nx::ubo::Pass::render
+                                  : cb->in_compute ? nwii::nx::ubo::Pass::compute : nwii::nx::ubo::Pass::none;
+    if (nwii::nx::ubo::bind_on_push(pass, stage))
+        dkCmdBufBindUniformBuffer(cb->cmd, stage == 0 ? DkStage_Vertex : stage == 1 ? DkStage_Fragment : DkStage_Compute,
+                                  slot, u.addr, u.size);
     return true;
 }
 
@@ -493,10 +501,26 @@ SDL_PropertiesID SDL_GetGPUDeviceProperties(SDL_GPUDevice* device) {
     return device->props;
 }
 
+// nxpic: kBc* bit of a BCn format (0 = not BC), for the NWIIU_NX_BC_FORMATS diagnostic mask (nx/bc_mask.h).
+static uint32_t bc_bit(SDL_GPUTextureFormat f) {
+    using namespace nwii::nx::bcmask;
+    switch (f) {
+    case SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM: case SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM_SRGB: return kBc1;
+    case SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM: case SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM_SRGB: return kBc2;
+    case SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM: case SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM_SRGB: return kBc3;
+    case SDL_GPU_TEXTUREFORMAT_BC4_R_UNORM: return kBc4;
+    case SDL_GPU_TEXTUREFORMAT_BC5_RG_UNORM: return kBc5;
+    case SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM: case SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM_SRGB: return kBc7;
+    default: return 0;
+    }
+}
+
 bool SDL_GPUTextureSupportsFormat(SDL_GPUDevice*, SDL_GPUTextureFormat format, SDL_GPUTextureType type,
                                   SDL_GPUTextureUsageFlags usage) {
     const auto f = dkmap::format(format);
     if (f.dk == DkImageFormat_None) return false;
+    static const uint32_t bc_mask = nwii::nx::bcmask::parse(std::getenv("NWIIU_NX_BC_FORMATS"));
+    if (!nwii::nx::bcmask::allowed(bc_mask, bc_bit(format))) return false;
     if (type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) return false;
     const uint32_t caps = dkImageFormatGetFlags(f.dk);
     if ((usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) &&
@@ -534,9 +558,16 @@ SDL_GPUTexture* SDL_CreateGPUTexture(SDL_GPUDevice* d, const SDL_GPUTextureCreat
         !t->fmt.depth)
         flags |= DkImageFlags_Usage2DEngine;  // mip generation (BlitImage)
     flags &= caps | DkImageFlags_PitchLinear | DkImageFlags_CustomTileSize | DkImageFlags_HwCompression;
+    // nxpic (nx/tile_pick.h): a level-0 GOB block height the Maxwell per-level rule keeps, so the copy engine and
+    // every sampler (console, Ryujinx) agree; deko3d's 1.5x pick gives 2 GOBs to 6-8 block rows (BC menu stripes).
+    static const bool tile_clamp = nwii::nx::tile::enabled_from_env(std::getenv("NWIIU_NX_TILE_CLAMP"));
+    const bool tile_2d = info->type != SDL_GPU_TEXTURETYPE_3D;
+    if (tile_clamp && tile_2d) flags |= DkImageFlags_CustomTileSize;
     t->dk_flags = flags;
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, d->dev);
+    if (tile_clamp && tile_2d)
+        maker.tileSize = DkTileSize(nwii::nx::tile::pick_log2(dkmap::row_count(t->fmt, info->height)));
     maker.type = dkmap::image_type(info->type);
     maker.flags = flags;
     maker.format = t->fmt.dk;
@@ -937,6 +968,7 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     cb->uniform_cursor = 0;
     cb->pipeline = nullptr;
     cb->in_pass = false;
+    cb->in_compute = false;
     cb->stencil_ref = 0;
     for (auto& s : cb->ubo)
         for (auto& u : s) u = {};
@@ -1230,6 +1262,7 @@ SDL_GPUComputePass* SDL_BeginGPUComputePass(SDL_GPUCommandBuffer* cb, const SDL_
     for (uint32_t slot = 0; slot < 4; ++slot)
         if (cb->ubo[2][slot].set)
             dkCmdBufBindUniformBuffer(cb->cmd, DkStage_Compute, slot, cb->ubo[2][slot].addr, cb->ubo[2][slot].size);
+    cb->in_compute = true;
     ++cb->device->stats.compute_passes;
     return reinterpret_cast<SDL_GPUComputePass*>(cb);
 }
@@ -1254,6 +1287,7 @@ void SDL_DispatchGPUCompute(SDL_GPUComputePass* pass, Uint32 x, Uint32 y, Uint32
 }
 void SDL_EndGPUComputePass(SDL_GPUComputePass* pass) {
     NX_LOCK;
+    cb_of(pass)->in_compute = false;
     full_barrier(cb_of(pass));  // the next copy pass reads the storage writes
 }
 
