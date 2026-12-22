@@ -8370,7 +8370,7 @@ private:
         if (reads && !so_batch_.empty() && so_batch_.reads_pending(state)) {
             // yoshidraw2 NWIIU_SO_GPU: attribute reads may be served by gathers
             // (decided per input in gpu_draw); anything else still flushes.
-            if (so_batch_gpu_ && so_gpu_active() && state.last_draw.instances <= 1 &&
+            if (so_gpu_draws_ && so_batch_gpu_ && so_gpu_active() && state.last_draw.instances <= 1 &&
                 state.stream_out.draw_mask == 0 &&
                 !so_batch_.reads_pending_nonattr(state)) {
                 so_gpu_draw_ = true;
@@ -12326,6 +12326,7 @@ private:
     size_t so_hoist_depth_{sobatch::parse_hoist(std::getenv("NWIIU_SO_HOIST"))};
     // yoshidraw2 NWIIU_SO_GPU=1: GPU-resident stream-out (so_batch.h plan_gather).
     bool so_gpu_on_{sobatch::parse_gpu(std::getenv("NWIIU_SO_GPU"))};
+    bool so_gpu_draws_{sobatch::parse_gpu_draws(std::getenv("NWIIU_SO_GPU"))};
     bool so_batch_gpu_{};  // the pending batch's jobs went to the GPU side
     bool so_gpu_draw_{};   // this draw may read pending records through gathers
     std::deque<uint64_t> so_hoisted_;  // tickets whose stream-out is already queued

@@ -46,6 +46,8 @@ void test_parse() {
     test::require(!sobatch::parse_gpu(nullptr) && !sobatch::parse_gpu("") && !sobatch::parse_gpu("0"),
                   "unset / 0 = off");
     test::require(sobatch::parse_gpu("1"), "1 = on");
+    test::require(!sobatch::parse_gpu_draws("1") && sobatch::parse_gpu_draws("2") && sobatch::parse_gpu("2"),
+                  "2 = chain + draw gathers, 1 = chain only");
 }
 
 void test_plan() {

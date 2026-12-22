@@ -192,6 +192,10 @@ private:
 // still reach guest memory at the batch flush points (NonDraw / Idle / Cap /
 // any reader the GPU cannot serve), with one fence wait, as with SO_BATCH=1.
 inline bool parse_gpu(const char* v) { return v != nullptr && v[0] != '\0' && v[0] != '0'; }
+// NWIIU_SO_GPU=2: also serve draws' attribute reads of pending records by
+// gathers (not seen in Yoshi W1-7: its draws read last frame's records; it
+// defers the flush of draws whose stale bindings overlap the records).
+inline bool parse_gpu_draws(const char* v) { return v != nullptr && v[0] == '2'; }
 
 // One gathered input: dwords of the batch output -> a packed stream.
 struct Gather {
