@@ -545,7 +545,11 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
     d->dksh_dir = dir && dir[0] ? dir : "/switch/nxport-yoshi/dksh";
     mkdir("sdmc:/nxport/spv", 0777);
-    nwii::runtime::nxpak::init_for(d->dksh_dir);  // shaders.nxpak next to the DKSH folder (NWIIU_NX_PAK=0 disables)
+    if (const auto* pk = nwii::runtime::nxpak::init_for(d->dksh_dir))  // shaders.nxpak next to the DKSH folder (NWIIU_NX_PAK=0 disables)
+        nwii::nx::log("nxpak: %s/shaders.nxpak open, %zu entries, %llu bytes", pk->root().string().c_str(), pk->count(),
+                      static_cast<unsigned long long>(pk->file_size()));
+    else
+        nwii::nx::log("nxpak: no pack (loose files only)");
     g_device = d;
     nwii::nx::log("nxgpu: deko3d SDL_GPU device up; DKSH dir %s", d->dksh_dir.c_str());
     return d;
@@ -915,6 +919,12 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     }
     d->shaders[key] = s;
     ++d->stats.shaders_loaded;
+    if (pak && (d->stats.shaders_loaded % 500 == 0)) {
+        const auto st = pak->stats();
+        nwii::nx::log("nxpak: shaders_loaded=%llu pack hits=%llu misses=%llu bytes=%llu",
+                      static_cast<unsigned long long>(d->stats.shaders_loaded), static_cast<unsigned long long>(st.hits),
+                      static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.bytes));
+    }
     return s;
 }
 
