@@ -134,6 +134,26 @@ private:
     std::array<uint64_t, kReasons> last_{};
 };
 
+// gx2async NWIIU_DD_SWAP=1 (default off, needs =3): GX2SwapScanBuffers no
+// longer drains the ring. Today the swap fence waits for everything queued, so
+// at =3 the wait a DrawDone saved moves to the swap whenever the render thread
+// is behind (nucps2 / ddfast measured exactly that). With the word the swap
+// waits only for
+//   - everything up to the PREVIOUS swap (at most one frame in flight; the
+//     ring size bounds it further), and
+//   - every non-exempt guest-visible command (the same Plan as =3's DrawDone:
+//     surface / query / liveread; stream-out GPU-only unless DD_SO_SYNC),
+// never for the dequeue. Inputs are self-contained at queue time (snapshots),
+// so the render thread finishing frame N while the guest builds frame N+1 is
+// only visible through presentation timing. A pending save state (savestate
+// armed) drains as before (wiiu_renderer.h dd_swap_fence).
+inline bool parse_swap(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
+// Ticket the swap fence waits for (commands executed), never above `now`.
+// `prev_swap` = tickets up to and including the previous frame's swap command.
+inline uint64_t swap_ticket(const Plan& p, uint64_t prev_swap, uint64_t now) {
+    return std::min(std::max(p.ticket, prev_swap), now);
+}
+
 enum class Outcome { fast, partial, full, take };
 // fast: nothing to wait for; partial: waited for an older ticket than
 // everything queued; full: waited for everything queued; take (=3): only

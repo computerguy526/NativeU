@@ -433,6 +433,14 @@ public:
                                          "NWIIU_RENDER_THREAD_SURF_ASYNC=2 (dd=%d surf_async=%u)\n",
                                  dd_mode_, static_cast<unsigned>(live_surf_async_));
                 gx2_.set_render_live_dd([this] { dd_fence(); }, dd_mode_ != 0);
+                // gx2async NWIIU_DD_SWAP=1 (=3 only): the swap fence keeps one frame in flight
+                dd_swap_ = dd_mode_ == 3 && ddfast::parse_swap(NWII_CACHED_GETENV("NWIIU_DD_SWAP"));
+                if (dd_swap_) {
+                    gx2_.set_render_live_dd_swap([this] { dd_swap_fence(); });
+                    std::fprintf(stderr, "DD-SWAP on: swap waits for the previous frame + guest-visible commands\n");
+                } else if (NWII_CACHED_GETENV("NWIIU_DD_SWAP") != nullptr && ddfast::parse_swap(NWII_CACHED_GETENV("NWIIU_DD_SWAP"))) {
+                    std::fprintf(stderr, "DD-SWAP off: needs NWIIU_DD_FAST=3 in effect (mode=%d)\n", dd_mode_);
+                }
                 if (dd_mode_ != 0)
                     std::fprintf(stderr, "DD-FAST on: mode=%d (%s)\n", dd_mode_,
                                  dd_mode_ == 3 ? (dd_so_sync_ ? "Cemu dequeue-ack, stream-out synced (DD_SO_SYNC)"
@@ -12697,6 +12705,28 @@ private:
         const uint64_t done = live_ring_->completed();
         dd_stats_.record(plan, outcome, waited, now > done ? now - done : 0, take_waited);
     }
+    // gx2async NWIIU_DD_SWAP (guest thread, GX2SwapScanBuffers): wait for the
+    // previous frame and every guest-visible command, not for the whole ring
+    // (dd_fast.h swap_ticket). A pending save state drains as before.
+    void dd_swap_fence() {
+        const uint64_t now = live_ring_->submitted();
+        // A paced swap re-executes (same queue position): keep the same base.
+        if (now != dd_swap_last_now_) {
+            dd_swap_base_ = dd_prev_swap_ticket_;
+            dd_swap_last_now_ = now;
+        }
+        uint64_t ticket = now;
+        if (!savestate::armed())
+            ticket = ddfast::swap_ticket(dd_tracker_.plan(dd_mode_, now, dd_so_sync_), dd_swap_base_, now);
+        if (live_ring_->completed() < ticket) live_wait(ticket, rthread::kFenceSwap);
+        const uint64_t done = live_ring_->completed();
+        ++dd_swap_calls_;
+        if (done < now) {
+            ++dd_swap_overlap_;
+            dd_swap_inflight_ += now - done;
+        }
+        dd_prev_swap_ticket_ = now + 1;  // the swap command is queued right after this fence
+    }
     void dd_note(int reason, uint64_t ticket) { dd_tracker_.note(reason, ticket); }
     void dd_swap_line() {
         const uint64_t total = live_fence_total_ns_.load(std::memory_order_relaxed);
@@ -12717,10 +12747,19 @@ private:
                                st.block_n[r] / 300.0, st.block_ns[r] / 300.0 / 1e6);
         if (n > 0 && static_cast<size_t>(n) < sizeof text)
             n += std::snprintf(text + n, sizeof text - n, " all=%.2f,%.2f", st.full_n / 300.0, st.full_ns / 300.0 / 1e6);
-        if (dd_surface_trust_ != 0 && n > 0 && static_cast<size_t>(n) < sizeof text)
-            std::snprintf(text + n, sizeof text - n, " trusted=%.2f/f trusted_mispredicts=%llu",
+        if (dd_surface_trust_ != 0 && n > 0 && static_cast<size_t>(n) < sizeof text) {
+            const int m2 = std::snprintf(text + n, sizeof text - n, " trusted=%.2f/f trusted_mispredicts=%llu",
                           dd_trusted_n_.exchange(0, std::memory_order_relaxed) / 300.0,
                           static_cast<unsigned long long>(dd_trusted_mispredicts_.load(std::memory_order_relaxed)));
+            if (m2 > 0) n += m2;
+        }
+        if (dd_swap_ && n > 0 && static_cast<size_t>(n) < sizeof text) {
+            const int m = std::snprintf(text + n, sizeof text - n, " dd_swap: overlap=%.2f/f inflight_avg=%.1f",
+                                        dd_swap_calls_ ? static_cast<double>(dd_swap_overlap_) / dd_swap_calls_ : 0.0,
+                                        dd_swap_overlap_ ? static_cast<double>(dd_swap_inflight_) / dd_swap_overlap_ : 0.0);
+            if (m > 0) n += m;
+            dd_swap_calls_ = dd_swap_overlap_ = dd_swap_inflight_ = 0;
+        }
         std::fprintf(stderr, "%s\n", text);
         dd_swap_ns_prev_ = swap_ns;
         dd_total_ns_prev_ = total;
@@ -13669,6 +13708,9 @@ private:
     // ddfast (dd_fast.h): guest-thread state
     int dd_mode_{};
     bool dd_so_sync_{};  // ddcemu NWIIU_DD_SO_SYNC
+    bool dd_swap_{};     // gx2async NWIIU_DD_SWAP
+    uint64_t dd_swap_base_{}, dd_swap_last_now_{~uint64_t{0}};
+    uint64_t dd_prev_swap_ticket_{}, dd_swap_calls_{}, dd_swap_overlap_{}, dd_swap_inflight_{};
     ddfast::Tracker dd_tracker_;
     uint32_t dd_surface_trust_{};                        // nxtitle NWIIU_DD_SURFACE_TRUST (0 off)
     std::atomic<uint64_t> dd_trusted_n_{};               // trusted requests queued (per DD-FAST line)

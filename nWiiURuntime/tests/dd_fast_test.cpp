@@ -173,6 +173,22 @@ struct Model {
         return waited;
     }
     void swap() { queue(-2); completed = submitted(); taken = completed; }  // swap fence: drain everything
+    // gx2async NWIIU_DD_SWAP: wait for the previous swap + guest-visible commands, then queue the swap
+    uint64_t prev_swap{};
+    uint64_t swap_async() {
+        const auto plan = tracker.plan(mode, submitted(), so_sync);
+        const uint64_t t = ddfast::swap_ticket(plan, prev_swap, submitted());
+        if (completed < t) completed = t;
+        taken = std::max(taken, completed);
+        queue(-2);
+        prev_swap = submitted();
+        return t;
+    }
+    size_t swaps_pending() const {
+        size_t n = 0;
+        for (size_t i = completed; i < cmds.size(); ++i) n += cmds[i].reason == -2;
+        return n;
+    }
     bool visible_done(int m) const {
         for (size_t i = 0; i < cmds.size(); ++i) {
             const int r = cmds[i].reason;
@@ -483,6 +499,53 @@ void test_timestamp_same_fence() {
         }
     }
 }
+// gx2async NWIIU_DD_SWAP: the swap fence keeps at most one frame in flight,
+// still finishes every guest-visible command, and never waits past `now`.
+void test_dd_swap() {
+    test::require(ddfast::parse_swap("1") && !ddfast::parse_swap("0") && !ddfast::parse_swap(nullptr) &&
+                      !ddfast::parse_swap("") && !ddfast::parse_swap("11"), "DD_SWAP parse");
+    ddfast::Plan p{5, ddfast::kSurface, 9};
+    test::require(ddfast::swap_ticket(p, 3, 9) == 5 && ddfast::swap_ticket(p, 7, 9) == 7 &&
+                      ddfast::swap_ticket(p, 12, 9) == 9, "max(visible, previous swap), capped at now");
+    // plain snapshotted frames: the first swap waits for nothing, the next for the first frame only
+    {
+        Model m;
+        m.mode = 3;
+        for (int i = 0; i < 10; ++i) m.queue(-1);
+        test::require(m.swap_async() == 0 && m.completed == 0, "frame 1: swap returns at once");
+        for (int i = 0; i < 10; ++i) m.queue(-1);
+        test::require(m.swap_async() == 11 && m.completed == 11, "frame 2 waits for frame 1 incl. its swap");
+        test::require(m.swaps_pending() == 1, "one frame in flight");
+    }
+    std::mt19937 rng(2212);
+    uint64_t overlapped = 0;
+    for (int iter = 0; iter < 300; ++iter) {
+        Model m;
+        m.mode = 3;
+        m.so_sync = iter % 5 == 0;
+        for (int step = 0; step < 300; ++step) {
+            const int dice = static_cast<int>(rng() % 100);
+            if (dice < 50) m.queue(-1);
+            else if (dice < 60) m.queue(ddfast::kSo);
+            else if (dice < 64) m.queue(ddfast::kSurface);
+            else if (dice < 66) m.queue(ddfast::kQuery);
+            else if (dice < 68) m.queue(ddfast::kLiveRead);
+            else if (dice < 78) m.render(rng() % 6);
+            else if (dice < 85) m.draw_done();
+            else {
+                const uint64_t before_prev = m.prev_swap;
+                const uint64_t now = m.submitted();
+                const uint64_t t = m.swap_async();
+                test::require(t <= now, "never waits for its own or later commands");
+                test::require(m.completed >= std::min(before_prev, now), "previous frame done");
+                test::require(m.visible_done(3), "every guest-visible command done at swap return");
+                test::require(m.swaps_pending() <= 1, "at most one frame in flight");
+                if (m.completed < now) ++overlapped;
+            }
+        }
+    }
+    test::require(overlapped > 0, "some swaps return with the frame still rendering");
+}
 }  // namespace
 
 int main() {
@@ -501,6 +564,7 @@ int main() {
     test_ring_take();
     test_mode3_no_idle_flush();
     test_timestamp_same_fence();
+    test_dd_swap();
     std::puts("dd_fast_test ok");
     return 0;
 }

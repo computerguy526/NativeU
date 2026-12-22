@@ -473,6 +473,11 @@ public:
         live_dd_cb_logged_ = !log_callback;
     }
     bool render_live_dd() const { return static_cast<bool>(live_dd_fence_); }
+    // gx2async NWIIU_DD_SWAP=1 (dd_fast.h swap_ticket): the swap fence waits
+    // for the previous frame + guest-visible commands instead of draining.
+    // Only installed with DD_FAST=3 and RENDER_THREAD_FRAMES=0.
+    void set_render_live_dd_swap(std::function<void()> fence) { live_dd_swap_fence_ = std::move(fence); }
+    bool render_live_dd_swap() const { return static_cast<bool>(live_dd_swap_fence_); }
     // csrender stage 2b: the guest-RAM path of a surface request that was
     // queued without a wait and that the renderer did not handle (a
     // misprediction). Reads the descriptors from `descriptors` (by-value
@@ -649,6 +654,7 @@ private:
     std::function<uint64_t()> live_ticket_;
     std::function<void(uint64_t, int)> live_wait_;
     std::function<void()> live_dd_fence_;  // ddfast
+    std::function<void()> live_dd_swap_fence_;  // gx2async NWIIU_DD_SWAP
     bool live_dd_cb_logged_{true};
     Gx2SurfaceHook live_surface_;
     std::function<uint64_t()> live_completed_;
@@ -687,6 +693,11 @@ private:
         if (!is_swap && live_frames_ == 0 && live_dd_fence_) {
             live_dd_fence_();
             live_frame_fenced_ = true;
+            return;
+        }
+        if (is_swap && live_frames_ == 0 && live_dd_swap_fence_) {
+            live_dd_swap_fence_();
+            live_frame_fenced_ = false;
             return;
         }
         const uint64_t now = live_ticket_();

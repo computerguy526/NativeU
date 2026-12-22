@@ -235,6 +235,40 @@ void test_one_frame_in_flight() {
     test::require(f.waits.back().ticket == f.submitted, "frames 0 drains");
 }
 
+// gx2async NWIIU_DD_SWAP: with a swap fence installed (DD_FAST=3 only), the
+// swap calls it instead of draining through live_wait; DrawDone is untouched
+// (no DrawDone hook here: it still drains), and frames 1 ignores the hook.
+void test_dd_swap_hook() {
+    Fixture f(true);
+    auto& gx2 = f.runtime->gx2();
+    size_t swap_hook = 0;
+    uint64_t submitted_at_hook = 0;
+    gx2.set_render_live_dd_swap([&] { ++swap_hook; submitted_at_hook = f.submitted; });
+    test::require(gx2.render_live_dd_swap(), "hook installed");
+    const uint32_t size = f.record(kListA, 4);
+    f.issue(Call, {kListA, size});
+    f.issue(Swap, {});
+    test::require(swap_hook == 1 && f.count(rt::kFenceSwap) == 0,
+                  "swap goes through the DD-SWAP fence, no drain");
+    test::require(submitted_at_hook == 1 && f.events.back() == Gx2Event::swap_scan_buffers && f.submitted == 2,
+                  "hook runs before the swap event is queued");
+    f.issue(Call, {kListA, size});
+    f.issue(DrawDone, {});
+    test::require(f.count(rt::kFenceDrawDone) == 1 && f.waits.back().ticket == 3,
+                  "DrawDone without its own hook still drains");
+    f.issue(Swap, {});
+    test::require(swap_hook == 2 && f.count(rt::kFenceSwap) == 0, "second swap: hook again");
+    gx2.set_render_live_frames(1);
+    f.issue(Call, {kListA, size});
+    f.issue(Swap, {});
+    test::require(swap_hook == 2 && f.count(rt::kFenceSwap) == 1, "frames 1 keeps its own fence rule");
+    gx2.set_render_live_frames(0);
+    gx2.set_render_live_dd_swap({});
+    f.issue(Swap, {});
+    test::require(f.count(rt::kFenceSwap) == 2 && f.waits.back().ticket == f.submitted - 1,
+                  "hook removed: swap drains again");
+}
+
 // F4: a list re-recorded with different payload over its replay block waits
 // for the draws queued before the re-record, BEFORE the block is rewritten.
 void test_rerecord_barrier() {
@@ -552,6 +586,7 @@ int main() {
 #endif
     test_drawdone_and_swap();
     test_one_frame_in_flight();
+    test_dd_swap_hook();
     test_rerecord_barrier();
     test_block_quarantine();
     test_surface_request();
