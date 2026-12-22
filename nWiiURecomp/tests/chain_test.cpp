@@ -63,6 +63,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <unistd.h>
@@ -90,8 +91,10 @@ extern "C" void batch_fault_plain(CPUContext&, GuestMemory&);
 extern "C" void batch_fault_batched(CPUContext&, GuestMemory&);
 #endif
 #if NWIIU_CHAIN_PINNED
-// Defined by tests/generated/pinned_fault_fixture.cpp (entry thunk).
+// Defined by tests/generated/pinned_fault_fixture.cpp (entry thunks).
 extern "C" void batch_fault_pinned(CPUContext&, GuestMemory&);
+extern "C" void multiword_plain(CPUContext&, GuestMemory&);
+extern "C" void multiword_pinned(CPUContext&, GuestMemory&);
 #endif
 
 namespace {
@@ -285,6 +288,16 @@ std::vector<uint32_t> fault_block() {
             b(kFaultText + 0x1C, kFaultExit, true)};
 }
 
+// pinregs: 00 stmw r29,0(r20)  04 addi r3,r3,1  08 lmw r28,0(r21)  0C bl EXIT
+// (r30 / r31 are pinned, r28 / r29 are not; r3 is pinned).
+constexpr uint32_t kMultiText = 0x02100200;
+std::vector<uint32_t> multiword_block() {
+    return {(47u << 26) | (29u << 21) | (20u << 16),
+            addi(3, 3, 1),
+            (46u << 26) | (28u << 21) | (21u << 16),
+            b(kMultiText + 0x0C, kFaultExit, true)};
+}
+
 std::string generate_fault_fixture() {
     const auto words = fault_block();
     nwiiu::recomp::NativeBlockOptions batched;
@@ -305,6 +318,12 @@ std::string generate_fault_fixture() {
         pinned.lean_pc = kFast;
         text += "\n" + nwiiu::recomp::generate_native_block(
                            "batch_fault_pinned", kFaultText, words, {}, pinned);
+        // stmw / lmw are written out per register in pinned form.
+        const auto multi = multiword_block();
+        text += "\n" + nwiiu::recomp::generate_native_block(
+                           "multiword_plain", kMultiText, multi, {}, batched) +
+                "\n" + nwiiu::recomp::generate_native_block(
+                           "multiword_pinned", kMultiText, multi, {}, pinned);
     }
     return text;
 }
@@ -376,22 +395,36 @@ void test_generator_output() {
         test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) ==
                           generate_fault_fixture(),
                       "fault fixture matches the generator output");
-        // lmw has a run-time register index: fallback form (spill, plain
-        // body and guard, reload for the tail).
+        // lmw / stmw: pinned form, the register loop written out.
         nwiiu::recomp::NativeBlockOptions opt;
         opt.chain = opt.batch_accounting = opt.lean_guard = opt.pinned_args = true;
         opt.chain_targets.emplace(kText + 8, nwiiu::recomp::ChainTarget{1, "next"});
-        const std::array<uint32_t, 2> words{0xBBC10008u /* lmw r30,8(r1) */,
+        const std::array<uint32_t, 2> multi{0xBBC10008u /* lmw r30,8(r1) */,
+                                            addi(3, 3, 1)};
+        const auto unrolled = nwiiu::recomp::generate_native_block(
+            "unrolled", kText, multi, {}, opt);
+        test::require(unrolled.find("CPUContextView") != std::string::npos &&
+                          unrolled.find("ppc::lmw") == std::string::npos &&
+                          unrolled.find("    cpu.pc = 0x02000000;\n    {\n"
+                                        "        const uint32_t nwii_ea = cpu.gpr[1] + static_cast<uint32_t>(8);\n"
+                                        "        cpu.gpr[30] = memory.read32(nwii_ea + 0u, cpu.pc);\n"
+                                        "        cpu.gpr[31] = memory.read32(nwii_ea + 4u, cpu.pc);\n"
+                                        "    }\n    cpu.pc += 4;\n") != std::string::npos,
+                      "lmw is written out per register in pinned form");
+        // A quantized paired-single load is not forced inline over the
+        // views: fallback form (spill, plain body and guard, reload for the
+        // tail).
+        const std::array<uint32_t, 2> words{0xE0230000u /* psq_l f1,0(r3),0,0 */,
                                             addi(3, 3, 1)};
         const auto fallback = nwiiu::recomp::generate_native_block(
             "fallback", kText, words, {}, opt);
         test::require(fallback.find("nwii::runtime::pin::spill(cpu, ") != std::string::npos &&
                           fallback.find("CPUContextView") == std::string::npos &&
-                          fallback.find("nwii::runtime::ppc::lmw(cpu, memory") != std::string::npos &&
+                          fallback.find("nwii::runtime::ppc::psq_l") != std::string::npos &&
                           fallback.find("chain_ok_lean(cpu, 0x02000008, 1)") != std::string::npos &&
                           fallback.find("return next_p(NWII_PIN_RELOAD);") != std::string::npos &&
                           fallback.find("    cpu.instruction_count += 2;") != std::string::npos,
-                      "a block with lmw is emitted in fallback form");
+                      "a block with psq_l is emitted in fallback form");
         opt.lean_guard = false;
         bool refused = false;
         try {
@@ -830,6 +863,65 @@ void test_fault_every_index() {
 }
 #endif
 
+#if NWIIU_CHAIN_PINNED
+// stmw / lmw written out per register equal the helper loops: registers,
+// memory, pc and count, without a fault and with a fault after 0, 1 and 2
+// stores (the store range runs off the mapped bytes) or in the loads.
+void test_multiword() {
+    static GuestMemory memory;
+    static bool mapped = false;
+    if (!mapped) {
+        memory.map(kData, 0x100, {true, true, false});
+        mapped = true;
+    }
+    struct Case {
+        uint32_t store_base;
+        uint32_t load_base;
+    };
+    const std::array<Case, 6> cases{{{kData + 0x40, kData + 0x80},
+                                     {kData + 0x100, kData + 0x80},
+                                     {kData + 0xFC, kData + 0x80},
+                                     {kData + 0xF8, kData + 0x80},
+                                     {kData + 0x40, kData + 0xF8},
+                                     {kData + 0x40, kUnmapped}}};
+    for (const Case& c : cases) {
+        const auto run = [&](void (*block)(CPUContext&, GuestMemory&)) {
+            for (uint32_t offset = 0; offset < 0x100; offset += 4)
+                memory.write32(kData + offset, 0xA0000000u + offset, 0);
+            CPUContext cpu;
+            cpu.pc = kMultiText;
+            cpu.instruction_count = 500;
+            for (uint32_t reg = 0; reg < 32; ++reg) cpu.gpr[reg] = 0x1000 + reg;
+            cpu.gpr[20] = c.store_base;
+            cpu.gpr[21] = c.load_base;
+            bool faulted = false;
+            uint32_t fault_pc = 0, fault_address = 0;
+            try {
+                block(cpu, memory);
+            } catch (const nwii::runtime::GuestFault& fault) {
+                faulted = true;
+                fault_pc = fault.pc;
+                fault_address = fault.address;
+            }
+            std::array<uint32_t, 0x40> bytes{};
+            for (uint32_t i = 0; i < bytes.size(); ++i)
+                bytes[i] = memory.read32(kData + i * 4, 0);
+            return std::tuple{cpu.gpr, cpu.pc, cpu.lr, cpu.instruction_count,
+                              faulted, fault_pc, fault_address, bytes};
+        };
+        const auto plain = run(&multiword_plain);
+        const auto pinned = run(&multiword_pinned);
+        test::require(plain == pinned,
+                      "stmw / lmw written out equal the helpers (store base " +
+                          std::to_string(c.store_base - kData) + ")");
+        test::require(std::get<4>(plain) ==
+                          (c.store_base != kData + 0x40 ||
+                           c.load_base != kData + 0x80),
+                      "the multiword cases fault where intended");
+    }
+}
+#endif
+
 void test_dispatch_accounting() {
     // The census counts executor dispatches. The lean loop counts every
     // dispatch the full loop would have made; chained edges are not
@@ -1007,6 +1099,7 @@ int main() {
     // the pinned values back from the callee).
     test_parity();
     test_fault_every_index();
+    test_multiword();
     test_dispatch_accounting();
     test_tail_needs_executor_and_flag();
     std::puts("chain_pinned_test ok");

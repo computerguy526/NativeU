@@ -1473,6 +1473,19 @@ std::string generate_native(
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
+            if (pin_form && pinned::is_multiword(instructions[index])) {
+                // Validation and the comment / pc literal as usual; the loop
+                // of the helper is written out (pinned_codegen.h).
+                std::ostringstream plain;
+                emit_instruction(plain, paired,
+                                 PpcInstruction{instructions[index]}, address,
+                                 index + 1 == instructions.size(),
+                                 branch_overrides, batch);
+                const std::string text = plain.str();
+                body << text.substr(0, text.find("    nwii::runtime::ppc::"))
+                     << pinned::multiword(instructions[index]);
+                return;
+            }
             std::ostringstream one;
             emit_instruction(one, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),

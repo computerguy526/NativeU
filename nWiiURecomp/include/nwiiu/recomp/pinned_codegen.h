@@ -20,12 +20,13 @@ inline std::string symbol(std::string_view plain) {
 // Instructions whose helpers index the GPR file with a run-time value (the
 // pinned locals would have to live in memory) or are not forced inline over
 // the views (paired-single quantized loads / stores). A block holding one is
-// emitted in fallback form.
+// emitted in fallback form. lmw / stmw (every function prologue and epilogue)
+// would be in the first group; pinned form writes them out per register
+// instead (multiword below).
 inline bool pin_safe(uint32_t word) {
     const uint32_t opcode = word >> 26;
     const uint32_t xo = (word >> 1) & 0x3FF;
     switch (opcode) {
-    case 46: case 47:            // lmw, stmw
     case 56: case 57: case 60: case 61:  // psq_l, psq_lu, psq_st, psq_stu
         return false;
     case 4: {
@@ -44,6 +45,34 @@ inline bool pin_safe(std::span<const uint32_t> words) {
     for (const uint32_t word : words)
         if (!pin_safe(word)) return false;
     return true;
+}
+
+inline bool is_multiword(uint32_t word) {
+    return (word >> 26) == 46 || (word >> 26) == 47;
+}
+
+// lmw / stmw of a pinned-form block: the helper's loop with its constant
+// register range written out, so every gpr[] index is a literal. Same order,
+// same addresses, same pc for a fault (the caller has set cpu.pc).
+inline std::string multiword(uint32_t word) {
+    const bool load = (word >> 26) == 46;
+    const uint32_t first = (word >> 21) & 31;
+    const uint32_t ra = (word >> 16) & 31;
+    const int32_t displacement = static_cast<int16_t>(word & 0xFFFF);
+    std::string text = "    {\n        const uint32_t nwii_ea = " +
+                       (ra == 0 ? std::string("0")
+                                : "cpu.gpr[" + std::to_string(ra) + "]") +
+                       " + static_cast<uint32_t>(" +
+                       std::to_string(displacement) + ");\n";
+    for (uint32_t reg = first, offset = 0; reg < 32; ++reg, offset += 4) {
+        const std::string address =
+            "nwii_ea + " + std::to_string(offset) + "u";
+        text += load ? "        cpu.gpr[" + std::to_string(reg) +
+                           "] = memory.read32(" + address + ", cpu.pc);\n"
+                     : "        memory.write32(" + address + ", cpu.gpr[" +
+                           std::to_string(reg) + "], cpu.pc);\n";
+    }
+    return text + "    }\n    cpu.pc += 4;\n";
 }
 
 // The plain body text, retargeted at the helpers built over the views.
