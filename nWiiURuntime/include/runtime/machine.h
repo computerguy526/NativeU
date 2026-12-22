@@ -55,6 +55,14 @@ public:
     bool has_thread(uint32_t address) const;
     void set_thread_affinity(uint32_t thread_address, uint8_t affinity);
     void resume_thread(uint32_t thread_address);
+    // OSRunThread on a default thread whose previous run ended (Cemu: a
+    // MORIBUND thread goes back to NONE): make it runnable again. Returns
+    // false unless the thread is moribund and not being waited on.
+    bool revive_thread(uint32_t thread_address);
+    // True when the thread is runnable but not running: not waiting, not
+    // asleep, not the current thread. Used where another core would already
+    // have run it to its end on hardware.
+    bool runnable_elsewhere(uint32_t thread_address) const;
     // tphd-hle: OSSuspendThread / OSSetThreadPriority / OSCancelThread /
     // OSCheckActiveThreads support. suspend_thread takes a ready or running
     // thread out of dispatch (resume_thread brings it back) and returns true;
@@ -98,6 +106,10 @@ public:
     // External callback with two arguments (r3, r4), e.g. padscore connect
     // callbacks (channel, reason).
     void queue_callback_args(uint32_t function, uint32_t r3, uint32_t r4);
+    // External callback with four arguments (r3..r6), e.g. FS*Async
+    // completion callbacks (client, block, status, context).
+    void queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
+                              uint32_t r5, uint32_t r6);
     void queue_audio_callback(uint32_t function,
                               std::array<uint32_t, 3> arguments,
                               CafeRuntime::AudioCallbackStage stage);
@@ -168,6 +180,7 @@ private:
         uint64_t queued_ns{};
         std::array<uint32_t, 2> extra_arguments{};
         bool extra_arguments_set{};  // queue_callback_args: r4 / r5 from extra_arguments
+        std::optional<uint32_t> r6_argument;  // queue_callback_args4
         CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
         uint64_t audio_generation{};
         bool audio_callback_valid{true};

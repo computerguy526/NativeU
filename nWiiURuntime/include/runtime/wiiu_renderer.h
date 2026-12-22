@@ -1,4 +1,6 @@
 #pragma once
+#include "runtime/window_placement.h"
+#include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
@@ -21,6 +23,7 @@
 #include "runtime/mac_play_activity.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/latte_rgba8.h"
+#include "runtime/draw_census.h"
 #include "runtime/frame_cost.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
@@ -146,6 +149,8 @@ public:
             throw std::runtime_error("Desktop-only presentation unavailable");
         }
 #endif
+        // NWIIU_WINDOW_SCREEN/PERCENT/FULLSCREEN/TOP (window_placement.h).
+        window_placement::apply_from_env(window_, 1280, 720);
         play_activity_.begin();
         const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
@@ -207,6 +212,17 @@ public:
             SDL_Quit();
             fail("SDL audio");
         }
+        // wp12: device-side underrun accounting + the optional jitter cushion
+        // (NWIIU_AUDIO_STATS / NWIIU_AUDIO_CUSHION_MS; both off = no callback).
+        audio_stats_ = NWII_CACHED_GETENV("NWIIU_AUDIO_STATS") != nullptr;
+        if (audio_stats_ || audio_meter_.cushion_bytes() != 0) {
+            SDL_SetAudioStreamGetCallback(
+                audio_,
+                [](void* meter, SDL_AudioStream*, int additional, int total) {
+                    static_cast<audioout::Meter*>(meter)->on_pull(additional, total);
+                },
+                &audio_meter_);
+        }
         if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;
@@ -221,6 +237,9 @@ public:
 #endif
         run_startup_prewarm();
         input_controls_.initialize();
+        // nu-pad: the gamepad is sampled on its own thread, the guest reads the
+        // latest state lock-free (NWIIU_PAD_THREAD=0 = sample on this thread).
+        cafe_.set_fast_pad(input_controls_.fast_latch());
         gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
@@ -3393,7 +3412,8 @@ private:
             // Growing for block/fetch data otherwise reallocates and recopies
             // register words. Include any pixel alpha and component-map suffix.
             values.reserve(registers.size() + std::max<size_t>(1, refs.size()) * 4 +
-                           fetch_blocks.size() * kLatteFetchBlockVectors * 4 + suffix_words);
+                           fetch_blocks.size() * latte_fetch_block_vectors(fetch_blocks.size()) * 4 +
+                           suffix_words);
         }
         values.insert(values.end(), registers.begin(), registers.end());
         // Each SDL_Swap32(read32(...)) restores the guest byte order on
@@ -3409,13 +3429,14 @@ private:
             for (size_t i = 0; i < out.size(); ++i)
                 out[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         };
+        const uint32_t fetch_vectors = latte_fetch_block_vectors(fetch_blocks.size());
         const auto append_fetch_blocks = [&] {
             for (const uint32_t block : fetch_blocks) {
                 const size_t first = values.size();
-                values.resize(first + kLatteFetchBlockVectors * 4);
+                values.resize(first + fetch_vectors * 4);
                 if (block < blocks.size() && blocks[block].valid) {
                     const uint32_t words = std::min<uint32_t>(
-                        blocks[block].size / 4, kLatteFetchBlockVectors * 4);
+                        blocks[block].size / 4, fetch_vectors * 4);
                     upload(blocks[block].address, std::span(values).subspan(first, words));
                 }
             }
@@ -3954,6 +3975,11 @@ private:
     // (cheap fingerprint check per draw; GX2Invalidate shader mode clears).
     uint64_t shader_content_hash(const Gx2State& state) {
         if (shader_memo_on_) {
+            // zdeep NWIIU_SHADER_MEMO_RECHECK=N (default 1 = once per swap): keep a
+            // program's full hash for N swaps; fingerprint + GX2Invalidate still drop it.
+            static const size_t recheck = envparse::count_at_least(
+                std::getenv("NWIIU_SHADER_MEMO_RECHECK"), 1, 1);
+            if (shader_memo_.recheck() != recheck) shader_memo_.set_recheck(recheck);
             const auto t0 = prep_clock();
             const uint64_t hash = shader_memo_.resolve(
                 mem_,
@@ -5899,7 +5925,8 @@ private:
             pixel_uniforms.resize(
                 4u * (256u +
                       std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
-                      static_cast<size_t>(kLatteFetchBlockVectors) *
+                      static_cast<size_t>(latte_fetch_block_vectors(
+                          translated.fragment_fetch_blocks.size())) *
                           translated.fragment_fetch_blocks.size()),
                 0u);
             pixel_uniforms.insert(
@@ -5916,7 +5943,8 @@ private:
             // identity where the upload already applied it.
             const size_t base =
                 4u * (256u + std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
-                      static_cast<size_t>(kLatteFetchBlockVectors) *
+                      static_cast<size_t>(latte_fetch_block_vectors(
+                          translated.fragment_fetch_blocks.size())) *
                           translated.fragment_fetch_blocks.size()) +
                 (latte_alpha_test_enabled() ? 4u : 0u);
             pixel_uniforms.resize(base, 0u);  // gpu_uniforms never exceeds the declared prefix
@@ -6095,7 +6123,8 @@ private:
         size_t shadow_base = 0;
         if (shadow_state) {
             shadow_base = 4u * (256u + std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
-                                kLatteFetchBlockVectors * translated.fragment_fetch_blocks.size()) +
+                                latte_fetch_block_vectors(translated.fragment_fetch_blocks.size()) *
+                                    translated.fragment_fetch_blocks.size()) +
                           (latte_alpha_test_enabled() ? 4u : 0u) +
                           (latte_rt_comp_map_enabled() ? kLatteRtCompMapSlots : 0u);
             pixel_uniforms.resize(shadow_base, 0u);
@@ -7503,8 +7532,145 @@ private:
         gpu_targets_.erase(found);
     }
 
+    // Stream-out (transform feedback): a draw with GX2SetStreamOutEnable on
+    // and a vertex shader with MEM_STREAM writes runs that shader as a compute
+    // kernel over the draw's vertices and writes the records to the stream-out
+    // buffers in guest memory (gx2_stream_out.h plans base/offset/size), where
+    // the later draws of the frame fetch them as vertex data (Cemu copies them
+    // into its GPU-side buffer cache instead). Synchronous: one fence wait per
+    // stream-out draw. NWIIU_STREAM_OUT=0 turns it off (old behaviour: the
+    // writes are dropped). Indexed and instanced stream-out draws, and vertex
+    // shaders that sample textures, are not handled (logged once).
+    struct StreamOutKernel {
+        LatteStreamOutProgram program;
+        std::vector<LatteVertexInput> inputs;
+        std::string error;
+        uint64_t key{};
+    };
+    static uint64_t so_fnv(const void* data, size_t bytes, uint64_t h) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+        return h;
+    }
+    void note_stream_out(const char* what, const Gx2State& state) {
+        if (so_notes_.insert(what).second) {
+            std::fprintf(stderr, "STREAM-OUT %s vs=%08X mode=%u count=%u indexed=%u inst=%u\n",
+                         what, state.vertex_shader_address, state.last_draw.mode,
+                         state.last_draw.count, state.last_draw.indexed ? 1u : 0u,
+                         state.last_draw.instances);
+        }
+    }
+    void run_stream_out(const Gx2State& state) {
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT");
+            return v == nullptr || v[0] != '0';
+        }();
+        const auto& so = state.stream_out;
+        if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) return;
+        if (state.last_draw.indexed) { note_stream_out("indexed-draw-unsupported", state); return; }
+        if (state.last_draw.instances > 1) { note_stream_out("instanced-draw-unsupported", state); return; }
+        const uint32_t vertices = so.draw_vertices;
+        if (vertices == 0) return;
+        const auto owned = read_shader_input(state);
+        uint64_t key = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
+        key = so_fnv(owned.fs.data(), owned.fs.size(), key);
+        key = so_fnv(owned.vs_regs.data(), owned.vs_regs.size() * 4, key);
+        auto it = so_kernels_.find(key);
+        if (it == so_kernels_.end()) {
+            StreamOutKernel k;
+            k.key = key;
+            try {
+                k.inputs = latte_vertex_inputs(owned.fs, owned.vs_regs);
+                k.program = translate_streamout_compute(owned.vs, owned.vs_regs, k.inputs);
+                for (const auto& in : k.inputs) {
+                    if (!drawprep::supported_format(in.data_format)) {
+                        throw std::runtime_error("unsupported vertex format " +
+                                                 std::to_string(in.data_format));
+                    }
+                }
+            } catch (const std::exception& e) {
+                k.error = e.what();
+                std::fprintf(stderr, "STREAM-OUT translate vs=%08X failed: %s\n",
+                             state.vertex_shader_address, e.what());
+            }
+            it = so_kernels_.emplace(key, std::move(k)).first;
+        }
+        const StreamOutKernel& k = it->second;
+        if (!k.error.empty()) return;
+        // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
+        const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
+        const uint32_t first = state.last_draw.offset;
+        std::vector<uint8_t> input(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u, 0);
+        std::vector<uint8_t> decoded;
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in = k.inputs[slot];
+            if (in.buffer >= state.attribute_buffers.size()) return;
+            const auto& source = state.attribute_buffers[in.buffer];
+            if (!source.valid) continue;  // zero, like an unbound input
+            const uint32_t pitch = drawprep::stream_pitch(in.data_format);
+            const drawprep::InputFmt fmt{in.data_format, in.offset, in.endian, in.num_format,
+                                         in.is_signed,
+                                         vtx_int_on_ && vertex_attr_is_int(true, in.num_format)};
+            const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+            decoded.assign(size_t{vertices} * pitch, 0);
+            drawprep::decode_vertices(mem_, fmt, source.address, source.stride, available,
+                                      first, vertices, decoded.data());
+            for (uint32_t v = 0; v < vertices; ++v) {
+                std::memcpy(input.data() + (size_t{v} * slots + slot) * 16u,
+                            decoded.data() + size_t{v} * pitch, std::min<uint32_t>(pitch, 16u));
+            }
+        }
+        std::vector<uint32_t> uniforms;
+        try {
+            uniforms = gpu_uniforms(state.uniforms.vertex(), state.vertex_uniform_blocks,
+                                    k.program.uniform_blocks, k.program.fetch_blocks);
+        } catch (const std::exception& e) {
+            note_stream_out("uniforms-failed", state);
+            return;
+        }
+        std::array<uint32_t, 12> params{vertices, slots, first, 0};
+        uint32_t out_dwords = 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0) continue;
+            params[4 + b] = out_dwords;
+            params[8 + b] = so.draw_stride[b] / 4u;
+            out_dwords += vertices * (so.draw_stride[b] / 4u);
+        }
+        std::vector<uint32_t> out;
+        try {
+            out = gpu_->run_stream_out(k.key, k.program.spirv, uniforms,
+                                       std::span<const uint32_t, 12>(params), input,
+                                       vertices, out_dwords);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "STREAM-OUT run vs=%08X failed: %s\n",
+                         state.vertex_shader_address, e.what());
+            so_kernels_[key].error = e.what();
+            return;
+        }
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
+            image_.memory.write_bytes(so.draw_address[b],
+                                      std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+            stream_cache_.invalidate_range(so.draw_address[b],
+                                           so.draw_address[b] + so.draw_bytes[b]);
+        }
+        ++so_draws_;
+        if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && so_traced_ < 32) {
+            ++so_traced_;
+            std::fprintf(stderr, "STREAM-OUT draw#%llu vs=%08X verts=%u mask=%X buf0=%08X+%u",
+                         static_cast<unsigned long long>(state.draw_count),
+                         state.vertex_shader_address, vertices, so.draw_mask,
+                         so.draw_address[0], so.draw_bytes[0]);
+            for (uint32_t i = 0; i < 6 && i < out.size(); ++i)
+                std::fprintf(stderr, " %08X", out[i]);
+            std::fputc('\n', stderr);
+        }
+    }
+
     void draw(const Gx2State& state) {
         framecost::Scope draw_cost(framecost::Draw);
+        if (state.stream_out.draw_mask != 0) run_stream_out(state);
         if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
@@ -8502,7 +8668,11 @@ private:
                         const auto path =
                             std::filesystem::path(dir) /
                             ("frame_" + std::to_string(swap_count_) + ".bmp");
-                        SDL_SaveBMP(shot, path.string().c_str());
+                        present_geometry::save_scan_bmp(
+                            shot,
+                            present_geometry::frame_dump_keep_alpha(
+                                NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA")),
+                            path.string().c_str());
                         SDL_DestroySurface(shot);
                     }
                 }
@@ -8701,7 +8871,9 @@ private:
                     const auto path =
                         std::filesystem::path(dir) /
                         (name + "_" + std::to_string(swap_count_) + ".bmp");
-                    SDL_SaveBMP(shot, path.string().c_str());
+                    static const bool keep_alpha = present_geometry::frame_dump_keep_alpha(
+                        NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA"));
+                    present_geometry::save_scan_bmp(shot, keep_alpha, path.string().c_str());
                     SDL_DestroySurface(shot);
                 }
             };
@@ -9082,12 +9254,37 @@ private:
         }
     }
 
+    // wp12: every host audio put goes through here (stats + cushion policy).
+    bool put_audio(const int16_t* data, size_t bytes) {
+        if (bytes == 0) return true;
+        if (!audio_stats_ && audio_meter_.cushion_bytes() == 0) {
+            return SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
+        }
+        const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
+        const int64_t now = static_cast<int64_t>(SDL_GetTicksNS());
+        const auto plan = audio_meter_.plan_put(static_cast<uint32_t>(bytes),
+                                                static_cast<uint32_t>(queued), now);
+        if (audio_meter_.cushion_bytes() != 0 && plan.ratio != audio_ratio_) {
+            if (SDL_SetAudioStreamFrequencyRatio(audio_, plan.ratio)) audio_ratio_ = plan.ratio;
+        }
+        bool ok = true;
+        if (plan.pad_bytes != 0) {
+            audio_silence_.assign(plan.pad_bytes / sizeof(int16_t), 0);
+            ok = SDL_PutAudioStreamData(audio_, audio_silence_.data(), static_cast<int>(plan.pad_bytes));
+        }
+        if (ok && !plan.drop) ok = SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
+        if (audio_stats_) {
+            const std::string line = audio_meter_.stats_line(now);
+            if (!line.empty()) std::fprintf(stderr, "%s swap=%llu\n", line.c_str(),
+                                            static_cast<unsigned long long>(swap_count_));
+        }
+        return ok;
+    }
+
     void queue_audio() {
         std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
         while (cafe_.pop_audio_frame(samples)) {
-            if (!SDL_PutAudioStreamData(
-                    audio_, samples.data(),
-                    static_cast<int>(samples.size() * sizeof(samples[0])))) {
+            if (!put_audio(samples.data(), samples.size() * sizeof(samples[0]))) {
                 fail("SDL_PutAudioStreamData");
             }
         }
@@ -9096,6 +9293,13 @@ private:
     static void render_event(void* context, Gx2Event event,
                              const Gx2State& state) {
         auto& self = *static_cast<WiiURenderer*>(context);
+        if (self.census_on_) {  // zdeep NWIIU_DRAW_RUN_CENSUS=1 (diag, guest thread, in order)
+            self.census_.on_event(event, state);
+            if (event == Gx2Event::swap_scan_buffers && state.swap_count % 150 == 0) {
+                std::fprintf(stderr, "%s\n",
+                             drawcensus::Census::format(self.census_.take(), state.swap_count).c_str());
+            }
+        }
         if (self.live_) {
             self.live_record(event, state);
             return;
@@ -9225,10 +9429,7 @@ private:
                     evict_invalidated_textures(current_live_->invalidates,
                                                current_live_->recheck);
                     if (!current_live_->audio.empty() &&
-                        !SDL_PutAudioStreamData(
-                            audio_, current_live_->audio.data(),
-                            static_cast<int>(current_live_->audio.size() *
-                                             sizeof(int16_t)))) {
+                        !put_audio(current_live_->audio.data(), current_live_->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
                 } else if (async == nullptr) {
@@ -9242,10 +9443,7 @@ private:
                 } else {
                     evict_invalidated_textures(async->invalidates);
                     if (!async->audio.empty() &&
-                        !SDL_PutAudioStreamData(
-                            audio_, async->audio.data(),
-                            static_cast<int>(async->audio.size() *
-                                             sizeof(int16_t)))) {
+                        !put_audio(async->audio.data(), async->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
                 }
@@ -11066,6 +11264,10 @@ private:
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
+    audioout::Meter audio_meter_{audioout::parse_cushion_ms(NWII_CACHED_GETENV("NWIIU_AUDIO_CUSHION_MS"))};
+    bool audio_stats_ = false;
+    float audio_ratio_ = 1.0f;
+    std::vector<int16_t> audio_silence_;
     bool audio_muted_{};
     std::string audio_experiment_mode_;
     std::unique_ptr<WiiUGpu> gpu_;
@@ -11156,7 +11358,13 @@ private:
         return on;
     }
     drawprep::ShaderMemo shader_memo_;
+    drawcensus::Census census_;
+    bool census_on_{drawcensus::Census::env_enabled(std::getenv("NWIIU_DRAW_RUN_CENSUS"))};
     drawprep::StreamCache stream_cache_;
+    std::unordered_map<uint64_t, StreamOutKernel> so_kernels_;
+    std::set<std::string> so_notes_;
+    uint64_t so_draws_{};
+    uint32_t so_traced_{};
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
         ? std::make_unique<Gx2StreamPool>() : nullptr};
     uint64_t prep_seen_invalidates_{};

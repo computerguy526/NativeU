@@ -7,6 +7,7 @@
 #include "runtime/gpu_time.h"
 #include "runtime/gx2_visibility.h"
 #include "runtime/compile_progress.h"
+#include "runtime/draw_skip.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_poly_offset.h"
@@ -23,6 +24,7 @@
 #include "runtime/resident_geometry.h"
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/tex_upload_batch.h"
+#include <unordered_map>
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
@@ -289,10 +291,14 @@ public:
     explicit WiiUGpu(bool optimize_fragments = spirvopt::enabled())
         : optimize_fragments_(optimize_fragments && spirvopt::available()) {
         backend_ = msl::selected_backend();
+        // NWIIU_GPU_DEBUG=0: no SDL_GPU debug mode (SDL checks every call, and on
+        // Vulkan asks for the validation layer when one is installed). Default on.
+        const char* debug_env = std::getenv("NWIIU_GPU_DEBUG");
+        const bool debug = debug_env == nullptr || envparse::flag(debug_env);
         device_ = backend_ == msl::Backend::metal
-                      ? SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, true,
+                      ? SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, debug,
                                             "metal")
-                      : SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true,
+                      : SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, debug,
                                             "vulkan");
         if (device_ == nullptr) {
             fail("SDL_CreateGPUDevice");
@@ -453,6 +459,12 @@ public:
             static_cast<void>(key);
             SDL_ReleaseGPUSampler(device_, sampler);
         }
+        for (const auto& [key, pipeline] : so_pipelines_) {
+            static_cast<void>(key);
+            SDL_ReleaseGPUComputePipeline(device_, pipeline);
+        }
+        if (so_in_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_in_);
+        if (so_out_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_out_);
         SDL_ReleaseGPUSampler(device_, sampler_);
         SDL_DestroyGPUDevice(device_);
     }
@@ -1244,6 +1256,7 @@ public:
                                            raster ? raster->mrt_blend
                                                   : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            note_skipped_draw(raster);
             return;
         }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
@@ -1281,6 +1294,7 @@ public:
                                            raster ? raster->mrt_blend
                                                   : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            note_skipped_draw(raster);
             return;
         }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
@@ -1719,6 +1733,7 @@ public:
                                            raster ? raster->mrt_blend
                                                   : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            note_skipped_draw(raster);
             return;
         }
         std::vector<SDL_GPUBuffer*> buffers;
@@ -1817,6 +1832,7 @@ public:
                                            raster ? raster->mrt_blend
                                                   : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            note_skipped_draw(raster);
             return;
         }
         std::vector<SDL_GPUBuffer*> buffers;
@@ -2103,6 +2119,104 @@ public:
                                               texture.height, texture.scale);
         }
         return pixels;
+    }
+
+    // Stream-out (latte_shader.h translate_streamout_compute): runs the
+    // kernel over `vertex_count` vertices and returns the first `out_dwords`
+    // words of soOut. Synchronous (submit + fence wait): the caller writes the
+    // words to guest memory before the next draw reads them. `key` names the
+    // kernel (pipelines are cached by it). Throws on an SDL failure.
+    std::vector<uint32_t> run_stream_out(uint64_t key, const std::vector<uint32_t>& spirv,
+                                         std::span<const uint32_t> vs_uniforms,
+                                         std::span<const uint32_t, 12> params,
+                                         std::span<const uint8_t> input,
+                                         uint32_t vertex_count, uint32_t out_dwords) {
+        auto it = so_pipelines_.find(key);
+        if (it == so_pipelines_.end()) {
+            const bool metal = backend_ == msl::Backend::metal;
+            std::string text;
+            if (metal) text = msl::spirv_to_msl(spirv, msl::Stage::compute, 0);
+            SDL_GPUComputePipelineCreateInfo info{};
+            info.code_size = metal ? text.size() : spirv.size() * sizeof(uint32_t);
+            info.code = metal ? reinterpret_cast<const uint8_t*>(text.data())
+                              : reinterpret_cast<const uint8_t*>(spirv.data());
+            info.entrypoint = metal ? msl::kEntryPoint : "main";
+            info.format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV;
+            info.num_readonly_storage_buffers = 1;
+            info.num_readwrite_storage_buffers = 1;
+            info.num_uniform_buffers = 2;
+            info.threadcount_x = kLatteStreamOutGroup;
+            info.threadcount_y = 1;
+            info.threadcount_z = 1;
+            auto* pipeline = SDL_CreateGPUComputePipeline(device_, &info);
+            if (pipeline == nullptr) {
+                throw std::runtime_error(std::string("SDL_CreateGPUComputePipeline: ") +
+                                         SDL_GetError());
+            }
+            it = so_pipelines_.emplace(key, pipeline).first;
+        }
+        const auto grow = [&](SDL_GPUBuffer*& buffer, uint32_t& cap, uint32_t need,
+                              SDL_GPUBufferUsageFlags usage) {
+            if (buffer != nullptr && cap >= need) return;
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+            cap = std::max<uint32_t>(need, 64u * 1024u);
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = usage;
+            bi.size = cap;
+            buffer = SDL_CreateGPUBuffer(device_, &bi);
+            if (buffer == nullptr) fail("SDL_CreateGPUBuffer stream-out");
+        };
+        const uint32_t in_bytes = std::max<uint32_t>(16u, static_cast<uint32_t>(input.size()));
+        const uint32_t out_bytes = std::max<uint32_t>(16u, out_dwords * 4u);
+        grow(so_in_, so_in_cap_, in_bytes, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+        grow(so_out_, so_out_cap_, out_bytes,
+             SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        auto* up = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, in_bytes);
+        auto* down = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, out_bytes);
+        struct Release {
+            SDL_GPUDevice* d; SDL_GPUTransferBuffer* a; SDL_GPUTransferBuffer* b;
+            ~Release() { SDL_ReleaseGPUTransferBuffer(d, a); SDL_ReleaseGPUTransferBuffer(d, b); }
+        } release{device_, up, down};
+        if (void* mapped = SDL_MapGPUTransferBuffer(device_, up, false)) {
+            std::memset(mapped, 0, in_bytes);
+            if (!input.empty()) std::memcpy(mapped, input.data(), input.size());
+            SDL_UnmapGPUTransferBuffer(device_, up);
+        } else {
+            fail("SDL_MapGPUTransferBuffer stream-out");
+        }
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTransferBufferLocation from{up, 0};
+        const SDL_GPUBufferRegion to{so_in_, 0, in_bytes};
+        SDL_UploadToGPUBuffer(copy, &from, &to, true);
+        SDL_EndGPUCopyPass(copy);
+        SDL_PushGPUComputeUniformData(command, 0, vs_uniforms.data(),
+                                      static_cast<uint32_t>(vs_uniforms.size_bytes()));
+        SDL_PushGPUComputeUniformData(command, 1, params.data(),
+                                      static_cast<uint32_t>(params.size_bytes()));
+        const SDL_GPUStorageBufferReadWriteBinding rw{so_out_, true, 0, 0, 0};
+        auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+        SDL_BindGPUComputePipeline(pass, it->second);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, &so_in_, 1);
+        SDL_DispatchGPUCompute(pass, (vertex_count + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup,
+                               1, 1);
+        SDL_EndGPUComputePass(pass);
+        copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUBufferRegion src{so_out_, 0, out_bytes};
+        const SDL_GPUTransferBufferLocation dst{down, 0};
+        SDL_DownloadFromGPUBuffer(copy, &src, &dst);
+        SDL_EndGPUCopyPass(copy);
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence stream-out");
+        const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+        SDL_ReleaseGPUFence(device_, fence);
+        if (!waited) fail("SDL_WaitForGPUFences stream-out");
+        std::vector<uint32_t> out(out_dwords);
+        const void* mapped = SDL_MapGPUTransferBuffer(device_, down, false);
+        if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out download");
+        if (out_dwords != 0) std::memcpy(out.data(), mapped, size_t{out_dwords} * 4u);
+        SDL_UnmapGPUTransferBuffer(device_, down);
+        return out;
     }
 
     // pm-mfx step 3 (tools/sdl-patched only; nullptr on stock SDL / Vulkan):
@@ -2766,8 +2880,8 @@ private:
             normalize_mrt_blend(mrt_blend, mrt_masks, formats.size());
         }
         if (!shader_async::enabled()) {
-            return build_pipeline(base_key, translated, streams, formats,
-                                  raster_key, mrt_masks, mrt_blend, replay);
+            return build_pipeline_or_skip(base_key, translated, streams, formats,
+                                          raster_key, mrt_masks, mrt_blend, replay);
         }
         const uint64_t format_pack =
             host_format_pack(formats.data(), formats.size());
@@ -2855,8 +2969,77 @@ private:
                 }
             }
         } release{queue, akey, external};
-        return build_pipeline(base_key, translated, streams, formats,
-                              raster_key, mrt_masks, mrt_blend, replay);
+        return build_pipeline_or_skip(base_key, translated, streams, formats,
+                                      raster_key, mrt_masks, mrt_blend, replay);
+    }
+
+    static bool pipeline_retry_on() {
+        static const bool on = envparse::flag(std::getenv("NWIIU_PIPELINE_RETRY"));
+        return on;
+    }
+    static bool skip_keeps_clear_on() {
+        static const bool on = envparse::flag(std::getenv("NWIIU_SKIP_KEEPS_CLEAR"));
+        return on;
+    }
+
+    // NWIIU_PIPELINE_RETRY=1: a build the driver refuses returns nullptr (the
+    // draw is dropped) and is tried again after a growing pause; without it the
+    // exception ends the game. Prewarm/replay builds keep the exception (they
+    // count their own failures; the draw that needs the pipeline tries again here).
+    SDL_GPUGraphicsPipeline* build_pipeline_or_skip(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& base_key,
+        const LatteTranslation& translated,
+        std::span<const VertexStream> streams,
+        std::span<const HostFormat> formats, uint64_t raster_key,
+        uint32_t mrt_masks, const std::array<uint32_t, 7>& mrt_blend,
+        const shcache::PipelineRecord* replay) {
+        if (!pipeline_retry_on() || replay != nullptr || progress::t_replay_thread) {
+            return build_pipeline(base_key, translated, streams, formats,
+                                  raster_key, mrt_masks, mrt_blend, replay);
+        }
+        const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key),
+                               std::get<2>(base_key),
+                               host_format_pack(formats.data(), formats.size()),
+                               raster_key, mrt_masks, mrt_blend};
+        const uint64_t now = shader_async::steady_ms();
+        if (!pipeline_retry_.may_try(pkey, now)) {
+            // a worker may have built it meanwhile
+            std::lock_guard lock(pipelines_mutex_);
+            const auto found = pipelines_.find(pkey);
+            return found != pipelines_.end() ? found->second : nullptr;
+        }
+        try {
+            auto* pipeline = build_pipeline(base_key, translated, streams, formats,
+                                            raster_key, mrt_masks, mrt_blend, replay);
+            if (const uint32_t failures = pipeline_retry_.note_ok(pkey); failures != 0) {
+                std::fprintf(stderr, "PIPELINE-RETRY ok vs=%08x ps=%08x after=%u\n",
+                             std::get<0>(base_key), std::get<1>(base_key), failures);
+            }
+            return pipeline;
+        } catch (const std::exception& error) {
+            const uint64_t pause = pipeline_retry_.note_fail(pkey, now);
+            std::fprintf(stderr, "PIPELINE-RETRY failed vs=%08x ps=%08x next_ms=%llu: %s\n",
+                         std::get<0>(base_key), std::get<1>(base_key),
+                         static_cast<unsigned long long>(pause), error.what());
+            return nullptr;
+        }
+    }
+
+    // A draw is dropped (no pipeline yet). The depth/stencil clear it carried as
+    // its load action must not go with it (NWIIU_SKIP_KEEPS_CLEAR=1).
+    void note_skipped_draw(const Raster* raster) {
+        if (raster == nullptr || !raster->clear.pending()) {
+            return;
+        }
+        const bool keep = skip_keeps_clear_on();
+        if (++skipped_clears_ <= 16) {
+            std::fprintf(stderr, "DRAW-SKIP-CLEAR n=%u swap=%u depth=%d stencil=%d kept=%d\n",
+                         skipped_clears_, stage_swap_, raster->clear.depth ? 1 : 0,
+                         raster->clear.stencil ? 1 : 0, keep ? 1 : 0);
+        }
+        if (keep) {
+            clear_depth(raster->depth, raster->clear);
+        }
     }
 
     SDL_GPUGraphicsPipeline* build_pipeline(
@@ -3285,7 +3468,12 @@ private:
             std::snprintf(tag, sizeof tag, "%08x/%08x", std::get<0>(key), std::get<1>(key));
             gpuenc::thread_pipe_tag() = tag;
         }
-        auto* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+        // NWIIU_PIPELINE_FAIL_TEST=<n> (diagnostic): every n-th build is refused
+        static drawskip::FailTest fail_test(static_cast<uint32_t>(
+            envparse::count_at_least(std::getenv("NWIIU_PIPELINE_FAIL_TEST"), 1, 0)));
+        const bool refuse = fail_test.hit();
+        auto* pipeline = refuse ? nullptr : SDL_CreateGPUGraphicsPipeline(device_, &info);
+        if (refuse) SDL_SetError("NWIIU_PIPELINE_FAIL_TEST");
         if (gpuenc::on()) gpuenc::thread_pipe_tag().clear();
         SDL_ReleaseGPUShader(device_, vertex);
         SDL_ReleaseGPUShader(device_, fragment);
@@ -3339,6 +3527,11 @@ private:
     // cannot alias optimized and original entries in this device's PSO map.
     const bool optimize_fragments_;
     msl::Backend backend_{msl::Backend::vulkan};
+    std::unordered_map<uint64_t, SDL_GPUComputePipeline*> so_pipelines_;
+    SDL_GPUBuffer* so_in_{};
+    SDL_GPUBuffer* so_out_{};
+    uint32_t so_in_cap_{};
+    uint32_t so_out_cap_{};
     SDL_GPUDevice* device_{};
     void* metal_device_{};
     void* metal_queue_{};
@@ -3350,6 +3543,8 @@ private:
         std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
                    std::array<uint32_t, 7>>;
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
+    drawskip::PipelineRetry<PipelineKey> pipeline_retry_;  // NWIIU_PIPELINE_RETRY
+    uint32_t skipped_clears_{};  // dropped draws that carried a depth clear
     std::mutex sampler_mutex_;
     std::array<uint8_t, 32> bc_support_{};  // cscemu: 0 unknown, 1 yes, 2 no
     uint8_t depth_array_support_{};  // wwhd4: 0 unknown, 1 yes, 2 no

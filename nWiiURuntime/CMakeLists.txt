@@ -19,7 +19,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_runtime.cpp src/cafe_proc_ui.cpp src/dsu_controller.cpp
                                   src/gx2_runtime.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
-                                  src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp
+                                  src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp src/cafe_coreinit_mp.cpp
                                   src/cafe_libs.cpp src/dynamic_rpl.cpp
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
@@ -229,6 +229,9 @@ add_executable(swap_pacer_test tests/swap_pacer_test.cpp)
 target_link_libraries(swap_pacer_test PRIVATE nwiiu_runtime)
 target_include_directories(swap_pacer_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME swap_pacer_test COMMAND swap_pacer_test)
+add_executable(audio_out_test tests/audio_out_test.cpp)
+target_include_directories(audio_out_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME audio_out_test COMMAND audio_out_test)
 add_executable(display_list_retire_test tests/display_list_retire_test.cpp)
 target_link_libraries(display_list_retire_test PRIVATE nwiiu_runtime)
 target_include_directories(display_list_retire_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -336,6 +339,24 @@ target_link_libraries(cafe_coreinit_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_coreinit_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_coreinit_test COMMAND cafe_coreinit_test)
 
+add_executable(cafe_mp_taskq_test tests/cafe_mp_taskq_test.cpp)
+target_link_libraries(cafe_mp_taskq_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_mp_taskq_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_mp_taskq_test COMMAND cafe_mp_taskq_test)
+add_executable(cafe_ghs_default_heap_test tests/cafe_ghs_default_heap_test.cpp)
+target_link_libraries(cafe_ghs_default_heap_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_ghs_default_heap_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_ghs_default_heap_test COMMAND cafe_ghs_default_heap_test)
+add_executable(cafe_run_thread_test tests/cafe_run_thread_test.cpp)
+target_link_libraries(cafe_run_thread_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_run_thread_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_run_thread_test COMMAND cafe_run_thread_test)
+
+add_executable(cafe_boot_gap_test tests/cafe_boot_gap_test.cpp)
+target_link_libraries(cafe_boot_gap_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_boot_gap_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_boot_gap_test COMMAND cafe_boot_gap_test)
+
 add_executable(cafe_heap_test tests/cafe_heap_test.cpp)
 target_link_libraries(cafe_heap_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_heap_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -433,6 +454,10 @@ add_executable(shader_async_test tests/shader_async_test.cpp)
 target_link_libraries(shader_async_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_async_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_async_test COMMAND shader_async_test)
+add_executable(draw_skip_test tests/draw_skip_test.cpp)
+target_link_libraries(draw_skip_test PRIVATE nwiiu_runtime)
+target_include_directories(draw_skip_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME draw_skip_test COMMAND draw_skip_test)
 add_executable(gx2_rt_sample_test tests/gx2_rt_sample_test.cpp)
 target_link_libraries(gx2_rt_sample_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_rt_sample_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -697,10 +722,22 @@ if(TARGET SDL3::SDL3)
     add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
     set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
 
+    # nu-pad: stick emulation bits through VPADRead, SDL virtual pad -> pad thread -> guest
+    add_executable(pad_stick_e2e_test tests/pad_stick_e2e_test.cpp)
+    target_link_libraries(pad_stick_e2e_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(pad_stick_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME pad_stick_e2e_test COMMAND pad_stick_e2e_test)
+    set_tests_properties(pad_stick_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(sdl_present_geometry_test tests/sdl_present_geometry_test.cpp)
     target_link_libraries(sdl_present_geometry_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(sdl_present_geometry_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_present_geometry_test COMMAND sdl_present_geometry_test)
+
+    add_executable(window_placement_test tests/window_placement_test.cpp)
+    target_link_libraries(window_placement_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(window_placement_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME window_placement_test COMMAND window_placement_test)
 
     add_executable(shader_optimizer_render_test tests/shader_optimizer_render_test.cpp)
     target_link_libraries(shader_optimizer_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
@@ -777,6 +814,17 @@ add_executable(pad_script_test tests/pad_script_test.cpp)
 target_include_directories(pad_script_test PRIVATE include)
 add_test(NAME pad_script_test COMMAND pad_script_test)
 
+# nu-pad: stick -> four directions, and the lock-free pad thread / latch
+add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
+target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)
+add_test(NAME stick_dpad_test COMMAND stick_dpad_test)
+
+add_executable(pad_fast_test tests/pad_fast_test.cpp)
+target_include_directories(pad_fast_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(pad_fast_test PRIVATE ZLIB::ZLIB Threads::Threads)
+add_test(NAME pad_fast_test COMMAND pad_fast_test)
+
 add_executable(load_overlay_test tests/load_overlay_test.cpp)
 target_link_libraries(load_overlay_test PRIVATE nwiiu_runtime)
 target_include_directories(load_overlay_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -819,3 +867,13 @@ add_executable(native_edges_test tests/native_edges_test.cpp)
 target_link_libraries(native_edges_test PRIVATE nwiiu_runtime)
 target_include_directories(native_edges_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME native_edges_test COMMAND native_edges_test)
+
+add_executable(draw_census_test tests/draw_census_test.cpp)
+target_link_libraries(draw_census_test PRIVATE nwiiu_runtime)
+target_include_directories(draw_census_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME draw_census_test COMMAND draw_census_test)
+
+add_executable(gx2_stream_out_test tests/gx2_stream_out_test.cpp)
+target_link_libraries(gx2_stream_out_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_stream_out_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_stream_out_test COMMAND gx2_stream_out_test)

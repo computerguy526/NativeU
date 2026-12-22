@@ -387,6 +387,54 @@ class NativeBuildTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             build.fast_launch_settings("not-a-digest")
 
+    def test_shared_speed_sets_match_launcher(self):
+        # wp6: env_profile.h nativeu-fast / nativeu-threaded carry the launcher's speed rows.
+        import re
+        header = (build.ROOT / "nWiiURuntime/include/runtime/env_profile.h").read_text()
+
+        def block(name):
+            text = re.search(r"// BEGIN " + name + r" launcher rows.*?// END " + name + " launcher rows",
+                             header, re.S).group(0)
+            rows = {}
+            names = re.search(r"for \(const char\* k :\s*\{(.*?)\}\)", text, re.S)
+            if names:
+                rows.update(dict.fromkeys(re.findall(r'"([A-Z0-9_]+)"', names.group(1)), "1"))
+            for key, value in re.findall(r'v\.emplace_back\("NWIIU_([A-Z0-9_]+)", "([^"]*)"\)', text):
+                rows[key] = value
+            return rows
+
+        fast = block("nativeu-fast")
+        self.assertTrue(fast)
+        for key, value in fast.items():
+            self.assertEqual(build.FAST_DEFAULTS.get(key), value, key)
+        # Every launcher row the shared set leaves out is a correctness / pacing gate, kept per title.
+        gates = {"SWAP_PACE", "PACE_VSYNC_SLEEP", "DL_PATCH_SHADERS", "RT_DIRECT_SAMPLE", "SURFACE_CACHE",
+                 "GPU_COPY", "RT_FORMATS", "SAMPLER_STATE", "RASTER_STATE", "STATE_REGS", "ALPHA_TEST",
+                 "VTX_INT", "SPI_MAP", "SHADER_MASK", "EXPORT_BURST", "TEX_SRGB", "SCAN_SRGB",
+                 "COMP_REPLICATE", "INSTANCE_FETCH", "DEPTH_ONLY_PASS", "POLY_OFFSET", "DOT_MODIFIERS"}
+        self.assertEqual(set(build.FAST_DEFAULTS) - set(fast), gates)
+        self.assertEqual(block("nativeu-threaded"), build.THREADED_FAST_DEFAULTS)
+
+    def test_fast_preset_profile_skips_launcher_defaults(self):
+        yoshi = build.ROOT / "configs/yoshi-eu-v16.toml"
+        if not yoshi.is_file():
+            self.skipTest("per-game config not in this checkout")
+        self.assertEqual(build.packaged_variant(yoshi).fast_preset, "yoshi-fast")
+        self.assertEqual(build.fast_launch_settings("a" * 64, profile=yoshi), "")
+        tphd = build.ROOT / "configs/tphd-eu-v81.toml"
+        if tphd.is_file():
+            self.assertIn("NWIIU_GMEM_FAST", build.fast_launch_settings("a" * 64, profile=tphd))
+
+    def test_yoshi_app_bundles_list_and_prewarm_sidecar(self):
+        yoshi = build.ROOT / "configs/yoshi-eu-v16.toml"
+        if not (build.ROOT / "configs/yoshi-eu-v16/yoshi-eu-v16.nwpl").is_file():
+            self.skipTest("shipped Yoshi list not in this checkout")
+        resources = self.root / "yoshi-resources"
+        build.package_title_config(yoshi, resources)
+        for name in ("nwpl", "nwsg", "nwpr"):
+            source = build.ROOT / "configs/yoshi-eu-v16" / f"yoshi-eu-v16.{name}"
+            self.assertEqual((resources / "configs/yoshi-eu-v16" / source.name).read_bytes(), source.read_bytes())
+
     def test_mp10_routing(self):
         source = self.file("code/tenst.rpx", b"synthetic")
         self.assertEqual(build.wiiu_profile(build.sha256(source)), build.ROOT / "configs/generic.toml")
@@ -425,15 +473,16 @@ class NativeBuildTest(unittest.TestCase):
                 build.wiiu_profile("1" * 64, selected, title)
         with self.assertRaisesRegex(ValueError, "pinned"):
             build.wiiu_profile("1" * 64, title_id="000500001f600a00")
-        # Only metadata from the first-visit release of SplashComp belongs in the app.
+        # The app bundles the shipped list union (SplashComp first-visit catalog + our harvests) and its sidecars.
         resources = self.root / "Resources"
         resources.mkdir()
         build.package_title_config(config, resources)
         directory = resources / "configs/color-splash"
         catalog = {
-            "color-splash.nwpl": "5457871588f19e80acc7ac5358c296b8fb936372d538cba7d77043b9f6f0caf8",
-            "color-splash.nwsg": "f5f1861bd91910f9e353ec14f55b5abcd0ed27fa8c76c282ed03ddd8d2833cf9",
-            "color-splash.nwvr": "e9017c43ef949305a2062a80fb1d795efc156d5a2fc3957a937ba44c790444a5",
+            "color-splash.nwpl": "42a5b9bca0eb49f4108b26fd4c3e0e2a8ad149ab7552e9eb39362e534fe841a8",
+            "color-splash.nwsg": "2c656d04b548e18b81f5a9d38e5a64a045a4e1d9328c5dbf7960659373bcfd96",
+            "color-splash.nwvr": "79a35278ef2f73332da7bc5fec477a512f5ea9f4d004fbd3ac4db6e760097e49",
+            "color-splash.nwpr": "9518130e1e1c6461386bf5ed57c9ac9bfce2639e56ade6263724cf1cdb1a6b16",
         }
         self.assertEqual({p.name for p in directory.iterdir()}, set(catalog) | {"live-allow.tsv"})
         for name, expected in catalog.items():

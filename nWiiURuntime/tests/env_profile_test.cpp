@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <unistd.h>
@@ -229,10 +230,12 @@ void test_wwhd() {
     // depth-size passes, component selects on GPU targets, polygon offset), legacy MUL, disk-hit adoption.
     for (const char* name : {"wwhd", "wwhd-fast"}) {
         for (const char* k : {"NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW",
-                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE",
-                              "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET"}) {
+                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE", "NWIIU_POLY_OFFSET"}) {
             test::require(has(profile_vars(name), k, "1"), std::string("wwhd: wwhd4 gate ") + k);
         }
+        // wiimetal: every cached stage of a swap, no dropped draws on a warm run
+        test::require(has(profile_vars(name), "NWIIU_SHADER_ASYNC_DISK_HIT", "4096"),
+                      "wwhd: disk-hit adoption covers a whole scene start");
     }
     for (size_t i = 0; i < v.size(); ++i) {
         for (size_t j = i + 1; j < v.size(); ++j) {
@@ -812,6 +815,140 @@ void test_title_profile_env() {
     else setenv("NWIIU_TITLE_CONFIG", keep.c_str(), 1);
 }
 
+// wp6 2026-12-20: shared NativeU speed sets + comma-list bases.
+void test_shared_fast_profiles() {
+    for (const char* name : {"nativeu-fast", "nativeu-threaded"}) {
+        test::require(is_builtin(name) && !builtin_profile_vars(name).empty(), "shared set is built in");
+        const auto v = builtin_profile_vars(name);
+        // Speed rows only: no shader-key salt, correctness gate, pacing or FPS row.
+        for (const char* k :
+             {"NWIIU_RASTER_STATE", "NWIIU_RT_FORMATS", "NWIIU_CUBE", "NWIIU_TEX_ARRAY", "NWIIU_SHADER_MASK",
+              "NWIIU_SPI_MAP", "NWIIU_TEX_SAMPLE_C", "NWIIU_POS_INVARIANT", "NWIIU_DOT_MODIFIERS",
+              "NWIIU_MUL_NONIEEE", "NWIIU_FETCH4", "NWIIU_EXEC_STACK_FIT", "NWIIU_RT_COMP_MAP",
+              "NWIIU_LATTE_TRIG_TURNS", "NWIIU_DL_PATCH_SHADERS", "NWIIU_SWAP_PACE", "NWIIU_FPS_CAP",
+              "NWIIU_GPU_BACKEND", "NWIIU_POLY_OFFSET", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_UPSCALE"}) {
+            for (const auto& [rk, rv] : v) {
+                test::require(rk != k, std::string(name) + " carries no gate row " + k);
+            }
+        }
+        for (size_t i = 0; i < v.size(); ++i) {
+            for (size_t j = i + 1; j < v.size(); ++j) {
+                test::require(v[i].first != v[j].first, std::string(name) + ": each variable once");
+            }
+        }
+    }
+    const auto fast = builtin_profile_vars("nativeu-fast");
+    test::require(has(fast, "NWIIU_SHADER_OPTIMIZE", "1") && has(fast, "NWIIU_GPU_BATCH", "2") &&
+                      has(fast, "NWIIU_NATIVE_CHAIN", "2") && has(fast, "NWIIU_BLOCK_CHAIN", "1") &&
+                      has(fast, "NWIIU_GMEM_FAST", "1") && has(fast, "NWIIU_SHADER_LIST", "1"),
+                  "nativeu-fast: shader optimiser, batching, chained dispatch, arena memory, list");
+    test::require(has(builtin_profile_vars("nativeu-threaded"), "NWIIU_RENDER_THREAD", "1") &&
+                      has(builtin_profile_vars("nativeu-threaded"), "NWIIU_HOST_THREADS", "0"),
+                  "nativeu-threaded: render thread preset");
+    // Comma-list base: bases in order, then own rows; a later row replaces in place.
+    const char* toml =
+        "[env_profile.g]\nNWIIU_GPU_BATCH = \"1\"\nNWIIU_G = \"1\"\n"
+        "[env_profile.g-fast]\nbase = \"g, nativeu-fast , nativeu-threaded\"\nNWIIU_SCAN_ASYNC = \"0\"\n"
+        "[env_profile.one]\nbase = \"g\"\n";
+    const auto r = parse_title_profile(toml, "g-fast");
+    test::require(r.found && r.error.empty(), "comma-list base resolves");
+    test::require(r.vars.size() >= 2 && r.vars[0].first == "NWIIU_GPU_BATCH" && r.vars[0].second == "2" &&
+                      r.vars[1].first == "NWIIU_G",
+                  "a later base replaces an earlier row in place");
+    test::require(has(r.vars, "NWIIU_SCAN_ASYNC", "0") && has(r.vars, "NWIIU_RENDER_THREAD", "1") &&
+                      has(r.vars, "NWIIU_SHADER_OPTIMIZE", "1"),
+                  "own rows win over every base");
+    test::require(parse_title_profile(toml, "one").vars == parse_title_profile(toml, "g").vars,
+                  "single base unchanged");
+    for (const char* bad : {"[env_profile.x]\nbase = \"g,\"\n[env_profile.g]\n",
+                            "[env_profile.x]\nbase = \",g\"\n[env_profile.g]\n",
+                            "[env_profile.x]\nbase = \"g, nope\"\n[env_profile.g]\n",
+                            "[env_profile.nativeu-fast]\nNWIIU_A = \"1\"\n"}) {
+        const auto b = parse_title_profile(bad, "x");
+        test::require(!b.error.empty() && b.vars.empty(), "bad comma-list base / shadowing fails closed");
+    }
+    // Opt-in only: no shipped title config except the one validated title names a shared set.
+    for (const char* file : {"wwhd-eu-v0.toml", "tphd-eu-v81.toml", "tphd-us-v81.toml", "color-splash.toml",
+                             "color-splash-us-v16.toml", "generic.toml", "mario-party-10-us.toml"}) {
+        const auto path = std::filesystem::path(NWIIU_CONFIGS_DIR) / file;
+        if (!std::filesystem::exists(path)) continue;
+        std::ifstream in(path);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        test::require(text.find("nativeu-fast") == std::string::npos &&
+                          text.find("nativeu-threaded") == std::string::npos,
+                      std::string(file) + " does not opt into a shared speed set (unvalidated)");
+    }
+}
+
+// Yoshi: the correctness profile stays as validated by the bring-up; yoshi-fast = shared sets + yoshi
+// (the title rows last, so they win).
+void test_yoshi_fast_profile() {
+    if (!title_config_present("yoshi-eu-v16.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/yoshi-eu-v16.toml";
+    const auto plain = title_profile_vars("yoshi", path.c_str());
+    const auto fast = title_profile_vars("yoshi-fast", path.c_str());
+    test::require(plain.found && plain.error.empty() && fast.found && fast.error.empty(), "yoshi profiles parse");
+    test::require(!has(plain.vars, "NWIIU_SHADER_OPTIMIZE", "1") && !has(plain.vars, "NWIIU_RENDER_THREAD", "1"),
+                  "yoshi (correctness set) carries no speed rows");
+    for (const auto& [k, v] : plain.vars) {
+        test::require(has(fast.vars, k.c_str(), v.c_str()), "yoshi-fast keeps every yoshi row: " + k);
+    }
+    test::require(has(fast.vars, "NWIIU_SHADER_OPTIMIZE", "1") && has(fast.vars, "NWIIU_DL_COPY_REPLAY", "1") &&
+                      has(fast.vars, "NWIIU_CONTEXT_REGS", "2") && has(fast.vars, "NWIIU_FPS_CAP", "60"),
+                  "yoshi-fast = yoshi + shared speed set");
+    // wp11: instanced particle quads (per-instance fetches) need instance fetch + CPU de-instancing,
+    // which needs the vertex-range path; in both profiles.
+    for (const auto* vars : {&plain.vars, &fast.vars}) {
+        test::require(has(*vars, "NWIIU_INSTANCE_FETCH", "1") && has(*vars, "NWIIU_INSTANCING", "1") &&
+                          has(*vars, "NWIIU_VTX_RANGE", "1"),
+                      "yoshi profiles de-instance particle draws (INSTANCE_FETCH + INSTANCING + VTX_RANGE)");
+        // wp12: wall-clock audio + host cushion (swap-clock audio starved the device below 60 fps).
+        test::require(has(*vars, "NWIIU_AUDIO_WALL_CLOCK", "1") && has(*vars, "NWIIU_AUDIO_CUSHION_MS", "60"),
+                      "yoshi profiles: wall-clock audio with a 60 ms host cushion");
+        // wp12: vsync grace for 60 fps phases only (interval 2 stays on the grid).
+        test::require(has(*vars, "NWIIU_VSYNC_GRACE_US", "4000") && has(*vars, "NWIIU_VSYNC_GRACE_INTERVAL", "1"),
+                      "yoshi profiles: 4 ms vsync grace at swap interval 1 only");
+    }
+}
+
+// wp12: unpaced play is harvest-only. No built-in profile and no shipped title config (every
+// [env_profile.*] of every configs/**/*.toml) sets NWIIU_HARVEST_UNPACED or NWIIU_SWAP_PACE=0, so
+// a shipped app can never run the game faster than real time.
+void test_no_shipped_unpaced_profile() {
+    const auto check = [](const Vars& vars, const std::string& where) {
+        for (const auto& [k, v] : vars) {
+            test::require(k != "NWIIU_HARVEST_UNPACED", where + ": HARVEST_UNPACED is harvest-only");
+            test::require(!(k == "NWIIU_SWAP_PACE" && v != "1"), where + ": shipped profile is paced");
+        }
+    };
+    for (const char* name : {"color-splash", "color-splash-fast", "nativeu-fast", "nativeu-threaded"}) {
+        check(builtin_profile_vars(name), std::string("built-in ") + name);
+    }
+    size_t files = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(NWIIU_CONFIGS_DIR)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".toml") continue;
+        std::ifstream in(entry.path());
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        ++files;
+        // Text check first: catches rows in any section, even ones no profile name resolves.
+        test::require(text.find("NWIIU_HARVEST_UNPACED") == std::string::npos,
+                      entry.path().string() + ": no HARVEST_UNPACED row");
+        size_t at = 0;
+        while ((at = text.find("[env_profile.", at)) != std::string::npos) {
+            at += 13;
+            const size_t end = text.find(']', at);
+            if (end == std::string::npos) break;
+            const std::string name = text.substr(at, end - at);
+            const auto profile = parse_title_profile(text, name);
+            check(profile.vars, entry.path().filename().string() + " [env_profile." + name + "]");
+        }
+    }
+    test::require(files > 0, "shipped title configs were scanned");
+    // Synthetic: the check itself trips on both forms.
+    const auto bad = parse_title_profile("[env_profile.x]\nNWIIU_SWAP_PACE = \"0\"\n", "x");
+    test::require(bad.error.empty() && has(bad.vars, "NWIIU_SWAP_PACE", "0"), "synthetic unpaced row parses");
+}
+
 // The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
 // unchanged (names, values, order).
 void test_wwhd_rows_moved_unchanged() {
@@ -829,9 +966,10 @@ void test_wwhd_rows_moved_unchanged() {
           "NWIIU_SPI_MAP", "NWIIU_VTX_INT", "NWIIU_TEX_R16", "NWIIU_TEX_SAMPLE_C",
           "NWIIU_PACE_VSYNC_SLEEP", "NWIIU_EABI_STACK_ARGS", "NWIIU_TEX_ARRAY", "NWIIU_EXEC_STACK_FIT",
           "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_RT_COMP_MAP",
-          "NWIIU_MUL_NONIEEE", "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET",
+          "NWIIU_MUL_NONIEEE", "NWIIU_SHADER_ASYNC_DISK_HIT",
+          "NWIIU_SKIP_KEEPS_CLEAR", "NWIIU_PIPELINE_RETRY", "NWIIU_POLY_OFFSET",
           "NWIIU_DL_SAMPLER_VALUE", "NWIIU_BLEND_CONSTANT", "NWIIU_DOT_MODIFIERS"}) {
-        plain.emplace_back(k, "1");
+        plain.emplace_back(k, std::string_view(k) == "NWIIU_SHADER_ASYNC_DISK_HIT" ? "4096" : "1");
     }
     plain.emplace_back("NWIIU_GPU_BATCH", "2");
     Vars fast = plain;
@@ -855,6 +993,8 @@ void test_wwhd_rows_moved_unchanged() {
     // 3e9c2ce: the shipped list switches (play profile only), same order as the toml
     fast.emplace_back("NWIIU_SHADER_LIST", "1");
     fast.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
+    // wp3: the Metal fragment optimiser (NativeU renders on Metal by default)
+    fast.emplace_back("NWIIU_SHADER_OPTIMIZE", "1");
     fast.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
     fast.emplace_back("NWIIU_PREWARM_JOURNAL_FIRST", "1");
     // wwhdperf: translations shared by content (play profile only)
@@ -921,7 +1061,17 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 57, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 4 (zgfx2)");
+    test::require(v.size() == 59, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 4 (zgfx2) + 1 (wiimetal) + 1 (wp3)");
+    test::require(has(v, "NWIIU_PIPELINE_RETRY", "1"), "tphd: a refused pipeline is tried again");
+    test::require(has(v, "NWIIU_SHADER_OPTIMIZE", "1"), "tphd: the Metal fragment optimiser row (wp3, as the USA profile)");
+    {
+        // The USA v81 executable is the same binary: its profile carries the same retry row.
+        const std::string us = std::string(NWIIU_CONFIGS_DIR) + "/tphd-us-v81.toml";
+        auto r = title_profile_vars("tphd", us.c_str());
+        test::require(r.error.empty(), "tphd-us-v81.toml parses: " + r.error);
+        test::require(has(r.vars, "NWIIU_PIPELINE_RETRY", "1"), "tphd us: a refused pipeline is tried again");
+        test::require(has(r.vars, "NWIIU_SHADER_OPTIMIZE", "1"), "tphd us: the Metal fragment optimiser row");
+    }
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),
                   "tphd: the three boot gates");
@@ -1058,6 +1208,9 @@ int main() {
     test_resident_slab_row();
     test_dl_arena_fast_row();
     test_unknown_and_empty();
+    test_shared_fast_profiles();
+    test_yoshi_fast_profile();
+    test_no_shipped_unpaced_profile();
     test_color_splash();
     test_wwhd();
     test_swap_pace();

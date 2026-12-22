@@ -2,8 +2,10 @@
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
 #include "runtime/cafe_boss_offline.h"
+#include "runtime/cafe_snd_user_fx.h"
 #include "runtime/env_cache.h"
 #include "runtime/flightrec.h"
 #include "runtime/machine.h"
@@ -22,6 +24,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <initializer_list>
 #include <utility>
 #include <zlib.h>
 #include "runtime/pad_script.h"
@@ -184,11 +187,34 @@ void write_ax_plane(GuestMemory& memory, uint32_t address, const AxPlane& sample
 void CafeRuntime::set_vpad_input(VpadInput input) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_ = input;
+    vpad_latch_.publish(vpad_input_);
 }
 
 void CafeRuntime::set_vpad_buttons(uint32_t buttons) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_.buttons = buttons;
+    vpad_latch_.publish(vpad_input_);
+}
+
+VpadInput CafeRuntime::host_pad_sample() const {
+    VpadInput host = vpad_latch_.load();
+    if (fast_pad_ != nullptr) host = merge_pad_samples(host, fast_pad_->load());
+    return host;
+}
+
+// nu-pad: the console fills the stick-emulation hold bits from the stick; the
+// title may read them instead of the analog value. Also the opt-in GamePad
+// d-pad mirror (NWIIU_STICK_DPAD=gamepad). Called once per VPADRead (guest thread).
+uint32_t CafeRuntime::stick_hold_bits(float lx, float ly, float rx, float ry) {
+    uint32_t bits = 0;
+    if (stick_emulation_) {
+        bits |= stick_dpad::vpad_emulation_bits(stick_dpad::update(stick_state_.left_stick, lx, ly), false);
+        bits |= stick_dpad::vpad_emulation_bits(stick_dpad::update(stick_state_.right_stick, rx, ry), true);
+    }
+    if (stick_modes_.gamepad) {
+        bits |= stick_dpad::vpad_dpad_bits(stick_dpad::update(stick_state_.dpad, lx, ly));
+    }
+    return bits;
 }
 
 void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
@@ -196,6 +222,7 @@ void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
     normalize_vpad_sticks(sticks);
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_.sticks = sticks;
+    vpad_latch_.publish(vpad_input_);
 }
 
 void CafeRuntime::queue_vpad_touch(uint16_t x, uint16_t y, bool down,
@@ -252,10 +279,7 @@ bool CafeRuntime::next_vpad_touch() {
 kpad_pro::Input CafeRuntime::kpad_pro_input() {
     const bool script_only = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
     VpadInput host;
-    if (!script_only) {
-        std::lock_guard lock(vpad_input_mutex_);
-        host = vpad_input_;
-    }
+    if (!script_only) host = host_pad_sample();
     const uint32_t swap = gx2_.state().swap_count;
     kpad_pro::Input input;
     input.vpad_buttons = host.buttons | scripted_pad_buttons(swap);
@@ -272,6 +296,11 @@ kpad_pro::Input CafeRuntime::kpad_pro_input() {
         ry = sry;
     }
     scripted_pad().left_stick(swap, lx, ly);
+    // nu-pad NWIIU_STICK_DPAD=pro: the left stick also presses the Pro d-pad.
+    if (stick_modes_.pro) {
+        input.vpad_buttons |= stick_dpad::vpad_dpad_bits(
+            stick_dpad::update(kpad_pro_dpad_state_, lx, ly));
+    }
     input.lx = lx;
     input.ly = ly;
     input.rx = rx;
@@ -281,6 +310,12 @@ kpad_pro::Input CafeRuntime::kpad_pro_input() {
 
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
+    // nu-pad: NWIIU_STICK_DPAD (opt-in d-pad from the stick per controller
+    // type), NWIIU_STICK_EMU=0 (turn the stick-emulation hold bits off).
+    stick_modes_ = stick_dpad::parse_modes(NWII_CACHED_GETENV("NWIIU_STICK_DPAD"));
+    if (const char* emu = NWII_CACHED_GETENV("NWIIU_STICK_EMU"); emu != nullptr && emu[0] == '0') {
+        stick_emulation_ = false;
+    }
     if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_CAPTURE_DIR"); path && *path)
         audio_capture_ = std::make_shared<AxCapture>(path);
     image_.memory.map(kAxAuxBase, 9 * kAxAuxStride, {true, true, false});
@@ -357,7 +392,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler("snd_core", "AXInit", init_audio);
     register_handler("snd_core", "AXInitProfile", init_audio);
     register_handler(
-        "sndcore2", "AXInitWithParams",
+        "snd_core", "AXInitWithParams",
         [this, init_audio](CPUContext& cpu, GuestMemory& memory) {
             constexpr int32_t kInitInvalidRenderer = -2;
             constexpr int32_t kInitInvalidFrameSize = -3;
@@ -481,6 +516,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     }
+    register_snd_user_fx(*this);
     // snduser2 (MIX / AXFX effects) accepted as no-ops. There is no
     // mixer yet; the guest only needs the calls to succeed. GetMemSize reports
     // a small buffer so the guest allocates something non-null.
@@ -540,7 +576,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXVoiceIsProtected",
+        "snd_core", "AXVoiceIsProtected",
         [this](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = ax_voice(cpu.gpr[3]).protected_state;
             return HleAction::return_to_lr;
@@ -594,7 +630,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXCheckVoiceOffsets",
+        "snd_core", "AXCheckVoiceOffsets",
         [](CPUContext& cpu, GuestMemory& memory) {
             memory.validate_range(cpu.gpr[3], 0x14, cpu.pc,
                                   MemoryAccess::read);
@@ -1152,8 +1188,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
             VpadInput host;
             if (channel == 0 && !script_only && cpu.gpr[5] != 0) {
-                std::lock_guard lock(vpad_input_mutex_);
-                host = vpad_input_;
+                host = host_pad_sample();  // lock-free: main sample + fast pad thread
             }
             uint32_t samples = 0;
             uint32_t error = 0xFFFFFFFF;
@@ -1180,8 +1215,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                               padscore_.state().kpad_pro_samples != 0;
                         const uint32_t scripted = pro_only ? 0u : scripted_pad_buttons(input_swap);
                         const uint32_t host_buttons = pro_only ? 0u : host.buttons;
-                        const uint32_t held = host_buttons | scripted;
-                        memory.write32(cpu.gpr[4], held, cpu.pc);
+                        uint32_t held = host_buttons | scripted;
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
                             float lx = host.sticks[0];
@@ -1203,6 +1237,10 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             if (pro_only) {
                                 lx = ly = rx = ry = 0.0f;
                             }
+                            // nu-pad: stick-emulation hold bits (+ opt-in d-pad) from the
+                            // final stick values (host pad, fast pad, script, keyboard).
+                            held |= stick_hold_bits(lx, ly, rx, ry);
+                            memory.write32(cpu.gpr[4], held, cpu.pc);
                             const float axes[4] = {lx, ly, rx, ry};
                             if (NWII_CACHED_GETENV("NWIIU_PAD_EVENT_TRACE") != nullptr) {
                                 static std::array<float, 4> previous_axes{};
@@ -1620,6 +1658,170 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             }
             cpu.gpr[3] = 0xFFFFFFFFu;
             return HleAction::return_to_lr;
+        });
+    // VPADSetCrossStickEmulationParamsL(chan, rotation, range, radius): the
+    // title's own stick-emulation shape. Recorded and traced (Cemu also only
+    // stores it); the emulation bits use the shared defaults of stick_dpad.h
+    // (the SDK's value semantics are not public, so a title's numbers are not
+    // applied blind; read them from the PAD trace first).
+    register_handler("vpad", "VPADSetCrossStickEmulationParamsL",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] == 0) {
+                cross_stick_l_ = {cafe_input::fpr_f32(cpu, 1), cafe_input::fpr_f32(cpu, 2),
+                                  cafe_input::fpr_f32(cpu, 3), true};
+                if (NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
+                    std::fprintf(stderr, "VPAD-CROSS-STICK-L rot=%.2f range=%.2f radius=%.2f\n",
+                                 cross_stick_l_.rotation, cross_stick_l_.range, cross_stick_l_.radius);
+                }
+            }
+            return HleAction::return_to_lr;
+        });
+    // Setup, query and offline calls a title can make during boot that have
+    // no other handler (Cemu semantics where it has one; offline answers for
+    // network services). Generic: none depends on a title.
+    for (const auto& [module, symbol] :
+         std::initializer_list<std::pair<const char*, const char*>>{
+             {"vpad", "VPADInit"}, {"vpad", "VPADShutdown"},
+             {"vpad", "VPADSetStickOrigin"},
+             {"padscore", "KPADReset"}, {"padscore", "WPADRegisterAllocator"},
+             {"proc_ui", "ProcUISetBucketStorage"},
+             {"gx2", "GX2SetDebugMode"}, {"gx2", "GX2RInvalidateSurface"}}) {
+        register_handler(module, symbol, [](CPUContext&, GuestMemory&) {
+            return HleAction::return_to_lr;
+        });
+    }
+    // OSGetForegroundBucket(area*, size*) / ...FreeArea: the foreground
+    // bucket is the mapped FG range (the title is always in the foreground).
+    for (const char* symbol :
+         {"OSGetForegroundBucket", "OSGetForegroundBucketFreeArea"}) {
+        register_handler(
+            "coreinit", symbol, [](CPUContext& cpu, GuestMemory& memory) {
+                if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], abi::kFgHeap, cpu.pc);
+                if (cpu.gpr[4] != 0) {
+                    memory.write32(cpu.gpr[4], abi::kFgEnd - abi::kFgHeap, cpu.pc);
+                }
+                cpu.gpr[3] = 1;
+                return HleAction::return_to_lr;
+            });
+    }
+    register_handler(
+        "coreinit", "OSIsThreadSuspended",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t thread = cpu.gpr[3];
+            cpu.gpr[3] = static_cast<int32_t>(memory.read32(
+                             thread + abi::kOsThreadSuspendOffset, cpu.pc)) > 0;
+            return HleAction::return_to_lr;
+        });
+    // errno lives at one shared address here (see __gh_set_errno).
+    register_handler("coreinit", "__gh_errno_ptr",
+                     [](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = abi::kGhsErrno;
+                         return HleAction::return_to_lr;
+                     });
+    // WPADGetInfoAsync(chan, info*, callback): no Wii remote; the
+    // NWIIU_KPAD_PRO controller on channel 0 reports a full battery.
+    register_handler(
+        "padscore", "WPADGetInfoAsync",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
+                padscore_.state().kpad_pro_disconnected) {
+                cpu.gpr[3] = 0xFFFFFFFFu;  // WPAD_ERR_NO_CONTROLLER
+                return HleAction::return_to_lr;
+            }
+            if (cpu.gpr[4] != 0) {
+                memory.validate_range(cpu.gpr[4], 0x18, cpu.pc, MemoryAccess::write);
+                for (uint32_t offset = 0; offset < 0x18; offset += 4) {
+                    memory.write32(cpu.gpr[4] + offset, 0, cpu.pc);
+                }
+                memory.write8(cpu.gpr[4] + 0x0D, 4, cpu.pc);  // batteryLevel FULL
+            }
+            if (cpu.gpr[5] != 0 && machine_ != nullptr) {
+                machine_->queue_callback_args(cpu.gpr[5], channel, 0);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // AXGetDeviceFinalOutput(device, buffer, bytes, info*): the host owns the
+    // final mix; report one silent stereo frame.
+    register_handler(
+        "snd_core", "AXGetDeviceFinalOutput",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] > 1) {
+                cpu.gpr[3] = 0xFFFFFFFFu;
+                return HleAction::return_to_lr;
+            }
+            const uint32_t bytes = 2u * audio_renderer_samples_ * 2u;
+            if (cpu.gpr[5] < bytes) {
+                cpu.gpr[3] = static_cast<uint32_t>(-11);
+                return HleAction::return_to_lr;
+            }
+            for (uint32_t offset = 0; offset < bytes; offset += 4) {
+                memory.write32(cpu.gpr[4] + offset, 0, cpu.pc);
+            }
+            if (cpu.gpr[6] != 0) {
+                memory.write32(cpu.gpr[6], 2, cpu.pc);
+                memory.write32(cpu.gpr[6] + 0x10, bytes, cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // nn_ac offline: the connect request succeeds as a call, but the
+    // application is never connected and the status reports a failure.
+    register_handler("nn_ac", "ConnectAsync__Q2_2nn2acFv",
+                     [](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_ac", "IsApplicationConnected__Q2_2nn2acFPb",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) memory.write8(cpu.gpr[3], 0, cpu.pc);
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_ac", "GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], 0xFFFFFFFFu, cpu.pc);
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    // GX2RCreateSurfaceUserMemory(surface, image, mip, flags) (Cemu
+    // GX2_Resource.cpp): flags without LOCKED/ALLOCATED_BY_GX2R, sizes from
+    // GX2CalcSurfaceSizeAndAlignment, then the caller's pointers.
+    register_handler(
+        "gx2", "GX2RCreateSurfaceUserMemory",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t surface = cpu.gpr[3];
+            const uint32_t image = cpu.gpr[4];
+            const uint32_t mip = cpu.gpr[5];
+            memory.validate_range(surface, 0x74, cpu.pc, MemoryAccess::write);
+            memory.write32(surface + 0x1C, cpu.gpr[6] & ~((1u << 29) | (1u << 30)), cpu.pc);
+            const auto& calc = handlers_.at("gx2").at("GX2CalcSurfaceSizeAndAlignment");
+            const uint32_t lr = cpu.lr;
+            calc(cpu, memory);
+            cpu.lr = lr;
+            memory.write32(surface + 0x24, image, cpu.pc);
+            memory.write32(surface + 0x2C, mip, cpu.pc);
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    // GX2ResolveAAColorBuffer(colorBuffer, dst, dstMip, dstSlice) (Cemu
+    // GX2_Surface_Copy.cpp): a surface copy from the colour buffer's view
+    // (viewMip +0x74, viewFirstSlice +0x78). Delegates to GX2CopySurface,
+    // display-list recording included.
+    register_handler(
+        "gx2", "GX2ResolveAAColorBuffer",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t color = cpu.gpr[3];
+            const uint32_t dst = cpu.gpr[4];
+            const uint32_t dst_mip = cpu.gpr[5];
+            const uint32_t dst_slice = cpu.gpr[6];
+            cpu.gpr[4] = memory.read32(color + 0x74, cpu.pc);
+            cpu.gpr[5] = memory.read32(color + 0x78, cpu.pc);
+            cpu.gpr[6] = dst;
+            cpu.gpr[7] = dst_mip;
+            cpu.gpr[8] = dst_slice;
+            return handlers_.at("gx2").at("GX2CopySurface")(cpu, memory);
         });
     register_handler("coreinit", "OSDynLoad_Release",
                      [this](CPUContext& cpu, GuestMemory&) {
@@ -2219,6 +2421,9 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
         symbol == "GX2SetTVGamma" || symbol == "GX2SetMiscParam" ||
         symbol == "GX2PrintGPUStatus" || symbol == "GX2RSetAllocator" ||
         symbol == "GX2RGetDebugOptions" ||
+        symbol == "GX2SetDebugMode" || symbol == "GX2RInvalidateSurface" ||
+        symbol == "GX2RCreateSurfaceUserMemory" ||
+        symbol == "GX2ResolveAAColorBuffer" ||
         symbol == "GX2AllocateTilingApertureEx" ||
         symbol == "GX2FreeTilingAperture";
     const bool records_display_command =

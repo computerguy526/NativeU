@@ -579,6 +579,12 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
     if profile and profile.resolve() == WWHD:
         # WWHD supplies its own shader and performance gates via its profile.
         return ""
+    variant = packaged_variant(profile)
+    if variant is not None and variant.fast_preset:
+        # The fast preset is a runtime profile built on the shared speed sets
+        # (env_profile.h nativeu-fast / nativeu-threaded) with the title's rows
+        # last. Launcher exports would shadow those title rows.
+        return ""
     defaults = FAST_DEFAULTS.copy()
     lines = []
     if is_tphd_profile(profile):
@@ -768,6 +774,11 @@ def package_title_config(title_config, resources):
             raise ValueError(f"Cannot package missing shader-list metadata: {source}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
+        if key == "list":
+            # tiered-prewarm sidecar (<list>.nwpr, NWIIU_SHADER_PREWARM_PRIORITY=auto): optional
+            priority = source.with_suffix(".nwpr")
+            if priority.is_file():
+                shutil.copy2(priority, destination.with_suffix(".nwpr"))
         if key == "signatures":
             variant_rules = source.with_suffix(".nwvr")
             if splash and not variant_rules.is_file():
