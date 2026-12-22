@@ -378,10 +378,15 @@ public:
                     std::fprintf(stderr, "DD-FAST=2 needs NWIIU_SO_GUEST_SYNC=1 (safety net): using 1\n");
                     dd_mode_ = 1;
                 }
+                // ddcemu NWIIU_DD_SO_SYNC=1 (debug, =3 only): stream-out waits for execution again
+                dd_so_sync_ = dd_mode_ == 3 && NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC") != nullptr &&
+                              NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC")[0] == '1';
                 gx2_.set_render_live_dd([this] { dd_fence(); }, dd_mode_ != 0);
                 if (dd_mode_ != 0)
                     std::fprintf(stderr, "DD-FAST on: mode=%d (%s)\n", dd_mode_,
-                                 dd_mode_ == 2 ? "stream-out writes exempt" : "strict");
+                                 dd_mode_ == 3 ? (dd_so_sync_ ? "Cemu dequeue-ack, stream-out synced (DD_SO_SYNC)"
+                                                              : "Cemu dequeue-ack, stream-out GPU-only")
+                                 : dd_mode_ == 2 ? "stream-out writes exempt" : "strict");
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
                              "frames_in_flight=%u ring=%zu surf_async=%d snap=%u snap_mb=%zu "
@@ -12123,17 +12128,31 @@ private:
     // queued, as before). Counters print per 300 swaps (DD-FAST line).
     void dd_fence() {
         const uint64_t now = live_ring_->submitted();
-        const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now);
-        const ddfast::Outcome outcome = ddfast::classify(plan, live_ring_->completed(), now);
-        uint64_t waited = 0;
+        const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now, dd_so_sync_);
+        const ddfast::Outcome outcome = ddfast::classify(plan, live_ring_->completed(), now,
+                                                         plan.take != 0 ? live_ring_->taken() : 0);
+        uint64_t waited = 0, take_waited = 0;
         if (outcome != ddfast::Outcome::fast) {
             const auto start = std::chrono::steady_clock::now();
-            live_wait(plan.ticket, rthread::kFenceDrawDone);
+            if (live_ring_->completed() < plan.ticket) live_wait(plan.ticket, rthread::kFenceDrawDone);
+            // ddcemu =3: then only until the render thread has dequeued the rest
+            if (plan.take != 0 && live_ring_->taken() < plan.take) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = live_ring_->wait_taken(plan.take);
+                const auto t1 = std::chrono::steady_clock::now();
+                take_waited = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+                live_fence_n_[rthread::kFenceDrawDone].fetch_add(1, std::memory_order_relaxed);
+                live_fence_ns_[rthread::kFenceDrawDone].fetch_add(take_waited, std::memory_order_relaxed);
+                live_fence_total_ns_.fetch_add(take_waited, std::memory_order_relaxed);
+                live_fence_cum_ns_[rthread::kFenceDrawDone].fetch_add(take_waited, std::memory_order_relaxed);
+                if (!ok) live_rethrow();
+            }
             waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count());
         }
         const uint64_t done = live_ring_->completed();
-        dd_stats_.record(plan, outcome, waited, now > done ? now - done : 0);
+        dd_stats_.record(plan, outcome, waited, now > done ? now - done : 0, take_waited);
     }
     void dd_note(int reason, uint64_t ticket) { dd_tracker_.note(reason, ticket); }
     void dd_swap_line() {
@@ -12142,10 +12161,11 @@ private:
         const auto& st = dd_stats_;
         char text[640];
         int n = std::snprintf(text, sizeof text,
-            "DD-FAST mode=%d swaps=%llu calls=%.2f/f fast=%.2f partial=%.2f full=%.2f dd_wait=%.2fms/f "
+            "DD-FAST mode=%d swaps=%llu calls=%.2f/f fast=%.2f partial=%.2f full=%.2f take=%.2f,%.2fms dd_wait=%.2fms/f "
             "swap_wait=%.2fms/f guest_wait_total=%.2fms/f inflight_avg=%.1f inflight_max=%llu blockers(n/f,ms/f):",
             dd_mode_, static_cast<unsigned long long>(dd_swaps_), st.calls / 300.0, st.fast / 300.0,
-            st.partial / 300.0, st.full / 300.0, st.wait_ns / 300.0 / 1e6,
+            st.partial / 300.0, st.full / 300.0, st.take / 300.0, st.take_ns / 300.0 / 1e6,
+            st.wait_ns / 300.0 / 1e6,
             (swap_ns - dd_swap_ns_prev_) / 300.0 / 1e6, (total - dd_total_ns_prev_) / 300.0 / 1e6,
             st.calls ? static_cast<double>(st.inflight_sum) / st.calls : 0.0,
             static_cast<unsigned long long>(st.inflight_max));
@@ -12776,6 +12796,7 @@ private:
                 }
                 continue;
             }
+            live_ring_->take();  // ddcemu NWIIU_DD_FAST=3: dequeued (a DrawDone may return now)
             const auto start = std::chrono::steady_clock::now();
             const timeline::Tag tag = timeline::enabled() ?
                 timeline::Tag{swap_count_ + 1, live_ring_->completed() + 1} : timeline::Tag{};
@@ -13076,6 +13097,7 @@ private:
     bool live_verify_{};
     // ddfast (dd_fast.h): guest-thread state
     int dd_mode_{};
+    bool dd_so_sync_{};  // ddcemu NWIIU_DD_SO_SYNC
     ddfast::Tracker dd_tracker_;
     ddfast::Stats dd_stats_;
     bool dd_hit_so_{}, dd_hit_other_{};

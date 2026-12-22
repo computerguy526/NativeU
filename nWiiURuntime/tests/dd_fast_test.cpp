@@ -3,13 +3,17 @@
 // callback timing, the swap fence, the word off = today's tickets, and a
 // modelled guest read of a stream-out target under =2 (with the sogpu sync).
 #include "runtime/dd_fast.h"
+#include "runtime/render_thread.h"
 #include "runtime/so_guest.h"
 #include "test_support.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <atomic>
+#include <chrono>
 #include <map>
+#include <thread>
 #include <random>
 #include <vector>
 
@@ -18,14 +22,18 @@ using namespace nwii::runtime;
 
 void test_parse_exempt() {
     test::require(ddfast::parse_mode(nullptr) == 0 && ddfast::parse_mode("") == 0 &&
-                  ddfast::parse_mode("0") == 0 && ddfast::parse_mode("3") == 0 &&
+                  ddfast::parse_mode("0") == 0 && ddfast::parse_mode("4") == 0 &&
                   ddfast::parse_mode("11") == 0 && ddfast::parse_mode("1x") == 0,
                   "unset / empty / 0 / junk = off");
-    test::require(ddfast::parse_mode("1") == 1 && ddfast::parse_mode("2") == 2, "1 and 2");
+    test::require(ddfast::parse_mode("1") == 1 && ddfast::parse_mode("2") == 2 && ddfast::parse_mode("3") == 3,
+                  "1, 2 and 3");
     for (int r = 0; r < ddfast::kReasons; ++r) {
         test::require(!ddfast::exempt(0, r) && !ddfast::exempt(1, r), "nothing exempt at 0 and 1");
         const bool so = r == ddfast::kSo || r == ddfast::kSoRead;
         test::require(ddfast::exempt(2, r) == so, "=2 exempts exactly so + soread");
+        test::require(ddfast::exempt(3, r) == so, "=3 exempts exactly so + soread (GPU-only)");
+        test::require(!ddfast::exempt(3, r, true), "=3 + NWIIU_DD_SO_SYNC: nothing exempt");
+        test::require(ddfast::exempt(2, r, true) == so, "DD_SO_SYNC only changes =3");
     }
 }
 
@@ -76,29 +84,39 @@ struct Cmd {
 struct Model {
     std::vector<Cmd> cmds;     // ticket = index + 1
     uint64_t completed{};
+    uint64_t taken{};  // ddcemu: dequeued by the render thread (>= completed)
     ddfast::Tracker tracker;
     int mode{};
+    bool so_sync{};
     uint64_t submitted() const { return cmds.size(); }
     uint64_t queue(int reason) {
         cmds.push_back({reason});
         if (reason >= 0) tracker.note(reason, submitted());
         return submitted();
     }
-    void render(uint64_t n) { completed = std::min<uint64_t>(submitted(), completed + n); }
+    void render(uint64_t n) {
+        completed = std::min<uint64_t>(submitted(), completed + n);
+        taken = std::max(taken, completed);
+    }
+    // render thread dequeues the next command (executes it later)
+    void take_next() { taken = std::min<uint64_t>(submitted(), std::max(taken, completed) + 1); }
     // GX2DrawDone: returns the ticket waited for (0 = no wait needed)
     uint64_t draw_done(ddfast::Stats* st = nullptr) {
-        const auto plan = tracker.plan(mode, submitted());
-        const auto out = ddfast::classify(plan, completed, submitted());
+        const auto plan = tracker.plan(mode, submitted(), so_sync);
+        const auto out = ddfast::classify(plan, completed, submitted(), taken);
         uint64_t waited = 0;
-        if (out != ddfast::Outcome::fast) { waited = plan.ticket; completed = plan.ticket; }
+        if (out != ddfast::Outcome::fast) {
+            if (completed < plan.ticket) { waited = plan.ticket; completed = plan.ticket; }
+            taken = std::max({taken, completed, plan.take});  // render thread dequeues up to `take`
+        }
         if (st) st->record(plan, out, 0, submitted() - completed);
         return waited;
     }
-    void swap() { queue(-2); completed = submitted(); }  // swap fence: drain everything
+    void swap() { queue(-2); completed = submitted(); taken = completed; }  // swap fence: drain everything
     bool visible_done(int m) const {
         for (size_t i = 0; i < cmds.size(); ++i) {
             const int r = cmds[i].reason;
-            if (r < 0 || ddfast::exempt(m, r)) continue;
+            if (r < 0 || ddfast::exempt(m, r, so_sync)) continue;
             if (i + 1 > completed) return false;
         }
         return true;
@@ -107,7 +125,7 @@ struct Model {
 
 void test_random_schedules() {
     std::mt19937 rng(12345);
-    for (int mode = 0; mode <= 2; ++mode) {
+    for (int mode = 0; mode <= 3; ++mode) {
         uint64_t partial_seen = 0, skipped_so = 0;
         for (int iter = 0; iter < 300; ++iter) {
             Model m;
@@ -120,15 +138,18 @@ void test_random_schedules() {
                 else if (dice < 70) m.queue(ddfast::kSurface);
                 else if (dice < 72) m.queue(ddfast::kQuery);
                 else if (dice < 74) m.queue(ddfast::kLiveRead);
-                else if (dice < 85) m.render(rng() % 4);
+                else if (dice < 80) m.render(rng() % 4);
+                else if (dice < 85) m.take_next();
                 else if (dice < 97) {
                     const uint64_t before = m.completed;
                     const uint64_t waited = m.draw_done();
                     test::require(m.visible_done(mode), "every guest-visible command done at DrawDone return");
                     test::require(m.completed >= before && waited <= m.submitted(), "monotonic, never past queue");
                     if (mode == 0) test::require(m.completed == m.submitted(), "off: today's rule drains everything");
+                    if (mode == 3) test::require(m.taken == m.submitted(), "=3: everything queued is dequeued at return");
+                    test::require(m.taken >= m.completed, "taken >= completed");
                     if (mode > 0 && m.completed < m.submitted()) ++partial_seen;
-                    if (mode == 2 && m.completed < m.submitted()) {
+                    if (mode >= 2 && m.completed < m.submitted()) {
                         for (size_t i = m.completed; i < m.cmds.size(); ++i)
                             if (m.cmds[i].reason == ddfast::kSo) { ++skipped_so; break; }
                     }
@@ -143,7 +164,7 @@ void test_random_schedules() {
         }
         if (mode == 0) test::require(partial_seen == 0, "off never leaves work in flight");
         if (mode >= 1) test::require(partial_seen > 0, "word on: some DrawDones return with work in flight");
-        if (mode == 2) test::require(skipped_so > 0, "=2 returns with stream-out writes still queued");
+        if (mode >= 2) test::require(skipped_so > 0, "=2/=3 return with stream-out writes still queued");
     }
 }
 
@@ -258,6 +279,127 @@ void test_mode2_without_sync_is_unsafe() {
     w.wait_for(tr.plan(1, w.submitted).ticket);  // =1 waits for the SO command
     test::require(w.landed_value == 5, "=1 waits for the stream-out command, records landed");
 }
+// ---- ddcemu =3 ---------------------------------------------------------------
+void test_mode3_plan() {
+    ddfast::Tracker t;
+    auto p = t.plan(3, 10);
+    test::require(p.ticket == 0 && p.reason == -1 && p.take == 10, "=3 nothing visible: dequeue-only wait for all 10");
+    test::require(t.plan(1, 10).take == 0 && t.plan(2, 10).take == 0 && t.plan(0, 10).take == 0,
+                  "only =3 waits for the dequeue");
+    t.note(ddfast::kSo, 9);
+    t.note(ddfast::kSoRead, 8);
+    p = t.plan(3, 10);
+    test::require(p.ticket == 0 && p.take == 10, "=3: stream-out is GPU-only (no execution wait)");
+    p = t.plan(3, 10, true);
+    test::require(p.ticket == 9 && p.reason == ddfast::kSo, "=3 + DD_SO_SYNC: stream-out waits for execution");
+    // each blocking kind waits for execution
+    const int kinds[] = {ddfast::kSurface, ddfast::kQuery, ddfast::kLiveRead};
+    for (int k : kinds) {
+        ddfast::Tracker u;
+        u.note(ddfast::kSo, 9);
+        u.note(k, 6);
+        p = u.plan(3, 10);
+        test::require(p.ticket == 6 && p.reason == k && p.take == 10, "=3: surface/query/liveread wait for execution");
+    }
+    using O = ddfast::Outcome;
+    test::require(ddfast::classify({0, -1, 10}, 3, 10, 10) == O::fast, "all dequeued: fast");
+    test::require(ddfast::classify({0, -1, 10}, 3, 10, 9) == O::take, "one not dequeued: take");
+    test::require(ddfast::classify({0, -1, 10}, 10, 10, 0) == O::fast, "completed counts as taken");
+    test::require(ddfast::classify({6, ddfast::kSurface, 10}, 5, 10, 10) == O::partial, "visible pending: partial");
+    test::require(ddfast::classify({6, ddfast::kSurface, 10}, 6, 10, 7) == O::take, "visible done, rest not dequeued");
+    ddfast::Stats s;
+    s.record({0, -1, 10}, O::take, 300, 9, 300);
+    s.record({6, ddfast::kSurface, 10}, O::partial, 1000, 4, 200);
+    test::require(s.take == 1 && s.partial == 1 && s.take_ns == 500 && s.wait_ns == 1300, "=3 take counts");
+    test::require(s.full_n == 0 && s.block_n[ddfast::kSurface] == 1 && s.block_ns[ddfast::kSurface] == 800,
+                  "execution part attributed to the blocker, dequeue part to take");
+}
+
+// Real Ring: wait_taken returns once the consumer took the command, before it
+// completes; it never publishes waiting_ticket (SO_BATCH Idle rule untouched).
+void test_ring_take() {
+    rthread::Ring<int> ring(8, 0);
+    for (int i = 0; i < 3; ++i) { ring.begin() = i; ring.commit(); }
+    test::require(ring.taken() == 0, "nothing taken yet");
+    test::require(ring.peek() != nullptr, "peek");
+    ring.take();
+    ring.take();  // idempotent for the same command
+    test::require(ring.taken() == 1 && ring.completed() == 0, "take = dequeued, not completed");
+    test::require(ring.wait_taken(1), "already taken: no wait");
+    ring.complete();
+    ring.complete();  // complete without take still counts as taken
+    test::require(ring.taken() == 2, "completed counts as taken");
+
+    // threaded: guest waits for the dequeue of ticket 3 while the consumer is
+    // still executing it (completion held back until the guest returned)
+    std::atomic<bool> guest_back{false}, saw_waiting{false};
+    std::thread consumer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        test::require(ring.peek() != nullptr, "third command queued");
+        if (ring.waiting_ticket() != 0) saw_waiting = true;
+        ring.take();
+        for (int i = 0; i < 2000 && !guest_back.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        test::require(guest_back.load(), "guest returned while the command was still executing");
+        ring.complete();
+    });
+    test::require(ring.wait_taken(3), "wait_taken");
+    test::require(ring.completed() == 2, "returned before the command completed");
+    guest_back = true;
+    consumer.join();
+    test::require(!saw_waiting.load(), "wait_taken does not publish waiting_ticket");
+    test::require(ring.completed() == 3 && ring.taken() == 3, "then completed in order");
+
+    // ordering: a later DrawDone never returns before earlier commands are taken
+    rthread::Ring<int> r2(64, 0);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> max_seen{0};
+    std::thread c2([&] {
+        while (!stop.load()) {
+            if (r2.peek() == nullptr) { std::this_thread::yield(); continue; }
+            r2.take();
+            r2.complete();
+        }
+    });
+    for (int i = 0; i < 2000; ++i) {
+        r2.begin() = i;
+        const uint64_t t = r2.commit();
+        if (i % 7 == 0) {
+            test::require(r2.wait_taken(t), "wait_taken ok");
+            test::require(r2.taken() >= t, "everything queued before the call is dequeued at return");
+            max_seen = t;
+        }
+    }
+    test::require(r2.drain(), "drain");
+    stop = true;
+    c2.join();
+    test::require(max_seen.load() > 0, "ordering loop ran");
+
+    // a failed ring wakes a parked wait_taken
+    rthread::Ring<int> r3(4, 0);
+    r3.begin() = 1;
+    r3.commit();
+    std::thread f([&] { std::this_thread::sleep_for(std::chrono::milliseconds(10)); r3.fail(); });
+    test::require(!r3.wait_taken(1), "fail() wakes wait_taken with false");
+    f.join();
+}
+
+// =3 vs the yoshidraw Idle flush: the guest waiting for the dequeue never makes
+// the render thread flush a pending stream-out batch early.
+void test_mode3_no_idle_flush() {
+    SoWorld w;
+    ddfast::Tracker tr;
+    w.queue_so(5);
+    tr.note(ddfast::kSo, w.submitted);
+    w.queue_plain();
+    const auto plan = tr.plan(3, w.submitted);
+    test::require(plan.ticket == 0, "=3 no execution wait for stream-out");
+    w.wait_for(plan.ticket);  // no-op
+    test::require(w.waiting == 0 && w.landed_value == 0, "no waiting ticket published, batch not forced");
+    w.complete_next();
+    w.complete_next();  // ring empty -> Idle flush lands the records
+    test::require(w.landed_value == 5, "records land at the render thread's own pace");
+}
 }  // namespace
 
 int main() {
@@ -269,6 +411,9 @@ int main() {
     test_plain_draws_never_block();
     test_guest_read_under_mode2();
     test_mode2_without_sync_is_unsafe();
+    test_mode3_plan();
+    test_ring_take();
+    test_mode3_no_idle_flush();
     std::puts("dd_fast_test ok");
     return 0;
 }

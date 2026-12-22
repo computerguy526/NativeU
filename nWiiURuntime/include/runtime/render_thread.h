@@ -199,6 +199,28 @@ public:
         return tail_.load(std::memory_order_seq_cst) >= ticket;
     }
     bool drain() { return wait(submitted()); }
+    // ddcemu NWIIU_DD_FAST=3: commands the consumer has dequeued (taken
+    // ownership of with take(); every completed command counts as taken).
+    uint64_t taken() const {
+        return std::max(taken_.load(std::memory_order_seq_cst), tail_.load(std::memory_order_seq_cst));
+    }
+    // Blocks until `ticket` commands are dequeued (not executed). Does not
+    // publish waiting_ticket(): a producer parked here must not make the
+    // consumer finish deferred work early (yoshidraw SO_BATCH Idle rule).
+    bool wait_taken(uint64_t ticket) {
+        for (uint32_t i = 0;; ++i) {
+            if (taken() >= ticket) return true;
+            if (failed_.load(std::memory_order_acquire)) return false;
+            if (i >= spin_) break;
+            cpu_relax();
+        }
+        std::unique_lock lock(mutex_);
+        ++producer_parks_;
+        waiting_taken_.store(ticket, std::memory_order_seq_cst);
+        done_cv_.wait(lock, [&] { return taken() >= ticket || failed_.load(std::memory_order_acquire); });
+        waiting_taken_.store(0, std::memory_order_seq_cst);
+        return taken() >= ticket;
+    }
 
     // ---- consumer ----
     // Oldest unfinished command, or nullptr when the ring is empty.
@@ -215,10 +237,26 @@ public:
         if (tail + i >= head_.load(std::memory_order_seq_cst)) return nullptr;
         return &slots_[(tail + i) & mask_];
     }
+    // ddcemu: the command from peek() is dequeued (the consumer owns it and
+    // will execute it). Releases a wait_taken() for its ticket.
+    void take() {
+        const auto t = tail_.load(std::memory_order_relaxed) + 1;
+        if (taken_.load(std::memory_order_relaxed) >= t) return;
+        taken_.store(t, std::memory_order_seq_cst);
+        if (waiting_taken_.load(std::memory_order_seq_cst) == t) {
+            std::lock_guard lock(mutex_);
+            done_cv_.notify_one();
+        }
+    }
     // Marks the command from peek() finished and releases its fence.
     void complete() {
         const auto completed = tail_.load(std::memory_order_relaxed) + 1;
         tail_.store(completed, std::memory_order_seq_cst);
+        // ddcemu: a completion also counts as taken (take() skipped)
+        if (const auto wt = waiting_taken_.load(std::memory_order_seq_cst); wt != 0 && wt <= completed) {
+            std::lock_guard lock(mutex_);
+            done_cv_.notify_one();
+        }
         // A single producer waits for one exact ticket. Earlier completions
         // cannot satisfy it. The producer rechecks tail_ after publishing
         // its ticket so a completion racing with parking cannot be lost.
@@ -291,6 +329,8 @@ private:
     alignas(128) std::atomic<uint64_t> tail_{0};  // completed (consumer writes)
     alignas(128) std::atomic<bool> consumer_parked_{false};
     std::atomic<uint64_t> waiting_ticket_{0};
+    std::atomic<uint64_t> taken_{0};          // ddcemu: dequeued (consumer writes)
+    std::atomic<uint64_t> waiting_taken_{0};  // ddcemu: ticket a producer waits to be dequeued
     std::atomic<bool> interrupt_{false};
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> max_depth_{0};
