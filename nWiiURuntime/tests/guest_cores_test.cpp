@@ -107,7 +107,9 @@ constexpr uint32_t kProg = 0x02000000;     // per-core programs at kProg + core 
 constexpr uint32_t kImports = 0x02100000;  // unmapped import stubs (within bl range)
 constexpr uint32_t kLock = kImports + 0x00, kUnlock = kImports + 0x04, kDone = kImports + 0x08;
 constexpr uint32_t kSend = kImports + 0x0C, kRecv = kImports + 0x10, kWait = kImports + 0x14,
-                   kSignal = kImports + 0x18, kQInit = kImports + 0x1C;
+                   kSignal = kImports + 0x18, kQInit = kImports + 0x1C, kMpInitTask = kImports + 0x20,
+                   kMpInitQ = kImports + 0x24, kMpEnque = kImports + 0x28, kMpStart = kImports + 0x2C,
+                   kMpRun = kImports + 0x30, kMpWait = kImports + 0x34, kMark = kImports + 0x38;
 constexpr uint32_t kData = 0x10000000;
 constexpr uint32_t kMutex = kData + 0x000, kCounter = kData + 0x100, kQueue = kData + 0x200,
                    kQueueBuf = kData + 0x300, kMsgOut = kData + 0x400, kMsgIn = kData + 0x480,
@@ -164,6 +166,14 @@ ExecutionImage make_image() {
     image.imports.emplace(kSignal, ImportTarget{"coreinit", "OSSignalEvent"});
     image.imports.emplace(kDone, ImportTarget{"test", "Done"});
     image.imports.emplace(kQInit, ImportTarget{"coreinit", "OSInitMessageQueue"});
+    image.imports.emplace(kMpInitTask, ImportTarget{"coreinit", "MPInitTask"});
+    image.imports.emplace(kMpInitQ, ImportTarget{"coreinit", "MPInitTaskQ"});
+    image.imports.emplace(kMpEnque, ImportTarget{"coreinit", "MPEnqueTask"});
+    image.imports.emplace(kMpStart, ImportTarget{"coreinit", "MPStartTaskQ"});
+    image.imports.emplace(kMpRun, ImportTarget{"coreinit", "MPRunTasksFromTaskQ"});
+    image.imports.emplace(kMpWait, ImportTarget{"coreinit", "MPWaitTaskQ"});
+    image.imports.emplace(kMark, ImportTarget{"test", "Mark"});
+    image.memory.map(0x4FFF0000, 0x10000, {true, true, false});  // callback frames below the main stack
     return image;
 }
 
@@ -362,6 +372,103 @@ void test_event_ping_pong() {
     test::require(rig.image.memory.read32(kCounter, 0) == kIters, "event ping-pong: N strict alternations");
     check_hosts(rig, "event");
 }
+// MP task queue fork-join (the gfl / sead job pattern): core 1 builds and starts a queue of N tasks, then all three
+// cores call MPRunTasksFromTaskQ(q, 1); core 1 joins with MPWaitTaskQ(DONE). Each task body is guest code (a busy loop
+// + one increment of its own data word + a "Mark" import that records the host thread running it).
+void test_mp_task_queue() {
+    constexpr uint32_t kTasksN = 60;
+    constexpr uint32_t kQ = kData + 0x700, kTaskArr = kData + 0x2000, kTaskObjs = kData + 0x1000,
+                       kTaskData = kData + 0x3000, kFunc = kProg + 0x300;
+    Rig rig;
+    std::mutex mark_m;
+    std::set<std::thread::id> task_hosts;
+    std::atomic<uint32_t> marks{0};
+    std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
+    std::array<std::array<uint32_t, 32>, 3> regs{};
+    Asm func{kFunc};
+    func.op(0x7D6802A6);  // mflr r11
+    func.bl(kMark);
+    func.op(0x7D6803A6);  // mtlr r11
+    func.op(addi(12, 0, 2000));
+    {
+        const uint32_t spin = func.here();
+        func.op(addic_dot(12, 12, -1));
+        func.bne(spin);
+    }
+    func.op(lwz(5, 0, 3));
+    func.op(addi(5, 5, 1));
+    func.op(stw(5, 0, 3));
+    func.op(addi(3, 0, 0));
+    func.op(0x4E800020);  // blr
+    {
+        auto& a = progs[1];
+        a.op(mr(3, 30));
+        a.op(mr(4, 19));
+        a.op(addi(5, 0, kTasksN));
+        a.bl(kMpInitQ);
+        const uint32_t loop = a.here();
+        a.op(mr(3, 20));
+        a.op(mr(4, 23));
+        a.op(mr(5, 21));
+        a.op(addi(6, 0, 0));
+        a.bl(kMpInitTask);
+        a.op(mr(3, 30));
+        a.op(mr(4, 20));
+        a.bl(kMpEnque);
+        a.op(addi(20, 20, 0x30));
+        a.op(addi(21, 21, 4));
+        a.op(addic_dot(22, 22, -1));
+        a.bne(loop);
+        a.op(mr(3, 30));
+        a.bl(kMpStart);
+        a.op(addi(5, 0, 1));
+        a.op(stw(5, 0, 24));
+        a.op(mr(3, 30));
+        a.op(addi(4, 0, 1));
+        a.bl(kMpRun);
+        a.op(mr(3, 30));
+        a.op(addi(4, 0, 16));  // DONE
+        a.bl(kMpWait);
+        a.b(kDone);
+    }
+    for (uint32_t c : {0u, 2u}) {
+        auto& a = progs[c];
+        a.wait_flag(24);
+        a.op(mr(3, 30));
+        a.op(addi(4, 0, 1));
+        a.bl(kMpRun);
+        a.b(kDone);
+    }
+    for (uint32_t c = 0; c < 3; ++c) {
+        regs[c][24] = kFlag;
+        regs[c][30] = kQ;
+    }
+    regs[1][19] = kTaskArr;
+    regs[1][20] = kTaskObjs;
+    regs[1][21] = kTaskData;
+    regs[1][22] = kTasksN;
+    regs[1][23] = kFunc;
+    func.map(rig.image);
+    rig.create(progs);
+    rig.machine->executor().register_hle(kMark, [&](CPUContext&, GuestMemory&) {
+        {
+            std::lock_guard<std::mutex> lock(mark_m);
+            task_hosts.insert(std::this_thread::get_id());
+        }
+        ++marks;
+        return HleAction::return_to_lr;
+    });
+    rig.start(progs, regs);
+    rig.image.memory.write32(kFlag, 0, 0);
+    for (uint32_t i = 0; i < kTasksN; ++i) rig.image.memory.write32(kTaskData + 4 * i, 0, 0);
+    rig.run("mp task queue");
+    for (uint32_t i = 0; i < kTasksN; ++i)
+        test::require(rig.image.memory.read32(kTaskData + 4 * i, 0) == 1, "mp: every task ran exactly once");
+    test::require(marks.load() == kTasksN, "mp: N task bodies");
+    std::printf("mp task queue: %u tasks on %zu host thread(s)\n", kTasksN, task_hosts.size());
+    if (g_mode == 1) test::require(task_hosts.size() == 1, "mp: cooperative mode runs tasks on one host thread");
+    else test::require(task_hosts.size() >= 2, "mp: parallel mode runs task bodies on several host threads");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -374,6 +481,7 @@ int main(int argc, char** argv) {
     test_mutex_counter();
     test_message_queue();
     test_event_ping_pong();
+    test_mp_task_queue();
     std::printf("guest_cores_test mode %u: ok\n", g_mode);
     return 0;
 }
