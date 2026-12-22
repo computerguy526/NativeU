@@ -116,6 +116,27 @@ public:
             if (ab.valid && overlaps(ab.address, ab.size)) return true;
         return reads_pending_nonattr(s);
     }
+    // yoshidraw2 diagnostic: which binding classes of a draw read pending
+    // records (bit 0 attribute, 1 index, 2 vertex uniform block, 3 pixel
+    // uniform block, 4 vertex texture, 5 pixel texture).
+    uint32_t pending_classes(const Gx2State& s) const {
+        uint32_t m = 0;
+        if (jobs_.empty()) return 0;
+        for (const auto& ab : s.attribute_buffers)
+            if (ab.valid && overlaps(ab.address, ab.size)) m |= 1u;
+        if (s.last_draw.indexed && s.last_draw.indices != 0 &&
+            overlaps(s.last_draw.indices, uint64_t{s.last_draw.count} * 4u))
+            m |= 2u;
+        for (const auto& u : s.vertex_uniform_blocks)
+            if (u.valid && overlaps(u.address, u.size)) m |= 4u;
+        for (const auto& u : s.pixel_uniform_blocks)
+            if (u.valid && overlaps(u.address, u.size)) m |= 8u;
+        for (const uint32_t t : s.vertex_texture_addresses)
+            if (t != 0 && overlaps(t, 1)) m |= 16u;
+        for (const uint32_t t : s.pixel_texture_addresses)
+            if (t != 0 && overlaps(t, 1)) m |= 32u;
+        return m;
+    }
     // yoshidraw2 NWIIU_SO_GPU: the same without the vertex attribute buffers
     // (those are checked per decoded input and may be served on the GPU).
     bool reads_pending_nonattr(const Gx2State& s) const {
@@ -294,6 +315,7 @@ struct Stats {
     uint64_t wait_ns{};
     std::array<uint64_t, kServes> serves{};  // yoshidraw2 NWIIU_SO_GPU per-input outcomes
     uint64_t served_draws{};
+    std::array<uint64_t, 8> read_classes{};  // per pending_classes bit; [6] instanced, [7] stream-out draw
 };
 
 }  // namespace nwii::runtime::sobatch

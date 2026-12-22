@@ -8272,6 +8272,10 @@ private:
         }
         if (so_gpu_on_) {
             reasons += " gpu_draws=" + std::to_string(so_stats_.served_draws);
+            static const char* const kCls[8] = {"attr", "index", "vuni", "puni", "vtex", "ptex", "inst", "sodraw"};
+            reasons += " flushed_by";
+            for (uint32_t i = 0; i < 8; ++i)
+                reasons += std::string(" ") + kCls[i] + "=" + std::to_string(so_stats_.read_classes[i]);
             for (uint32_t i = 0; i < sobatch::kServes; ++i)
                 reasons += std::string(" in_") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.serves[i]);
             if (gpu_) {
@@ -8312,6 +8316,12 @@ private:
                 !so_batch_.reads_pending_nonattr(state)) {
                 so_gpu_draw_ = true;
             } else {
+                if (so_gpu_on_) {
+                    const uint32_t m = so_batch_.pending_classes(state);
+                    for (uint32_t i = 0; i < 6; ++i) so_stats_.read_classes[i] += (m >> i) & 1u;
+                    so_stats_.read_classes[6] += state.last_draw.instances > 1;
+                    so_stats_.read_classes[7] += state.stream_out.draw_mask != 0;
+                }
                 so_flush(sobatch::Read);
             }
         }
