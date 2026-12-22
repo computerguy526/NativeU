@@ -1,4 +1,5 @@
 #include "runtime/load_block.h"
+#include "runtime/inline_why.h"
 
 #include <cstdio>
 #include <cstring>
@@ -181,6 +182,50 @@ int main() {
         CHECK(c.burst_opens == 1);
         env["NWIIU_LOAD_BLOCK"] = "0";
         CHECK(!config_from_env(get).enabled);
+    }
+    {  // inltrans: load-window translate decision + in-line census (synthetic Yoshi-like load)
+        namespace iw = nwii::runtime::inlinewhy;
+        CHECK(iw::load_window_inline(true, false));
+        CHECK(!iw::load_window_inline(true, true));
+        CHECK(!iw::load_window_inline(false, false));
+        CHECK(!iw::load_window_inline(false, true));
+        CHECK(iw::flag_on("1") && iw::flag_on("2") && !iw::flag_on("0") && !iw::flag_on("") &&
+              !iw::flag_on(nullptr));
+        CHECK(std::strcmp(iw::name(iw::Reason::load_block), "load_block") == 0);
+        CHECK(std::strcmp(iw::name(iw::Reason::count_), "?") == 0);
+        // A level load (12 opens over 600 ms) then new-scene frames, one new shader per swap
+        // for 99 swaps: word off = every in-window miss is in-line, word on = none is.
+        for (const bool word : {false, true}) {
+            Window w(on());
+            iw::Counts counts;
+            uint64_t t = 0, inline_n = 0, queued = 0, window_misses = 0;
+            for (int i = 0; i < 12; ++i, t += 50) w.step(ev(t, 1));
+            for (int swap = 0; swap < 99; ++swap, t += 33) {
+                w.step(ev(t));
+                if (w.active()) ++window_misses;
+                if (iw::load_window_inline(w.active(), word)) {
+                    ++inline_n;
+                    counts.note(iw::Reason::load_block, 1);
+                } else {
+                    ++queued;
+                }
+            }
+            CHECK(window_misses > 0 && window_misses < 99);  // the window closes (quiet + tail)
+            CHECK(inline_n + queued == 99);
+            CHECK(inline_n == (word ? 0 : window_misses));
+            CHECK(counts.live(iw::Reason::load_block) == inline_n);
+            CHECK(counts.live_total() == inline_n);
+        }
+        iw::Counts c;
+        c.note(iw::Reason::load_block, 1);
+        c.note(iw::Reason::load_block, 0);  // a memo/disk hit on the in-line path: call, no live
+        c.note(iw::Reason::skip_cap, 1);
+        c.note(iw::Reason::count_, 5);      // ignored
+        CHECK(c.calls(iw::Reason::load_block) == 2 && c.live(iw::Reason::load_block) == 1);
+        CHECK(c.live_total() == 2);
+        CHECK(c.line(42) ==
+              "SHADER-INLINE-WHY calls=0,0,2,1,0 live=0,0,1,1,0 "
+              "reasons=async_off,memo_cap,load_block,skip_cap,ready_lost swap=42");
     }
     if (fails == 0) std::puts("load_block_test ok");
     return fails == 0 ? 0 : 1;
