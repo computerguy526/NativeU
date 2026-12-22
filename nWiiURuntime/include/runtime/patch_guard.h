@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "runtime/hot_inline.h"
+
 // A host may rewrite guest instruction words at runtime (Cemu's GamePatch does
 // this for several titles). The recompiled blocks bake the pre-patch words, so
 // any block covering a patched address must be refused and left to the host.
@@ -12,14 +14,14 @@
 // fast path is inline and reduces to a single load-and-compare.
 namespace nwii::runtime {
 extern const uint32_t* g_patched_addresses;
-extern uint32_t g_patched_count;
+extern uint32_t g_patched_count NWII_HOT_DATA;
 // Bracket of the published patch set. The list is tiny and clustered, so a
 // block outside [lo, hi] cannot overlap it and needs no search.
-extern uint32_t g_patch_lo;
-extern uint32_t g_patch_hi;
+extern uint32_t g_patch_lo NWII_HOT_DATA;
+extern uint32_t g_patch_hi NWII_HOT_DATA;
 // Diagnostic: NWIIU_DISABLE_LO/HI defer every block overlapping [lo, hi), which
 // allows bisecting a misbehaving block at runtime instead of per rebuild.
-extern bool g_disable_range_active;
+extern bool g_disable_range_active NWII_HOT_DATA;
 // Blocks holding loader-relocated words are deferred by default because
 // enabling them breaks rendering; NWIIU_RELOC_BLOCKS re-enables them so the
 // defect can be reproduced without regenerating the module.
@@ -27,7 +29,7 @@ extern const bool g_reloc_blocks_enabled;
 // g_patched_count != 0 || g_disable_range_active, kept in step by
 // set_patched_addresses: one load for the common "no patch at all" case on
 // chained block edges (block_chain.h).
-extern bool g_patch_any;
+extern bool g_patch_any NWII_HOT_DATA;
 
 // Lean chain guard (nwiiu-recompile --lean-guard, pm19 2026-12-07): the whole
 // per-edge gate state of a chained tail in one 16-byte object, so a block loads
@@ -42,7 +44,7 @@ struct alignas(16) ChainGate {
     uint32_t lo;
     uint32_t hi;
 };
-extern ChainGate g_chain_gate;
+extern ChainGate g_chain_gate NWII_HOT_DATA;
 
 void set_patched_addresses(const uint32_t* addresses, uint32_t count);
 

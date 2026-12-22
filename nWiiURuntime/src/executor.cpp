@@ -165,7 +165,14 @@ void set_lean_import_override(int mode) {
 }
 
 Executor::Executor(ExecutionImage& image)
-    : image_(image), native_pages_(0x10000) {
+    : image_(image), native_pages_(0x10000), chain_directory_(0x10000, nullptr) {
+    if (const char* indirect = std::getenv("NWIIU_INDIRECT_CHAIN");
+        indirect != nullptr && indirect[0] == '1' && !dispatch_diagnostics_enabled()) {
+        indirect_chain_ = true;
+    }
+    if (const char* causes = std::getenv("NWIIU_EXIT_CAUSES"); causes != nullptr && causes[0] == '1') {
+        set_exit_causes(true);
+    }
     if (const char* mode = std::getenv("NWIIU_NATIVE_CHAIN");
         mode != nullptr && !dispatch_diagnostics_enabled()) {
         const long value = std::strtol(mode, nullptr, 10);
@@ -196,6 +203,7 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
+        chain_directory_[address >> 16] = page->data();
     }
     (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk, block};
 }
@@ -255,6 +263,7 @@ void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
+        chain_directory_[address >> 16] = page->data();
     }
     (*page)[(address & 0xFFFF) >> 2] = {1, thunk, nullptr};
 }
@@ -1342,6 +1351,16 @@ ExecutionStop Executor::run(CPUContext& cpu, uint64_t max_instructions) {
     return stop;
 }
 
+namespace {
+// nxguest NWIIU_EXIT_CAUSES: plain counters (the guest runs on one host thread
+// in the Switch build; with host threads the numbers are approximate).
+bool g_exit_causes_on = false;
+Executor::ExitCauses g_exit_causes{};
+} // namespace
+
+void Executor::set_exit_causes(bool enabled) { g_exit_causes_on = enabled; }
+Executor::ExitCauses Executor::exit_causes() { return g_exit_causes; }
+
 // cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,
 // without the diagnostic preamble of a full run_slice iteration. Every test the
 // full iteration makes before a native dispatch is made here in the same order
@@ -1409,26 +1428,44 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     };
     const bool imports = lean_import_enabled() && !trace_enabled_ &&
                          lean_import_diag_clear();
+    const bool causes = g_exit_causes_on;
+    bool after_import = false;
     while (cpu.running) {
         const uint64_t count = cpu.instruction_count;
         const uint32_t pc = cpu.pc;
         auto& ec = execcount::local().exits;
         // Exits that return to run_slice (slice end, no fit, unknown pc, bypass) are counted there once.
-        if (count >= endpoint || (pc & 3) != 0) {
+        // nxguest --bail-miss: the last block left before an access it could
+        // not do inline; run_slice interprets that instruction.
+        if (count >= endpoint || (pc & 3) != 0 || cpu.native_bail) {
+            if (causes) ++(count >= endpoint ? g_exit_causes.end_budget : g_exit_causes.end_other);
             return;
         }
         const auto* entry = aligned_native(native_pages_, pc);
         if (!entry) {
-            if (imports && lean_import_call(cpu)) { ++ec[execcount::kImport]; continue; }
+            if (imports && lean_import_call(cpu)) {
+                ++ec[execcount::kImport];
+                if (causes) ++g_exit_causes.imports;
+                after_import = true;
+                continue;
+            }
+            if (causes) ++g_exit_causes.end_other;
             return;
         }
         const auto& next = *entry;
         if (next.instruction_count > endpoint - count ||
             bypass.cpu != nullptr) {
+            if (causes) ++(bypass.cpu == nullptr ? g_exit_causes.end_budget : g_exit_causes.end_other);
             return;
         }
         ++ec[execcount::classify_arrival(pc, cpu.lr, cpu.ctr)];
         ++dispatches;
+        if (causes) {
+            ++(after_import ? g_exit_causes.after_import
+               : pc == cpu.lr ? g_exit_causes.ret
+               : pc == cpu.ctr ? g_exit_causes.ctr : g_exit_causes.other);
+            after_import = false;
+        }
         cpu.current_instruction.reset();
         // The shard dispatcher's own entry tests for this block: a runtime
         // patch in its range sends it back (the dispatcher returns), a hook
@@ -1724,6 +1761,26 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr && consume_patch_bypass(cpu, cpu.pc)) {
             native = nullptr;  // a hook handed this dispatch to the guest code
         }
+        if (cpu.native_bail) {  // nxguest --bail-miss: this instruction goes to the interpreter
+            cpu.native_bail = 0;
+            if (g_exit_causes_on) {
+                ++g_exit_causes.bails;
+                const int cls = image_.memory.miss_class(cpu.bail_address, cpu.bail_access & 0x7Fu,
+                                                         (cpu.bail_access & 0x80u) != 0);
+                ++g_exit_causes.bail_class[cls];
+                static uint32_t page_votes[64]{};
+                static uint32_t page_keys[64]{};
+                if ((g_exit_causes.bails & 15) == 0) {
+                    const uint32_t page = cpu.bail_address >> 12;
+                    auto& key = page_keys[page & 63];
+                    if (key != page) { key = page; page_votes[page & 63] = 0; }
+                    if (++page_votes[page & 63] > page_votes[g_exit_causes.bail_page & 63] ||
+                        page_keys[g_exit_causes.bail_page & 63] != g_exit_causes.bail_page)
+                        g_exit_causes.bail_page = page;
+                }
+            }
+            native = nullptr;
+        }
         const uint64_t slice_left = absolute_instruction_endpoint - cpu.instruction_count;
         if (native != nullptr &&
             native->instruction_count <= slice_left + slice_slack_) {
@@ -1740,6 +1797,13 @@ ExecutionSlice Executor::run_slice(
                     ? cpu.instruction_count + native->instruction_count
                     : absolute_instruction_endpoint;
             cpu.native_executor = this;
+            // nxguest: --fast-guard bound and --indirect-chain table for this
+            // dispatch (block_chain.h chain_fast / indirect_target).
+            publish_chain_bound(cpu);
+            cpu.chain_pages = indirect_chain_ && lean && native_chain_ >= 2 &&
+                                      !trace_enabled_ && cpu.chain_endpoint != 0
+                                  ? static_cast<const void*>(chain_directory_.data())
+                                  : nullptr;
             try {
                 // Apply the same guard at slice entry as at every successor.
                 const auto target = select_native_entry(

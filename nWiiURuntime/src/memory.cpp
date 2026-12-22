@@ -176,6 +176,10 @@ void GuestMemory::init_store(GmemMode mode) {
             arena_ = static_cast<uint8_t*>(base);
             fast_attr_ = arena_;
             fast_bits_ = mode == GmemMode::fast && !trace_env_set();
+            const char* touch = std::getenv("NWIIU_GMEM_READ_TOUCH");
+            read_touch_ = fast_bits_ && touch != nullptr && touch[0] == '1';
+            const char* merge = std::getenv("NWIIU_GMEM_MERGE_PAGES");
+            merge_pages_ = merge != nullptr && merge[0] == '1';
         }
     }
     if (arena_ == nullptr) {
@@ -288,6 +292,17 @@ void GuestMemory::map(uint32_t address, uint32_t size,
                     __atomic_fetch_and(&arena_[pg - 1], static_cast<uint8_t>(~(kSpanRead | kSpanWrite)),
                                        __ATOMIC_RELAXED);
                 }
+            }
+        }
+        // nxguest NWIIU_GMEM_MERGE_PAGES=1: an edge page that adjacent mappings now cover completely with the same
+        // permissions is a full page again (permission cache + fast bits), instead of every access to it taking
+        // the slow path and the mapping search (guest heaps mapped in pieces).
+        if (merge_pages_) {
+            for (const uint64_t pg : {uint64_t{address >> 12}, uint64_t{(end - 1) >> 12}}) {
+                const uint8_t covered = page_covered_bits(static_cast<uint32_t>(pg));
+                if (covered == 0x80) continue;
+                page_perm_[pg].store(covered, std::memory_order_relaxed);
+                if (arena_active() && (arena_[pg] & kTouched) != 0) touch_page(static_cast<uint32_t>(pg));
             }
         }
     }
@@ -484,6 +499,43 @@ bool GuestMemory::visit_bytes<PageWatched>(uint32_t address, uint64_t, uint32_t,
     return arena_ != nullptr && (__atomic_load_n(&arena_[address >> 12], __ATOMIC_RELAXED) & kWatchPage) != 0;
 }
 
+void GuestMemory::read_touch(uint32_t address) const {
+    if (!read_touch_ || arena_ == nullptr) return;
+    const uint32_t page_index = address >> 12;
+    if ((arena_[page_index] & kTouched) != 0) return;
+    const uint8_t perm = page_perm_[page_index].load(std::memory_order_relaxed);
+    if ((perm & 0x80u) != 0 || (perm & 1u) == 0) return;
+    const_cast<GuestMemory*>(this)->touch_page(page_index);
+}
+
+uint8_t GuestMemory::page_covered_bits(uint32_t page_index) const {
+    const uint64_t start = uint64_t{page_index} << 12, stop = start + kPageSize;
+    auto it = std::upper_bound(mappings_.begin(), mappings_.end(), start,
+                               [](uint64_t value, const Mapping& m) { return value < m.address; });
+    if (it == mappings_.begin()) return 0x80;
+    --it;
+    uint64_t cursor = start;
+    int bits = -1;
+    for (; it != mappings_.end() && cursor < stop; ++it) {
+        if (it->address > cursor || uint64_t{it->address} + it->size <= cursor) return 0x80;
+        const int b = (it->permissions.readable ? 1 : 0) | (it->permissions.writable ? 2 : 0) |
+                      (it->permissions.executable ? 4 : 0);
+        if (bits >= 0 && b != bits) return 0x80;
+        bits = b;
+        cursor = uint64_t{it->address} + it->size;
+    }
+    return cursor >= stop && bits >= 0 ? static_cast<uint8_t>(bits) : uint8_t{0x80};
+}
+
+int GuestMemory::miss_class(uint32_t address, uint32_t width, bool write) const {
+    const uint8_t attr = fast_attr_[address >> 12];
+    if ((address & (kPageSize - 1)) + width > kPageSize) return 4;
+    if (arena_ != nullptr && (attr & kTouched) == 0) return 1;
+    if ((attr & (write ? kFastWrite : kFastRead)) == 0) return 2;
+    // 3 (fast page, no span bit) only before the in-page fallback of fast_span_ok; kept for old logs.
+    return 0;
+}
+
 void GuestMemory::touch_page(uint32_t page_index) {
     uint8_t bits = kTouched;
     if (fast_bits_ && (arena_[page_index] & kWatchPage) == 0) {
@@ -567,7 +619,8 @@ GuestMemory::~GuestMemory() {
 
 GuestMemory::GuestMemory(GuestMemory&& other) noexcept
     : fast_attr_(other.fast_attr_), arena_(other.arena_), mode_(other.mode_),
-      fast_bits_(other.fast_bits_), callbacks_(other.callbacks_),
+      fast_bits_(other.fast_bits_), read_touch_(other.read_touch_), merge_pages_(other.merge_pages_),
+      callbacks_(other.callbacks_),
       flat_base_(other.flat_base_),
       mappings_(std::move(other.mappings_)),
       page_table_(std::move(other.page_table_)),
@@ -640,6 +693,7 @@ uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
         return callbacks_.read8(callbacks_.context, address);
     }
     check(address, 1, pc, MemoryAccess::read);
+    read_touch(address);
     const auto* bytes = page(address);
     return bytes == nullptr ? 0 : bytes[0];
 }
@@ -649,6 +703,7 @@ uint16_t GuestMemory::read16_slow(uint32_t address, uint32_t pc) const {
         return callbacks_.read16(callbacks_.context, address);
     }
     check(address, 2, pc, MemoryAccess::read);
+    read_touch(address);
     if ((address & (kPageSize - 1)) + 2 <= kPageSize) {
         const auto* bytes = page(address);
         return bytes == nullptr
@@ -670,6 +725,7 @@ uint32_t GuestMemory::read32_slow(uint32_t address, uint32_t pc) const {
         return callbacks_.read32(callbacks_.context, address);
     }
     check(address, 4, pc, MemoryAccess::read);
+    read_touch(address);
     if ((address & (kPageSize - 1)) + 4 <= kPageSize) {
         const auto* bytes = page(address);
         return bytes == nullptr
@@ -692,6 +748,7 @@ uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
         return callbacks_.read64(callbacks_.context, address);
     }
     check(address, 8, pc, MemoryAccess::read);
+    read_touch(address);
     if ((address & (kPageSize - 1)) + 8 <= kPageSize) {
         const auto* bytes = page(address);
         if (bytes == nullptr) {

@@ -63,6 +63,10 @@ gates      = "raster,formats"
 chain_blocks     = true
 batch_accounting = true
 lean_guard       = true
+# nxguest (12-22): the Switch (NX) export adds fast_guard / indirect_chain / lean_pc (CLI --fast-guard
+# --indirect-chain --lean-pc): Ryujinx ABBA boot 4.1 -> 3.3 ms/Minstr, map 6.1-7.2 -> 5.4-5.8, level equal
+# (pacing). Not set here: they change the Mac output, whose clang build already inlines the hot path.
+# bail_miss stays off (it only pays with the fast arena, which an NRO in Ryujinx never has).
 
 # Runtime environment: NWIIU_PROFILE=yoshi with NWIIU_TITLE_CONFIG=<this file>.
 # The generic rendering gates validated on the other titles (Wind Waker HD set,
@@ -225,3 +229,7 @@ NWIIU_METAL_PARALLEL_STAGES = "0"
 NWIIU_RENDER_THREAD_RING = "256"
 NWIIU_TEX_PRELOAD_THREADS = "1"
 NWIIU_SCAN_SKIP_DRC = "1"
+# nxguest (12-22): with an export built --indirect-chain (blr/bctr chain through the page directory; ret/ctr
+# re-dispatches 0) and a wider slice (fewer budget exits). Proven only together (ABBA nxgA/nxgB).
+NWIIU_INDIRECT_CHAIN = "1"
+NWIIU_SLICE_SLACK = "64"

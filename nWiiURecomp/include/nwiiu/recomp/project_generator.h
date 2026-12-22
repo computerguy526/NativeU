@@ -47,6 +47,30 @@ struct ProjectOptions {
     // --lean-guard (pm19): the chain tails use the one-global lean guard
     // (block_chain.h chain_ok_lean); only with chain_blocks. Off = unchanged.
     bool lean_guard{false};
+    // --fast-guard (nxguest): the chain tails test one per-thread bound,
+    // `instruction_count + n <= cpu.chain_endpoint` (block_chain.h chain_fast);
+    // the executor folds the gate, the executor test and the patch state into
+    // that bound when it starts a native dispatch. Only with chain_blocks;
+    // replaces the lean/full guard. Off = unchanged output.
+    bool fast_guard{false};
+    // --indirect-chain (nxguest): blocks ending in bclr/bcctr look the target
+    // up in the executor's native table (block_chain.h indirect_target) and
+    // tail-call it instead of returning to the dispatcher; at runtime only with
+    // NWIIU_INDIRECT_CHAIN=1. Needs fast_guard. Off = unchanged output.
+    bool indirect_chain{false};
+    // --lean-pc (nxguest, batch accounting only): instructions whose code only
+    // touches registers and guest memory skip their `cpu.pc = literal` store
+    // (the memory call gets the literal); a GuestFault restores cpu.pc from
+    // the fault's pc in the block's handler. Other exceptions are fatal to the
+    // executor (it catches GuestFault only), so their pc is not needed.
+    bool lean_pc{false};
+    // --bail-miss (nxguest, batch accounting only): every D-form load/store
+    // (lwz..sthu, lfs..stfdu; not lmw/stmw) first tests its page inline; a miss
+    // stores the pc and the instructions done, sets cpu.native_bail and returns,
+    // and the executor interprets that instruction. The access itself then folds
+    // to the fast path: blocks without other calls lose their frame and the
+    // register reloads after cold calls.
+    bool bail_miss{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the
