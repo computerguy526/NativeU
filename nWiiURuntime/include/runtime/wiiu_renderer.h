@@ -7930,6 +7930,17 @@ private:
                 std::fprintf(stderr, "STREAM-OUT translate vs=%08X failed: %s\n",
                              state.vertex_shader_address, e.what());
             }
+            // yoshiroll2 diagnostic: NWIIU_STREAM_OUT_DUMP=<dir> writes each translated kernel once
+            if (const char* dir = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_DUMP"); dir != nullptr && k.error.empty()) {
+                try {
+                    std::filesystem::create_directories(dir);
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "so_%08X_%016llx.comp", state.vertex_shader_address,
+                                  static_cast<unsigned long long>(key));
+                    std::ofstream(std::filesystem::path(dir) / name) << k.program.glsl;
+                } catch (const std::exception&) {
+                }
+            }
             it = so_kernels_.emplace(key, std::move(k)).first;
         }
         const StreamOutKernel& k = it->second;
