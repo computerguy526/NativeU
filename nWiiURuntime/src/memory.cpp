@@ -1,4 +1,5 @@
 #include "runtime/memory.h"
+#include "runtime/memory_commit.h"
 #include "runtime/memory_watch.h"
 #include "runtime/env_cache.h"
 
@@ -12,14 +13,20 @@
 
 #include <sys/mman.h>
 
-#if defined(NWIIU_PLATFORM_SWITCH)
-// nxm1: Horizon has no overcommit. The platform layer backs the window range of each guest mapping
-// before it can be touched (platform/switch/src/nx_platform.cpp).
-extern "C" bool nwiiu_platform_commit(void* address, uint64_t size);
-#endif
-
 namespace nwii::runtime {
 namespace {
+// nxmem memory_commit.h: platform hook that backs arena ranges (Horizon). Default: none (Mac, Linux, tests).
+ArenaCommitHooks g_commit_hooks{};
+bool commit_on_touch() {
+    return g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::touch;
+}
+// Backs guest bytes [address, address + size) of the arena at `arena` (attribute table first) or throws.
+void commit_guest(uint8_t* arena, uint64_t address, uint64_t size) {
+    if (size == 0) return;
+    if (!g_commit_hooks.commit(arena + (uint64_t{1} << 20) + address, size)) {
+        throw std::runtime_error("guest memory commit failed (out of memory)");
+    }
+}
 // Separate from the read/write flags. A touched, wholly executable page
 // allows an aligned instruction fetch without a second mapping lookup.
 constexpr uint8_t kFastExecute = 8;
@@ -152,7 +159,11 @@ bool trace_env_set() {
            std::getenv("NWIIU_MATRIX_TRACE") != nullptr;
 }
 constexpr uint64_t kArenaBytes = (uint64_t{1} << 32) + (uint64_t{1} << 20);
+static_assert(kArenaBytes == kArenaReserveBytes, "memory_commit.h kArenaReserveBytes");
 }  // namespace
+
+void set_arena_commit_hooks(const ArenaCommitHooks& hooks) { g_commit_hooks = hooks; }
+const ArenaCommitHooks& arena_commit_hooks() { return g_commit_hooks; }
 
 GmemMode GuestMemory::mode_from_env() {
     const char* v = std::getenv("NWIIU_GMEM_FAST");
@@ -174,6 +185,7 @@ void GuestMemory::init_store(GmemMode mode) {
                             MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (base != MAP_FAILED) {
             arena_ = static_cast<uint8_t*>(base);
+            if (g_commit_hooks.created != nullptr) g_commit_hooks.created(base, kArenaBytes);
             fast_attr_ = arena_;
             fast_bits_ = mode == GmemMode::fast && !trace_env_set();
             const char* touch = std::getenv("NWIIU_GMEM_READ_TOUCH");
@@ -268,12 +280,10 @@ void GuestMemory::map(uint32_t address, uint32_t size,
     }
 
     mappings_.insert(next, Mapping{address, size, permissions});
-#if defined(NWIIU_PLATFORM_SWITCH)
-    if (arena_ != nullptr &&
-        !nwiiu_platform_commit(arena_ + (uint64_t{1} << 20) + address, size)) {
-        throw std::runtime_error("guest memory commit failed (out of memory)");
+    // nxm1/nxmem: policy map backs the whole mapping now (Horizon window); policy touch backs it on first use.
+    if (arena_ != nullptr && g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::map) {
+        commit_guest(arena_, address, size);
     }
-#endif
     if (page_perm_ != nullptr) {
         const uint8_t bits = (permissions.readable ? 1u : 0u) |
                              (permissions.writable ? 2u : 0u) |
@@ -399,6 +409,10 @@ void GuestMemory::check_mapping(uint32_t address, uint32_t width, uint32_t pc,
 void GuestMemory::validate_slow(uint32_t address, uint32_t width, uint32_t pc,
                                 MemoryAccess access) const {
     check(address, width, pc, access);
+    // nxmem: the caller dereferences the arena next; back the bytes first (policy touch).
+    if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
+        commit_guest(arena_, address, width);
+    }
 }
 
 void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
@@ -444,6 +458,10 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
 
         current = std::min(end, mapping_end);
         if (current == end) {
+            // nxmem: the range is valid and the caller dereferences the arena next (policy touch: back it).
+            if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
+                commit_guest(arena_, address, size);
+            }
             return;
         }
         ++mapping;
@@ -537,6 +555,10 @@ int GuestMemory::miss_class(uint32_t address, uint32_t width, bool write) const 
 }
 
 void GuestMemory::touch_page(uint32_t page_index) {
+    // nxmem: a touched page is dereferenced through the arena from now on (fast bits, page()): back it first.
+    if (commit_on_touch() && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0) {
+        commit_guest(arena_, uint64_t{page_index} << 12, kPageSize);
+    }
     uint8_t bits = kTouched;
     if (fast_bits_ && (arena_[page_index] & kWatchPage) == 0) {
         const uint8_t perm = page_perm_[page_index].load(std::memory_order_relaxed);
