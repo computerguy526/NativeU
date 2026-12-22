@@ -219,8 +219,10 @@ std::string Machine::guest_layout() const {
 }
 
 std::optional<std::string> Machine::state_refusal() const {
-    if (host_thread_count_ != 0)
-        return "host-thread scheduler (NWIIU_HOST_THREADS) is not supported";
+    // multicore: the parallel scheduler parks every worker at the run boundary (run_host_threads returns only
+    // then), which is a stop-the-world safe point; refuse only if a worker could still be inside a slice.
+    if (host_thread_count_ != 0 && !host_threads_parked())
+        return "host-thread workers are not parked";
     if (!synchronous_callbacks_.empty())
         return "a synchronous guest callback is running";
     if (zlib_.open_streams() != 0)
