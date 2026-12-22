@@ -165,6 +165,37 @@ NWII_PIN_ALWAYS_INLINE int64_t entry_budget(const runtime::CPUContext& cpu) {
 #endif
 }
 
+// nxcode: --indirect-chain for pinned blocks. The executor's chain directory
+// (block_chain.h indirect_target) holds the pinned bodies when the build is
+// pinned and NWIIU_PINNED_ENTRY=1; g_table_pinned says so (set by the
+// executor whenever it publishes cpu.chain_pages). Same decision as the plain
+// lookup on the pinned budget: a published table (gate, executor, no patch:
+// chain_endpoint != 0), a slot with a block that fits the budget; and no
+// tail at all while the patch bracket is set (budget bit 0), as with the
+// fast guard. `real` = the real context (its pc is current).
+extern bool g_table_pinned;
+NWII_PIN_ALWAYS_INLINE BlockPointer indirect_target(const runtime::CPUContext& real,
+                                                    int64_t budget) {
+#if NWII_CAN_CHAIN
+    const auto* const* directory =
+        static_cast<const ChainSlot* const*>(real.chain_pages);
+    const uint32_t pc = real.pc;
+    if (directory == nullptr || !g_table_pinned || (pc & 3) != 0 || (budget & 1))
+        return nullptr;
+    const ChainSlot* page = directory[pc >> 16];
+    if (page == nullptr) return nullptr;
+    const ChainSlot& slot = page[(pc & 0xFFFFu) >> 2];
+    if (slot.block == nullptr ||
+        budget < static_cast<int64_t>(slot.instruction_count) * 2)
+        return nullptr;
+    return reinterpret_cast<BlockPointer>(slot.block);
+#else
+    (void)real;
+    (void)budget;
+    return nullptr;
+#endif
+}
+
 // chain_ok_lean on the pinned budget (already reduced by the finished block).
 NWII_PIN_ALWAYS_INLINE bool chain_ok(int64_t budget, uint32_t target,
                                      uint32_t instructions) {

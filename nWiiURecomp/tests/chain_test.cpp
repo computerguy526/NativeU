@@ -369,9 +369,10 @@ void test_generator_output() {
                           chained.find("    cpu.instruction_count += ") == std::string::npos &&
                           count_of(chained, "    cpu.account(") == 10,
                       "pinned bodies use the view helpers and the pinned count");
-        test::require(chained.find("&recomp_02000024);") != std::string::npos &&
-                          chained.find("&recomp_02000024_p);") == std::string::npos,
-                      "blocks are registered with their standard entry");
+        test::require(chained.find("&recomp_02000024, &recomp_02000024_p);") !=
+                          std::string::npos,
+                      "blocks are registered with their standard entry and "
+                      "their pinned body");
         test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) ==
                           generate_fault_fixture(),
                       "fault fixture matches the generator output");
@@ -528,8 +529,13 @@ struct Mode {
     int native_chain;
     bool block_chain;
     bool indirect{false};  // nxguest NWIIU_INDIRECT_CHAIN
+    bool pinned_entry = false;  // pinregs NWIIU_PINNED_ENTRY
 };
+#if NWIIU_CHAIN_PINNED
+constexpr std::array<Mode, 15> kModes{{
+#else
 constexpr std::array<Mode, 11> kModes{{
+#endif
     {"interpreter", false, 0, false},
     {"plain", true, 0, false},
     {"lean", true, 1, false},
@@ -541,6 +547,14 @@ constexpr std::array<Mode, 11> kModes{{
     {"direct+chain+indirect", true, 2, true, true},
     {"lean+chain+indirect(no direct)", true, 1, true, true},
     {"direct+indirect(no chain flag)", true, 2, false, true},
+#if NWIIU_CHAIN_PINNED
+    // The executor calls the pinned bodies itself instead of the entries.
+    {"direct+pinned entry", true, 2, false, false, true},
+    {"direct+chain+pinned entry", true, 2, true, false, true},
+    {"lean+chain+pinned entry", true, 1, true, false, true},
+    // nxcode: pinned bodies in the indirect table (pin::indirect_target).
+    {"direct+chain+indirect+pinned entry", true, 2, true, true, true},
+#endif
 }};
 
 struct Boundary {
@@ -587,6 +601,7 @@ Outcome run(const Mode& mode, Scenario scenario, uint64_t quantum,
     Executor executor(image);
     executor.set_native_chain(mode.native_chain);
     executor.set_indirect_chain(mode.indirect);
+    executor.set_pinned_entry(mode.pinned_entry);
     nwii::runtime::set_block_chain(mode.block_chain);
     if (mode.natives) {
         register_recompiled_blocks_0000(executor);

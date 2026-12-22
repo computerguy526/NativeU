@@ -16,6 +16,7 @@
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
+#include "runtime/pinned_args.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -164,6 +165,21 @@ void set_lean_import_override(int mode) {
     g_lean_import_override.store(mode, std::memory_order_relaxed);
 }
 
+namespace {
+// pinregs NWIIU_PINNED_ENTRY: pin::enter inlined into the dispatch loops. The
+// loop function saves the host registers once; a dispatch is then the argument
+// loads and an indirect call.
+inline void call_pinned(NativeThunk block, CPUContext& cpu,
+                        GuestMemory& memory) {
+    pin::g_memory.store(&memory, std::memory_order_relaxed);
+    uint8_t* const attr = memory.pinned_attr();
+    reinterpret_cast<pin::BlockPointer>(block)(
+        cpu, attr, attr + GuestMemory::kPinnedAttrBytes,
+        pin::entry_budget(cpu), pin::load_gpr(cpu, 0), pin::load_gpr(cpu, 1),
+        pin::load_gpr(cpu, 2), pin::load_gpr(cpu, 3), pin::load_gpr(cpu, 4));
+}
+} // namespace
+
 Executor::Executor(ExecutionImage& image)
     : image_(image), native_pages_(0x10000), chain_directory_(0x10000, nullptr) {
     if (const char* indirect = std::getenv("NWIIU_INDIRECT_CHAIN");
@@ -183,6 +199,29 @@ Executor::Executor(ExecutionImage& image)
         const long value = std::strtol(slack, nullptr, 10);
         slice_slack_ = value < 0 ? 0 : (value > 1024 ? 1024 : static_cast<uint32_t>(value));
     }
+    if (const char* word = std::getenv("NWIIU_PINNED_ENTRY");
+        word != nullptr && word[0] == '1' && word[1] == '\0') {
+        pinned_entry_ = true;
+    }
+}
+
+void Executor::register_native_pinned(uint32_t address,
+                                      uint64_t instruction_count,
+                                      NativeThunk thunk, NativeThunk block,
+                                      PinnedBlock pinned) {
+    if (!pinned_entry_ || pinned == nullptr || block == nullptr) {
+        register_native(address, instruction_count, thunk, block);
+        return;
+    }
+    if (plain_blocks_) {
+        throw std::logic_error(
+            "NWIIU_PINNED_ENTRY: plain and pinned blocks in one module");
+    }
+    pinned_blocks_ = false;  // the plain overload refuses mixing
+    register_native(address, instruction_count, thunk,
+                    reinterpret_cast<NativeThunk>(pinned));
+    plain_blocks_ = false;
+    pinned_blocks_ = true;
 }
 
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
@@ -190,6 +229,10 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
     if (instruction_count == 0) {
         throw std::invalid_argument(
             "native thunk instruction count must be positive");
+    }
+    if (block != nullptr && pinned_blocks_) {
+        throw std::logic_error(
+            "NWIIU_PINNED_ENTRY: plain and pinned blocks in one module");
     }
     if (image_.imports.contains(address) ||
         patched_addresses_.contains(address)) {
@@ -200,6 +243,7 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
             address, RegisteredNative{instruction_count, thunk, nullptr});
         return;
     }
+    if (block != nullptr) plain_blocks_ = true;
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
@@ -1373,6 +1417,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                              uint64_t& dispatches) {
     const PatchBypass& bypass = t_patch_bypass;
     const bool direct = native_chain_ >= 2;
+    const bool pinned_direct = pinned_blocks_;
     GuestMemory& memory = image_.memory;
     // pm19 NWIIU_LEAN_IMPORT: an import call is handled in this loop with the
     // same steps, in the same order, as the full run_slice iteration makes for
@@ -1474,7 +1519,10 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         const auto target = select_native_entry(
             direct && !trace_enabled_, pc, next.instruction_count, next.block,
             native_patch_overlap, [&] { return next.thunk; });
-        target(cpu, memory);
+        if (pinned_direct && target == next.block)
+            call_pinned(target, cpu, memory);
+        else
+            target(cpu, memory);
         if (cpu.pc == pc && cpu.instruction_count == count) {
             return;
         }
@@ -1806,6 +1854,9 @@ ExecutionSlice Executor::run_slice(
                                       !trace_enabled_ && cpu.chain_endpoint != 0
                                   ? static_cast<const void*>(chain_directory_.data())
                                   : nullptr;
+            // nxcode: the directory holds pinned bodies exactly when this
+            // executor registered them (NWIIU_PINNED_ENTRY=1, pinned build).
+            pin::g_table_pinned = pinned_blocks_;
             try {
                 // Apply the same guard at slice entry as at every successor.
                 const auto target = select_native_entry(
@@ -1814,7 +1865,10 @@ ExecutionSlice Executor::run_slice(
                         !(cpu.pc & 3) && t_patch_bypass.cpu == nullptr,
                     cpu.pc, native->instruction_count, native->block,
                     native_patch_overlap, [&] { return native->thunk; });
-                target(cpu, image_.memory);
+                if (pinned_blocks_ && target == native->block)
+                    call_pinned(target, cpu, image_.memory);
+                else
+                    target(cpu, image_.memory);
                 if (lean) {
                     lean_dispatch(cpu, absolute_instruction_endpoint,
                                   counts.dispatches);
