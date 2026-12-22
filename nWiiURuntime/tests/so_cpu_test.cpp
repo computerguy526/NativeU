@@ -86,7 +86,7 @@ struct Ref {
         if (s.rfind("uintBitsToFloat(floatBitsToUint(", 0) == 0 || s.rfind("intBitsToFloat(floatBitsToInt(", 0) == 0) {
             const bool sar = s[0] == 'i';
             const std::string inner = s.substr(sar ? 15 : 16, s.size() - (sar ? 16 : 17));
-            for (const char* sep : {" * ", " >> ", " << "}) {
+            for (const char* sep : {" * ", " + ", " >> ", " << "}) {
                 const auto parts = split_top(inner, sep);
                 if (parts.size() != 2) continue;
                 const std::string l = parts[0], r = parts[1];
@@ -94,10 +94,11 @@ struct Ref {
                 const size_t rb = r.find("floatBitsToUint(") + 16;
                 const std::string rr = r.substr(rb, r.find(')', rb) == std::string::npos ? 0 : std::string::npos);
                 uint32_t b = 0;
-                if (std::string(sep) == " * ") b = atom(e, r.substr(16, r.size() - 17));
+                if (std::string(sep) == " * " || std::string(sep) == " + ") b = atom(e, r.substr(16, r.size() - 17));
                 else b = atom(e, r.substr(rb, r.size() - rb - 8)) & 31u;  // "(floatBitsToUint(X) & 31u)"
                 (void)rr;
                 if (std::string(sep) == " * ") return a * b;
+                if (std::string(sep) == " + ") return a + b;
                 if (std::string(sep) == " << ") return a << b;
                 return sar ? static_cast<uint32_t>(static_cast<int32_t>(a) >> b) : a >> b;
             }
@@ -445,14 +446,22 @@ void test_cnd_and_int() {
         "  float m1 = uintBitsToFloat(floatBitsToUint(R[1].y) >> (floatBitsToUint(uintBitsToFloat(4u)) & 31u));\n"
         "  float m2 = uintBitsToFloat(floatBitsToUint(R[1].z) << (floatBitsToUint(R[1].w) & 31u));\n"
         "  float m3 = intBitsToFloat(floatBitsToInt(R[1].w) >> (floatBitsToUint(uintBitsToFloat(35u)) & 31u));\n"
+        // lock60: ADD_INT forms of the 3 kernels still on the GPU (3535C084 x2, 3535BF20)
+        "  float q0 = uintBitsToFloat(floatBitsToUint(0.0) + floatBitsToUint(R[1].y));\n"
+        "  float q1 = uintBitsToFloat(floatBitsToUint(R[1].x) + floatBitsToUint(uintBitsToFloat(1u)));\n"
+        "  float q2 = uintBitsToFloat(floatBitsToUint(R[1].z) + floatBitsToUint(R[1].w));\n"
         "  R[10].x = k0 + k1;\n  R[10].y = k2 + k3 + k4;\n  R[10].z = k5 + k6;\n"
-        "  R[11].x = m0;\n  R[11].y = m1;\n  R[11].z = m2;\n  R[11].w = m3;\n";
+        "  R[11].x = m0;\n  R[11].y = m1;\n  R[11].z = m2;\n  R[11].w = m3;\n"
+        "  R[12].x = q0;\n  R[12].y = q1;\n  R[12].z = q2;\n";
     const auto glsl = with_stores(kernel(body, 1), kStoreXYZ +
                                       "  soOut[soBase0 + 3u] = floatBitsToUint(R[11].x);\n"
                                       "  soOut[soBase0 + 4u] = floatBitsToUint(R[11].y);\n"
                                       "  soOut[soBase0 + 5u] = floatBitsToUint(R[11].z);\n"
-                                      "  soOut[soBase0 + 6u] = floatBitsToUint(R[11].w);\n");
-    for (uint32_t n : {7u, 64u, 130u}) check(glsl, make(n, 1, 1028, {7, 0, 0, 0}, 300 + n), "cnd / int ops");
+                                      "  soOut[soBase0 + 6u] = floatBitsToUint(R[11].w);\n"
+                                      "  soOut[soBase0 + 7u] = floatBitsToUint(R[12].x);\n"
+                                      "  soOut[soBase0 + 8u] = floatBitsToUint(R[12].y);\n"
+                                      "  soOut[soBase0 + 9u] = floatBitsToUint(R[12].z);\n");
+    for (uint32_t n : {7u, 64u, 130u}) check(glsl, make(n, 1, 1028, {10, 0, 0, 0}, 300 + n), "cnd / int ops");
 }
 
 void test_plain_mul_mode() {
@@ -478,7 +487,6 @@ void test_rejects() {
     rej("  float t0 = 2.0 * (R[1].x * R[2].x + R[1].y);\n", "output modifier");
     rej("  float t0 = clamp(R[1].x, 0.0, 1.0);\n", "clamp");
     rej("  float t0 = (R[1].x < 0.0 ? R[2].x : R[2].y);\n", "unknown comparison");
-    rej("  float t0 = uintBitsToFloat(floatBitsToUint(R[1].x) + floatBitsToUint(R[2].x));\n", "integer add");
     rej("  float t0 = R[1].x - R[2].x;\n", "subtraction");
     rej("  float t0 = 1.0e5 + R[1].x;\n", "exponent literal");
     rej("  float t0 = 0.1 + R[1].x;\n", "inexact literal");

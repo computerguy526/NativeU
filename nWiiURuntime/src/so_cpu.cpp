@@ -45,6 +45,7 @@ uint32_t eval(Op op, uint32_t a, uint32_t b, uint32_t c = 0) {
     if (is_cnd(op)) return op_cnd(op, a, b, c);
     switch (op) {
     case Op::IMul: return a * b;
+    case Op::IAdd: return a + b;
     case Op::Shl: return a << (b & 31u);
     case Op::Shr: return a >> (b & 31u);
     case Op::Sar: return static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u));
@@ -309,12 +310,13 @@ std::optional<Val> Compiler::atom(Cursor& c) {
         if (!a || !c.eat(")")) return std::nullopt;
         Op op;
         if (c.eat(" * floatBitsToUint(")) op = Op::IMul;
+        else if (c.eat(" + floatBitsToUint(")) op = Op::IAdd;
         else if (c.eat(" >> (floatBitsToUint(")) op = Op::Shr;
         else if (c.eat(" << (floatBitsToUint(")) op = Op::Shl;
         else return std::nullopt;
         auto b = atom(c);
         if (!b) return std::nullopt;
-        if (op == Op::IMul ? !c.eat("))") : !c.eat(") & 31u))")) return std::nullopt;
+        if (op == Op::IMul || op == Op::IAdd ? !c.eat("))") : !c.eat(") & 31u))")) return std::nullopt;
         return apply(op, *a, *b);
     }
     if (c.eat("intBitsToFloat(floatBitsToInt(")) {

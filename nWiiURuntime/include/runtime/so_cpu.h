@@ -33,6 +33,7 @@ inline int parse_mode(const char* v) {
 enum class Op : uint8_t {
     Load, Vid, Add, Mul, Mul0, Neg, Abs,
     IMul, Shl, Shr, Sar,             // MULLO_UINT, LSHL, LSHR, ASHR (bit patterns)
+    IAdd,                            // ADD_INT (bit patterns, wraps) - lock60; appended: enum values above unchanged
     CndE, CndGt, CndGe,              // (a == / > / >= 0.0 ? b : c)
     CndEi, CndGti, CndGei,           // (floatBitsToInt(a) == / > / >= 0 ? b : c)
 };
