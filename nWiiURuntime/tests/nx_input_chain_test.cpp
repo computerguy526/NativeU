@@ -70,7 +70,7 @@ void fake_hid_case() {
     test::require(f.parse("") == 0 && f.parse(nullptr) == 0, "empty value");
     // route segments: the second segment starts on the first matching file open after the first started
     nx::FakeHidRoute r;
-    test::require(r.parse("A:0:1000:100;@WORLDMAP_000|UP:500:0:200;@drawenv/|RIGHT:0:0:1000") == 3 && r.segs == 3 &&
+    test::require(r.parse("A:0:1000:100;@WORLDMAP_000|UP:500:0:200;@drawenv/map0|RIGHT:0:0:1000") == 3 && r.segs == 3 &&
                       r.rejected == 0, "three segments");
     test::require(r.buttons_at(10000) == nx::hid_bit::A, "segment 0 from the first poll");
     test::require(!r.on_file("vol/content/data/drawenv/map008.txt", 10100), "segment 2 cannot skip segment 1");
