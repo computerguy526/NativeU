@@ -42,6 +42,7 @@ struct NxPadActivity {
     uint64_t first_buttons{0};
     int32_t first_lx{0}, first_ly{0};
     uint32_t first_style{0};
+    uint64_t fake_samples{0};  // nxinput: samples with NWIIU_NX_FAKE_HID bits (0 on a real play run)
 };
 NxPadActivity nx_sdl_pad_activity();
 

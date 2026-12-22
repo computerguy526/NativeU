@@ -1,6 +1,7 @@
 // nxm2: SDL3 core subset for NativeU on Horizon: init, one fixed 1280x720 "window", properties, hints, errors,
 // time. Gamepad = libnx HID (nxm3, below); events and audio are inert here (audout comes later).
 #include "nx/audio_ring.h"
+#include "nx/fake_hid.h"
 #include "nx/hid_map.h"
 #include "runtime/thread_role.h"
 #include "nx/nx_platform.h"
@@ -313,6 +314,8 @@ nwii::nx::SdlPadState g_pad_state;
 std::mutex g_pad_mutex;  // SDL_UpdateGamepads is called from the render and the fast pad threads
 
 nwii::nx::PadActivity g_pad_activity;      // under g_pad_mutex
+nwii::nx::FakeHid g_fake_hid;              // nxinput: NWIIU_NX_FAKE_HID (test only)
+uint64_t g_fake_t0_ms = 0, g_fake_samples = 0;  // under g_pad_mutex
 nwii::nx::HidPad g_pad_first;              // the first sample with input (for the boot log)
 uint32_t g_pad_first_style = 0, g_pad_first_handheld = 0;
 
@@ -367,6 +370,22 @@ void SDL_UpdateGamepads(void) {
     in.buttons = padGetButtons(&g_pad);
     const HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
     in.lx = l.x; in.ly = l.y; in.rx = r.x; in.ry = r.y;
+    // nxinput: NWIIU_NX_FAKE_HID (test only, nx/fake_hid.h) ORs scripted HID bits in here, below SDL, so Ryujinx
+    // (no pad) exercises the same path a physical pad takes.
+    static const bool fake_on = [] {
+        const char* v = std::getenv("NWIIU_NX_FAKE_HID");
+        if (v == nullptr || *v == '\0') return false;
+        g_fake_hid.parse(v);
+        std::fprintf(stderr, "NX-FAKE-HID presses=%d rejected=%d value=%s\n", g_fake_hid.count, g_fake_hid.rejected, v);
+        return g_fake_hid.count > 0;
+    }();
+    if (fake_on) {
+        const uint64_t now = armTicksToNs(armGetSystemTick()) / 1000000ull;
+        if (g_fake_t0_ms == 0) g_fake_t0_ms = now == 0 ? 1 : now;
+        const uint64_t fake = g_fake_hid.buttons_at(now - g_fake_t0_ms);
+        if (fake != 0) ++g_fake_samples;
+        in.buttons |= fake;
+    }
     g_pad_state = nwii::nx::map_hid_to_sdl(in);
     if (g_pad_activity.step(in)) {
         g_pad_first = in;
@@ -428,5 +447,6 @@ NxPadActivity nx_sdl_pad_activity() {
     a.first_lx = g_pad_first.lx; a.first_ly = g_pad_first.ly;
     a.first_style = g_pad_first_style;
     a.first_handheld = g_pad_first_handheld != 0;
+    a.fake_samples = g_fake_samples;
     return a;
 }
