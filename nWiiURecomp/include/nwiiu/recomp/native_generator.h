@@ -38,6 +38,10 @@ struct NativeBlockOptions {
     bool indirect_chain{false};
     bool lean_pc{false};  // nxguest --lean-pc (project_generator.h)
     bool bail_miss{false};  // nxguest --bail-miss (project_generator.h)
+    // Recompiler option --hot-order (hotcold): block starts a profile saw
+    // running; their functions carry NWII_HOT_BLOCK (runtime/hot_layout.h).
+    // Empty = unchanged output.
+    std::set<uint32_t> hot_blocks;
     std::set<uint32_t> leaf_targets;
     // Only supply decoded, unrelocated blocks without hooks/imports/overrides.
     // Supplied targets still have to match the decoded CFG and chain_targets.

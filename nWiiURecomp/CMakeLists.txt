@@ -94,6 +94,32 @@ target_compile_definitions(chain_fast_test PRIVATE
 target_compile_options(chain_fast_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME chain_fast_test COMMAND chain_fast_test)
+# hotcold NWII_HOT_LAYOUT: the lean chained parity suite (fault at every
+# instruction index included) and the per-instruction suite, compiled with the
+# one-test accessors and the cold miss calls. Results must not change.
+add_executable(chain_lean_hot_layout_test tests/chain_test.cpp
+    tests/generated/chain_project_lean_fixture.cpp
+    tests/generated/batch_fault_fixture.cpp)
+target_link_libraries(chain_lean_hot_layout_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_lean_hot_layout_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_lean_hot_layout_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWII_HOT_LAYOUT=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_lean_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/batch_fault_fixture.cpp")
+target_compile_options(chain_lean_hot_layout_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_lean_hot_layout_test COMMAND chain_lean_hot_layout_test)
+add_executable(native_hot_layout_test tests/native_test.cpp tests/generated/native_fixture.cpp)
+target_link_libraries(native_hot_layout_test PRIVATE nwiiu_recomp)
+target_include_directories(native_hot_layout_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(native_hot_layout_test PRIVATE
+    NWII_HOT_LAYOUT=1
+    NWIIU_NATIVE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/native_fixture.cpp")
+target_compile_options(native_hot_layout_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME native_hot_layout_test COMMAND native_hot_layout_test)
 
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)

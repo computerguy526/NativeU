@@ -63,7 +63,18 @@ void test_periodic_write_waits_for_the_clock() {
 }
 }  // namespace
 
+// hotcold NWIIU_EXEC_PROFILE_BLOCKS: value parsing (the env gate itself is
+// process-cached; block_chain_test covers that it turns the chained tails off).
+void test_per_block_value() {
+    using nwii::runtime::execprofile::per_block_value;
+    test::require(!per_block_value(nullptr) && !per_block_value("") && !per_block_value("0"),
+                  "unset, empty and 0 leave the per-block mode off");
+    test::require(per_block_value("1") && per_block_value("yes") && per_block_value("00"),
+                  "any other value turns the per-block mode on");
+}
+
 int main() {
+    test_per_block_value();
     test_counts_and_entries();
     test_write_format();
     test_periodic_write_waits_for_the_clock();
