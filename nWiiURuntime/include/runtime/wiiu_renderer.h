@@ -5292,7 +5292,7 @@ private:
         }
         const auto fallback = [&](std::string_view reason,
                                   uint32_t input_buffer = UINT32_MAX) {
-            if (so_gpu_draw_) { so_gpu_draw_ = false; so_flush(sobatch::Read); }  // yoshidraw2
+            if (so_gpu_draw_) { so_gpu_draw_ = false; ++so_stats_.read_sites[2]; so_flush(sobatch::Read); }  // yoshidraw2
             // stage 2d: the software path reads whole buffers; this pair's
             // later draws are copied as stage 2c
             if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_mark_full(state);
@@ -5474,6 +5474,7 @@ private:
         }
         if (so_gpu_draw_ && !range_mode) {  // yoshidraw2: gathers need the index range
             so_gpu_draw_ = false;
+            ++so_stats_.read_sites[3];
             so_flush(sobatch::Read);
         }
         bool so_gpu_served = false;
@@ -5605,6 +5606,7 @@ private:
                 }
                 if (serve != sobatch::ServeNotPending) {
                     so_gpu_draw_ = false;
+                    ++so_stats_.read_sites[4];
                     so_flush(sobatch::Read);  // the rest of this draw reads memory
                 }
             }
@@ -7998,10 +8000,13 @@ private:
                 const auto& ub = state.vertex_uniform_blocks[block];
                 return ub.valid && so_batch_.overlaps(ub.address, ub.size);
             };
+            const bool dep_attr = dep;
             for (const auto& ref : k.program.uniform_blocks) dep = dep || block_dep(ref.block);
             for (const uint32_t fb : k.program.fetch_blocks) dep = dep || block_dep(fb);
             if (dep) {
                 if (hoisting) return false;
+                ++so_stats_.read_sites[0];
+                ++so_stats_.read_sites[dep_attr ? 6 : 7];
                 so_flush(sobatch::Read);
             }
         }
@@ -8276,6 +8281,10 @@ private:
             reasons += " flushed_by";
             for (uint32_t i = 0; i < 8; ++i)
                 reasons += std::string(" ") + kCls[i] + "=" + std::to_string(so_stats_.read_classes[i]);
+            static const char* const kSite[8] = {"kdep", "draw", "fallback", "norange", "plan", "soft", "kdep_attr", "kdep_block"};
+            reasons += " read_at";
+            for (uint32_t i = 0; i < 8; ++i)
+                reasons += std::string(" ") + kSite[i] + "=" + std::to_string(so_stats_.read_sites[i]);
             for (uint32_t i = 0; i < sobatch::kServes; ++i)
                 reasons += std::string(" in_") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.serves[i]);
             if (gpu_) {
@@ -8322,6 +8331,7 @@ private:
                     so_stats_.read_classes[6] += state.last_draw.instances > 1;
                     so_stats_.read_classes[7] += state.stream_out.draw_mask != 0;
                 }
+                ++so_stats_.read_sites[1];
                 so_flush(sobatch::Read);
             }
         }
@@ -8375,7 +8385,7 @@ private:
             return;
         }
         // yoshidraw2: the software path reads guest memory
-        if (so_gpu_draw_) { so_gpu_draw_ = false; so_flush(sobatch::Read); }
+        if (so_gpu_draw_) { so_gpu_draw_ = false; ++so_stats_.read_sites[5]; so_flush(sobatch::Read); }
         const auto& attribute = state.attribute_buffers[0];
         if (!drawprep::software_triangle_candidate(
                 attribute.valid, attribute.stride, state.last_draw.mode,

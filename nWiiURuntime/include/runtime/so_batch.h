@@ -316,6 +316,7 @@ struct Stats {
     std::array<uint64_t, kServes> serves{};  // yoshidraw2 NWIIU_SO_GPU per-input outcomes
     uint64_t served_draws{};
     std::array<uint64_t, 8> read_classes{};  // per pending_classes bit; [6] instanced, [7] stream-out draw
+    std::array<uint64_t, 8> read_sites{};  // yoshidraw2: Read flushes by site (kernel-dep, draw, fallback, not-range, plan, software, kdep via attribute, kdep via block)
 };
 
 }  // namespace nwii::runtime::sobatch
