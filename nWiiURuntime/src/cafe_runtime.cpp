@@ -2010,6 +2010,60 @@ bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
     return true;
 }
 
+// nxbest3 silent AX (NWIIU_AX_SILENT / NWIIU_MUTE): the position side effects of decode_audio_sample and
+// advance_audio_voice without sample reads, so offsets, loop counts and playing flags move exactly as in the mix.
+void CafeRuntime::skip_audio_header(AxVoice& voice) {
+    if (voice.sample_data != 0 && voice.format == 0 && (voice.current_offset & 0xF) < 2) voice.current_offset += 2;
+}
+
+bool CafeRuntime::advance_audio_voice_silent(AxVoice& voice) {
+    skip_audio_header(voice);
+    if (voice.current_offset == ax_relative_offset(voice.end_data, voice.end_offset, voice.sample_data, voice.format)) {
+        ++voice.loop_count;
+        if (!voice.looping) {
+            voice.playing = false;
+            return false;
+        }
+        voice.current_offset = voice.loop_offset;
+        voice.sample_data = voice.loop_data;
+        voice.pred_scale = voice.loop_pred_scale;
+        if (!voice.streaming) voice.previous = voice.loop_previous;
+        return true;
+    }
+    ++voice.current_offset;
+    if (voice.format == 0 && (voice.current_offset & 0xF) < 2) voice.current_offset += 2;
+    return true;
+}
+
+void CafeRuntime::advance_audio_frame_silent() {
+    ++audio_silent_frames_;
+    for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
+        auto& voice = ax_voices_[index];
+        if (!voice.acquired || !voice.playing) continue;
+        uint32_t steps = 0;
+        for (uint32_t sample_index = 0; sample_index < audio_renderer_samples_ && voice.playing; ++sample_index) {
+            skip_audio_header(voice);  // decode_audio_sample's side effect
+            ++steps;
+            voice.fraction += voice.ratio;
+            while (voice.fraction >= 0x10000 && voice.playing) {
+                voice.fraction -= 0x10000;
+                advance_audio_voice_silent(voice);
+            }
+        }
+        // the per-sample volume ramp in closed form (a constant delta clamps the same way)
+        voice.volume = static_cast<uint16_t>(std::clamp<int64_t>(
+            static_cast<int64_t>(voice.volume) + static_cast<int64_t>(voice.volume_delta) * steps, 0, UINT16_MAX));
+        const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
+        image_.memory.write32(address + 4, voice.playing, 0);
+        image_.memory.write32(address + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
+    }
+}
+
+bool CafeRuntime::audio_silent_from_env(const char* ax_silent, const char* mute) {
+    if (ax_silent != nullptr && ax_silent[0] != '\0') return ax_silent[0] == '1';
+    return mute != nullptr && mute[0] == '1';
+}
+
 void CafeRuntime::mix_audio_frame() {
     if (audio_capture_) audio_capture_->begin();
     // Slot (TV / DRC0 / DRC1), bus (main / Aux A/B/C), channel, sample.
@@ -2217,6 +2271,10 @@ bool CafeRuntime::audio_callback_current(AudioCallbackStage stage, uint32_t data
 void CafeRuntime::begin_audio_callback(AudioCallbackStage stage, uint32_t data) {
     if (stage == AudioCallbackStage::begin) {
         aux_processed_ = {};
+        if (audio_silent_) {
+            advance_audio_frame_silent();
+            return;
+        }
         mix_audio_frame();
     }
     if (stage == AudioCallbackStage::final) {
@@ -2252,12 +2310,17 @@ void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
     if (data == kAxFinalMixData[0]) {
         aux_processed_ = {};
+        if (audio_silent_) {
+            advance_audio_frame_silent();
+            return;
+        }
         mix_audio_frame();
         finish_audio_device(0);
     }
 }
 
 void CafeRuntime::capture_audio_frame(uint32_t data) {
+    if (audio_silent_) return;
     size_t device = 0;
     while (device < kAxFinalMixData.size() &&
            kAxFinalMixData[device] != data) {
@@ -2391,6 +2454,7 @@ void CafeRuntime::queue_audio_samples(uint32_t samples) {
             machine_->queue_callback(callback, 0, true);
         }
         machine_->queue_audio_callback(0, {}, AudioCallbackStage::begin);
+        if (audio_silent_) continue;  // nxbest3: no aux / final-mix callbacks (their only product is sound)
         if (audio_aux_enabled_) {
         for (const auto& [key, callback] : aux_callbacks_) {
             const auto [device, id, bus] = key;

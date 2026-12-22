@@ -245,6 +245,18 @@ public:
                 },
                 &audio_meter_);
         }
+        {
+            // nxbest3 NWIIU_AX_SILENT=1: AX voices advance, nothing is mixed (see CafeRuntime::set_audio_silent).
+            // On the Switch NWIIU_MUTE=1 implies it (NWIIU_AX_SILENT=0 overrides); elsewhere only the explicit word.
+#if defined(NWIIU_PLATFORM_SWITCH)
+            const char* mute_word = NWII_CACHED_GETENV("NWIIU_MUTE");
+#else
+            const char* mute_word = nullptr;
+#endif
+            const bool silent = CafeRuntime::audio_silent_from_env(NWII_CACHED_GETENV("NWIIU_AX_SILENT"), mute_word);
+            cafe_.set_audio_silent(silent);
+            if (silent) std::fprintf(stderr, "AX-SILENT on: voices advance, no mix/aux/final-mix/capture\n");
+        }
         if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;

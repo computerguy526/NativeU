@@ -40,6 +40,14 @@ public:
     bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
     void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }
     void set_audio_aux_enabled(bool enabled) { audio_aux_enabled_ = enabled; }
+    // nxbest3 NWIIU_AX_SILENT (default = NWIIU_MUTE): nobody hears the AX output, so per AX frame only the
+    // guest frame callbacks run and the voices advance (offset / playing / loop state the guest reads, exactly as
+    // the mix would move them); no sample decode, bus mix, aux/final-mix callbacks, final-mix upsample or host
+    // capture. pop_audio_frame() then never returns a frame.
+    void set_audio_silent(bool silent) { audio_silent_ = silent; }
+    bool audio_silent() const { return audio_silent_; }
+    static bool audio_silent_from_env(const char* ax_silent, const char* mute);
+    uint64_t audio_silent_frames() const { return audio_silent_frames_; }
     void reset_audio_host_clock() { audio_host_ns_ = audio_host_fraction_ = 0; }
     static constexpr size_t kAudioFrameSamples = 144 * 2;
     void capture_audio_frame(uint32_t data);
@@ -121,6 +129,9 @@ private:
     void trace_audio_voice(const char* operation, const CPUContext& cpu, const AxVoice& voice);
     int16_t decode_audio_sample(AxVoice& voice);
     bool advance_audio_voice(AxVoice& voice);
+    void skip_audio_header(AxVoice& voice);
+    bool advance_audio_voice_silent(AxVoice& voice);
+    void advance_audio_frame_silent();
     void mix_audio_frame();
     void finish_audio_device(size_t device);
     void queue_audio_samples(uint32_t samples);
@@ -144,6 +155,8 @@ private:
     uint64_t audio_host_fraction_{};
     bool audio_aux_enabled_{true};
     bool audio_bulk_{};
+    bool audio_silent_{};
+    uint64_t audio_silent_frames_{};
     std::atomic<bool> audio_profile_{};
     std::shared_ptr<AxCapture> audio_capture_;
     std::array<AxVoice, 96> ax_voices_{};
