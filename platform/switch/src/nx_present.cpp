@@ -1,5 +1,6 @@
 // nxm1: deko3d presenter (see nx/nx_present.h). Structure after devkitPro's deko3d examples (Zlib).
 #include "nx/nx_present.h"
+#include "nx/nx_platform.h"
 
 #include <deko3d.h>
 #include <switch.h>
@@ -70,6 +71,7 @@ static void build_swapchain(Presenter::Impl& s, bool shared) {
     DkMemBlockMaker block_maker;
     dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kSlots * fb_size, DK_MEMBLOCK_ALIGNMENT));
     block_maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    nwii::nx::boot_markf("present: framebuffer memblock %u KiB ...", align_up(kSlots * fb_size, DK_MEMBLOCK_ALIGNMENT) >> 10);
     s.framebuffer_block = dkMemBlockCreate(&block_maker);
     const DkImage* images[kSlots];
     for (unsigned i = 0; i < kSlots; ++i) {
@@ -78,7 +80,9 @@ static void build_swapchain(Presenter::Impl& s, bool shared) {
     }
     DkSwapchainMaker swapchain_maker;
     dkSwapchainMakerDefaults(&swapchain_maker, s.device, nwindowGetDefault(), images, kSlots);
+    nwii::nx::boot_mark("present: dkSwapchainCreate (nwindow default) ...");
     s.swapchain = dkSwapchainCreate(&swapchain_maker);
+    nwii::nx::boot_mark("present: swapchain created");
 
     constexpr uint32_t kCmdBytes = 64 * 1024;
     dkMemBlockMakerDefaults(&block_maker, s.device, kCmdBytes);

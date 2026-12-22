@@ -16,6 +16,7 @@
 #include "nx/bench.h"
 #include "runtime/exec_counters.h"
 #include "nx/nx_platform.h"
+#include "nx/boot_log.h"
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
 #include "runtime/thread_role.h"
@@ -207,11 +208,16 @@ void run_title(void*) {
         const uint64_t exit_swap = std::getenv("NWIIU_EXIT_SWAP") ? std::strtoull(std::getenv("NWIIU_EXIT_SWAP"), nullptr, 10) : 0;
 
         nx::log("nxm1: loading %s", options.input.c_str());
+        nx::boot_mark("title: thread up; loading rpx (SD read)");
         auto rpx = nwiiu::analyzer::load_rpx(options.input, profile_target());
         nx::log("nxm1: rpx loaded; making execution image");
+        nx::boot_mark("title: rpx loaded; making execution image");
         auto image = runtime::make_execution_image(rpx);
+        nx::boot_mark("title: execution image made; creating Machine (guest memory mmap/window)");
         runtime::Machine machine(image, options.title_root, options.save_root, options.shared_font, profile_hooks());
+        nx::boot_mark("title: Machine ready; registering recompiled blocks", true);
         register_recompiled_blocks(machine.executor());
+        nx::boot_mark("title: blocks registered");
         auto m = nx::memory_totals();
         nx::log("nxm1: machine ready, %llu blocks registered path; mem used=%llu/%llu MiB",
                 0ull, static_cast<unsigned long long>(m.used >> 20), static_cast<unsigned long long>(m.total >> 20));
@@ -221,12 +227,14 @@ void run_title(void*) {
         const bool gpu = render_mode == nullptr || std::strcmp(render_mode, "scan") != 0;
         std::unique_ptr<NxRenderer> scan_display;
         std::unique_ptr<runtime::WiiURenderer> gpu_display;
+        nx::boot_markf("title: creating renderer (%s: deko3d device/queue/swapchain/memblocks)", gpu ? "gpu" : "scan");
         if (gpu) {
             gpu_display = std::make_unique<runtime::WiiURenderer>(image, machine.cafe_runtime());
         } else {
             scan_display = std::make_unique<NxRenderer>(machine.cafe_runtime());
         }
         nx::log("nxm2: renderer=%s", gpu ? "gpu (wiiu_renderer + deko3d SDL_GPU shim)" : "scan (M1)");
+        nx::boot_mark("title: renderer created", true);
         // nxm2b: the renderer's built-in GLSL (view/copy helpers, not game shaders) goes through the same offline
         // SPIR-V lookup as Latte stages. Ask for all of them once so a miss is dumped to sdmc:/nxport/glsl on the
         // first run (NWIIU_NX_BUILTINS=1 is a bring-up default; a miss is logged, never fatal).
@@ -276,14 +284,24 @@ void run_title(void*) {
             if (bench_file) { std::fprintf(bench_file, "%s\n", nx::bench::csv_header()); std::fflush(bench_file); }
             nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
         }
+        nx::boot_mark("title: entering main loop (first guest run)");
+        uint64_t boot_loops = 0, boot_last_swap = 0;
         while (appletMainLoop()) {
             const uint64_t tk0 = armGetSystemTick();
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
             const uint64_t tk1 = armGetSystemTick();
+            if (++boot_loops <= 3) nx::boot_markf("loop: guest run %llu returned", static_cast<unsigned long long>(boot_loops));
             executed += stop.instruction_count;
             if (gpu) {
                 if (!gpu_display->pump_events()) break;
                 capture.step();
+            }
+            if (const uint64_t sw = swaps(); sw != boot_last_swap) {
+                // every crossed breadcrumb point, even when several swaps pass in one loop iteration
+                for (uint64_t s = boot_last_swap + 1; s <= sw && s <= boot_last_swap + 1200; ++s)
+                    if (nx::bootlog::swap_due(s)) nx::boot_markf("swap %llu presented (now %llu)", static_cast<unsigned long long>(s),
+                                                                 static_cast<unsigned long long>(sw));
+                boot_last_swap = sw;
             }
             if (bench_file) {
                 bench_t_run += tk1 - tk0;
@@ -393,6 +411,8 @@ void run_title(void*) {
                     last_dump_heap = static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20;
                     nx::alloc_track_dump(8);
                 }
+                nx::boot_markf("beat instr=%llu swaps=%llu", static_cast<unsigned long long>(executed),
+                               static_cast<unsigned long long>(swaps()));
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
                         static_cast<unsigned long long>(executed), static_cast<unsigned long long>(swaps()),
                         static_cast<unsigned long long>(machine.executor().native_dispatch_count()),
@@ -411,19 +431,23 @@ void run_title(void*) {
         g_exit_code = 0;
     } catch (const std::exception& error) {
         nx::log("nxm1: ERROR %s", error.what());
+        nx::boot_markf("title: ERROR %s", error.what());
         g_exit_code = 2;
     }
 }
 }  // namespace
 
 int main(int, char**) {
+    nx::boot_mark("main: entered (static constructors done)");
     mkdir("sdmc:/nxport", 0777);
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
     nx::log_open("sdmc:/nxport/yoshi_log.txt");
+    nx::boot_mark("main: stdout/stderr/log open");
     // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
     if (const char* u = std::getenv("NWIIU_NX_USBLOG"); u != nullptr && u[0] == '1') {
         nx::log("nxperf: usb log channel %s", nx::log_usb_start() ? "started" : "FAILED (usbComms)");
+        nx::boot_mark("main: usb log channel step done");
     }
     // nxperf: launched by `nxlink -s <nro>` (hbmenu netloader): stdout/stderr go to the laptop over Wi-Fi and every
     // log line is echoed there; the log file on the SD card is written either way.
@@ -442,7 +466,9 @@ int main(int, char**) {
             env, static_cast<unsigned long long>(m.total >> 20), static_cast<unsigned long long>(m.used >> 20),
             static_cast<unsigned long long>(m.alias_region >> 20),
             static_cast<unsigned long long>(m.system_resource >> 10));
+    nx::boot_mark("main: first log line written", true);
     nx::install_thread_roles();  // nxspeed: NWIIU_NX_CORES
+    nx::boot_mark("main: thread roles installed; creating guest thread (16 MiB stack)");
     // The guest runs on its own thread with a large stack: recompiled code nests host calls deeply.
     Thread thread;
     const size_t stack = size_t{16} << 20;
@@ -452,9 +478,11 @@ int main(int, char**) {
         nx::log("nxm1: threadCreate failed 0x%x", rc);
         return 1;
     }
+    nx::boot_mark("main: guest thread started");
     threadWaitForExit(&thread);
     threadClose(&thread);
     nx::log("nxm1: NXDONE exit=%d", g_exit_code.load());
+    nx::boot_markf("main: NXDONE exit=%d", g_exit_code.load());
     nx::log_close();
     return g_exit_code.load();
 }

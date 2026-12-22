@@ -528,13 +528,16 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     auto* d = new SDL_GPUDevice;
     DkDeviceMaker maker;
     dkDeviceMakerDefaults(&maker);  // OriginUpperLeft, NDC +Y up, depth 0..1 = SDL_GPU convention
+    nwii::nx::boot_mark("gpu: dkDeviceCreate ...");
     d->dev = dkDeviceCreate(&maker);
+    nwii::nx::boot_mark("gpu: device created; dkQueueCreate (4 MiB cmd memory) ...");
     DkQueueMaker qmaker;
     dkQueueMakerDefaults(&qmaker, d->dev);
     qmaker.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute;
     qmaker.commandMemorySize = 4u << 20;
     qmaker.flushThreshold = 512u << 10;
     d->queue = dkQueueCreate(&qmaker);
+    nwii::nx::boot_mark("gpu: queue created", true);
     d->image_desc = d->host.allocate(d->dev, kImageDescriptors * sizeof(DkImageDescriptor), DK_IMAGE_DESCRIPTOR_ALIGNMENT);
     d->sampler_desc =
         d->host.allocate(d->dev, kSamplerDescriptors * sizeof(DkSamplerDescriptor), DK_SAMPLER_DESCRIPTOR_ALIGNMENT);

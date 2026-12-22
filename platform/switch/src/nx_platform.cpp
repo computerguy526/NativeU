@@ -4,13 +4,17 @@
 //  * granules of 2 MiB are backed with svcMapPhysicalMemory, on first touch from the libnx exception
 //    handler (lazy) or on request (eager); the libnx heap is capped so physical memory stays free for this.
 #include "nx/nx_platform.h"
+#include "nx/boot_log.h"
 #include "nx/env_defaults.h"
 #include "nx/granule_map.h"
 #include "nx/usb_log.h"
 #include "runtime/thread_role.h"
 
 #include <switch.h>
+#include <malloc.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
@@ -93,7 +97,9 @@ void* reserve_window(uint64_t size, WindowMode mode) {
         return nullptr;
     }
     // One test commit: hosts without svcMapPhysicalMemory (no system resource) refuse here.
+    boot_markf("window: reserved %p +%lu MiB, test svcMapPhysicalMemory 2 MiB", reinterpret_cast<void*>(base), bytes >> 20);
     if (!map_physical(base, kGranule)) {
+        boot_mark("window: svcMapPhysicalMemory refused -> no window (heap page-table path)", true);
         log("nx: svcMapPhysicalMemory refused (system resource %lu KiB): no window",
             info(InfoType_SystemResourceSizeTotal) >> 10);
         virtmemLock();
@@ -107,6 +113,7 @@ void* reserve_window(uint64_t size, WindowMode mode) {
     g_window.map = std::make_unique<GranuleMap>(bytes, kGranule);
     g_window.map->mark({0, 1});
     g_window.mode = mode;
+    boot_mark("window: svcMapPhysicalMemory OK -> guest window ON (hardware-only path when a system resource exists)", true);
     log("nx: guest window %p +%lu MiB mode=%s", reinterpret_cast<void*>(base), bytes >> 20,
         mode == WindowMode::lazy ? "lazy" : "eager");
     return reinterpret_cast<void*>(base);
@@ -130,6 +137,8 @@ void release_window() {
 }
 }  // namespace
 
+bool g_early_env_lines_known();
+
 void log_open(const char* path) {
     std::lock_guard lock(g_log_mutex);
     if (g_log == nullptr) g_log = std::fopen(path, "w");
@@ -140,7 +149,12 @@ static UsbLogQueue* g_usb_queue = nullptr;  // never freed: the writer thread ma
 
 bool log_usb_start() {
     if (g_usb_queue != nullptr) return true;
-    if (R_FAILED(usbCommsInitialize())) return false;
+    boot_mark("usb: usbCommsInitialize ...");
+    if (R_FAILED(usbCommsInitialize())) {
+        boot_mark("usb: usbCommsInitialize failed");
+        return false;
+    }
+    boot_mark("usb: usbCommsInitialize OK, starting writer thread");
     auto* queue = new UsbLogQueue(256 * 1024);
     queue->push("NXUSB1 nxperf log channel; build " __DATE__ " " __TIME__);
     std::thread([queue] {
@@ -179,7 +193,59 @@ void log(const char* fmt, ...) {
     if (g_log != nullptr) {
         std::fprintf(g_log, "%s\n", buffer);
         std::fflush(g_log);
+        // nxhwdbg: fflush alone leaves the FAT size at 0 until close (a reset lost the whole log on the first hardware
+        // try); fsync = fsFileFlush commits data + size, at most once a second.
+        static uint64_t last_sync = 0;
+        const uint64_t now = armGetSystemTick();
+        if (now - last_sync >= armGetSystemTickFreq()) {
+            last_sync = now;
+            fsync(fileno(g_log));
+        }
     }
+}
+
+namespace {
+Mutex g_boot_mu;  // libnx mutex: usable from static constructors (no std::mutex init order concerns)
+unsigned g_boot_seq = 0;
+uint64_t g_boot_t0 = 0;
+int g_boot_on = -1;  // -1 = not decided (before env.txt was read: on)
+}  // namespace
+
+void boot_mark(const char* stage, bool full) {
+    if (g_boot_on == -1 && g_early_env_lines_known()) g_boot_on = bootlog::enabled_from(std::getenv("NWIIU_NX_BOOTLOG")) ? 1 : 0;
+    if (g_boot_on == 0) return;
+    mutexLock(&g_boot_mu);
+    const uint64_t now = armGetSystemTick();
+    if (g_boot_t0 == 0) g_boot_t0 = now;
+    bootlog::MemSnap m;
+    m.total = info(InfoType_TotalMemorySize);
+    m.used = info(InfoType_UsedMemorySize);
+    m.system_resource = info(InfoType_SystemResourceSizeTotal);
+    m.alias_region = info(InfoType_AliasRegionSize);
+    m.heap_in_use = static_cast<unsigned>(mallinfo().uordblks);
+    const uint64_t ms = (now - g_boot_t0) * 1000 / armGetSystemTickFreq();
+    char line[320];
+    const unsigned seq = ++g_boot_seq;
+    bootlog::format_line(line, sizeof line, seq, ms, stage, m, full || seq == 1);
+    mkdir("sdmc:/nxport", 0777);
+    if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
+        if (seq == 1) std::fprintf(f, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
+        std::fprintf(f, "%s\n", line);
+        std::fflush(f);
+        fsync(fileno(f));
+        std::fclose(f);
+    }
+    svcOutputDebugString(line, std::strlen(line));
+    mutexUnlock(&g_boot_mu);
+}
+
+void boot_markf(const char* fmt, ...) {
+    char buffer[200];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buffer, sizeof buffer, fmt, args);
+    va_end(args);
+    boot_mark(buffer);
 }
 
 int load_env_file(const char* path) {
@@ -206,12 +272,18 @@ int load_env_file(const char* path) {
 namespace {
 int g_early_env_lines = -2;
 __attribute__((constructor(101))) void nx_early_env() {
+    boot_mark("ctor101: sdmc mounted, libnx init done (first user code)", true);
     g_early_env_lines = load_env_file("/switch/nxport-yoshi/env.txt");
     // nxm2b: bring-up defaults fill only names env.txt left unset (nx/env_defaults.h)
     apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
                        [](const char* n, const char* v) { setenv(n, v, 0); });
+    boot_markf("ctor101: env.txt lines=%d NWIIU_NX_USBLOG=%s NWIIU_NX_ASYNC_SUBMIT=%s NWIIU_NX_WINDOW=%s", g_early_env_lines,
+               std::getenv("NWIIU_NX_USBLOG") ? std::getenv("NWIIU_NX_USBLOG") : "-",
+               std::getenv("NWIIU_NX_ASYNC_SUBMIT") ? std::getenv("NWIIU_NX_ASYNC_SUBMIT") : "-",
+               std::getenv("NWIIU_NX_WINDOW") ? std::getenv("NWIIU_NX_WINDOW") : "-");
 }
 }  // namespace
+bool g_early_env_lines_known() { return g_early_env_lines != -2; }
 
 int early_env_lines() { return g_early_env_lines; }
 
@@ -316,6 +388,13 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
     if (g_log != nullptr) {
         std::fprintf(g_log, "%s\n", text);
         std::fflush(g_log);
+        fsync(fileno(g_log));
+    }
+    if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
+        std::fprintf(f, "%s\n", text);
+        std::fflush(f);
+        fsync(fileno(f));
+        std::fclose(f);
     }
     svcExitProcess();
 }

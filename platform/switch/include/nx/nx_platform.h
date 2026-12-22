@@ -16,6 +16,11 @@ void log_echo(bool on);
 // queued (bounded, oldest dropped) for a writer thread; the laptop side is tools/nxusb_log.py. Never blocks the game
 // when no host is attached. NWIIU_NX_USBLOG=1 in env.txt enables it (nx_main). Returns false if usbComms failed.
 bool log_usb_start();
+// nxhwdbg: boot breadcrumb (nx/boot_log.h): one line appended to sdmc:/nxport/yoshi_boot.txt, then fflush + fsync +
+// close, so it is on the card even if the console resets right after. NWIIU_NX_BOOTLOG=0 turns it off. `full` adds
+// the system resource + alias region sizes. Safe before main (static constructors) and from any thread.
+void boot_mark(const char* stage, bool full = false);
+void boot_markf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // K=V lines from a text file into the process environment (the runtime reads NWIIU_* via getenv).
 int load_env_file(const char* path);
