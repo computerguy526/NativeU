@@ -134,6 +134,12 @@ public:
     template <class T>
     using unaligned_t = T;
 #endif
+    // nxguest --bail-miss: the inline page test of load_hot/store_hot alone. Generated code tests it before
+    // an access and leaves the block on a miss (the access then folds to the plain fast path: no call, no frame).
+    template <class T>
+    NWII_FORCE_INLINE bool fast_span_ok(uint32_t address, bool write) const {
+        return (fast_attr_[address >> 12] & span_bit<T>(write)) != 0;
+    }
     template <class T>
     NWII_FORCE_INLINE T load_hot(uint32_t address, uint32_t pc) const {
         if (fast_attr_[address >> 12] & span_bit<T>(false)) [[likely]] {

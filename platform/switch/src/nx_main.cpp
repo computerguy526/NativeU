@@ -369,12 +369,13 @@ void run_title(void*) {
                             static runtime::Executor::ExitCauses last_c{};
                             const auto c = runtime::Executor::exit_causes();
                             nx::log("nxguest: %s swap=%llu ret_f=%.0f ctr_f=%.0f after_import_f=%.0f other_f=%.0f "
-                                    "imports_f=%.0f end_budget_f=%.0f end_other_f=%.0f",
+                                    "imports_f=%.0f end_budget_f=%.0f end_other_f=%.0f bails_f=%.0f",
                                     bench_tag, static_cast<unsigned long long>(sw),
                                     double(c.ret - last_c.ret) / fr, double(c.ctr - last_c.ctr) / fr,
                                     double(c.after_import - last_c.after_import) / fr, double(c.other - last_c.other) / fr,
                                     double(c.imports - last_c.imports) / fr, double(c.end_budget - last_c.end_budget) / fr,
-                                    double(c.end_other - last_c.end_other) / fr);
+                                    double(c.end_other - last_c.end_other) / fr,
+                                    double(c.bails - last_c.bails) / fr);
                             last_c = c;
                         }
                         last_soft = now;

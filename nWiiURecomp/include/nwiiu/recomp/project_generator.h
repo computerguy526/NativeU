@@ -64,6 +64,13 @@ struct ProjectOptions {
     // the fault's pc in the block's handler. Other exceptions are fatal to the
     // executor (it catches GuestFault only), so their pc is not needed.
     bool lean_pc{false};
+    // --bail-miss (nxguest, batch accounting only): every D-form load/store
+    // (lwz..sthu, lfs..stfdu; not lmw/stmw) first tests its page inline; a miss
+    // stores the pc and the instructions done, sets cpu.native_bail and returns,
+    // and the executor interprets that instruction. The access itself then folds
+    // to the fast path: blocks without other calls lose their frame and the
+    // register reloads after cold calls.
+    bool bail_miss{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the

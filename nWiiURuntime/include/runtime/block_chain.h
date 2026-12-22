@@ -71,6 +71,14 @@ NWII_HOT_ATTR inline bool chain_fast(const CPUContext& cpu, uint32_t instruction
 }
 // The bound itself, from the current gate and patch state; the executor calls
 // this right after setting native_executor / native_instruction_endpoint.
+// nxguest --bail-miss: leave the block before the instruction at pc (index
+// done instructions into it); see CPUContext::native_bail.
+NWII_FORCE_INLINE void native_bail(CPUContext& cpu, uint32_t pc, uint32_t done) {
+    cpu.pc = pc;
+    cpu.instruction_count += done;
+    cpu.native_bail = 1;
+}
+
 inline void publish_chain_bound(CPUContext& cpu) {
     cpu.chain_endpoint = cpu.native_executor != nullptr && g_chain_gate.enabled && !g_patch_any
                              ? cpu.native_instruction_endpoint

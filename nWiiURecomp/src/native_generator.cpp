@@ -511,6 +511,51 @@ std::string lean_pc_text(const std::string& text, const std::string& pc) {
     return body;
 }
 
+// nxguest --bail-miss: the inline page test emitted in front of a D-form
+// load/store (after its comment line). Empty for every other instruction.
+std::string bail_miss_line(uint32_t word, const std::string& pc, size_t done) {
+    const PpcInstruction instruction{word};
+    const uint32_t op = instruction.opcode();
+    if (op == 31) {
+        // X-form indexed loads/stores (EA = (ra|0) + rb), byte-reversed too.
+        struct Form { uint32_t xo; const char* type; bool write; };
+        static constexpr Form forms[]{
+            {23, "uint32_t", false},  {55, "uint32_t", false},  {87, "uint8_t", false},
+            {119, "uint8_t", false},  {151, "uint32_t", true},  {183, "uint32_t", true},
+            {215, "uint8_t", true},   {247, "uint8_t", true},   {279, "uint16_t", false},
+            {311, "uint16_t", false}, {343, "uint16_t", false}, {375, "uint16_t", false},
+            {407, "uint16_t", true},  {439, "uint16_t", true},  {534, "uint32_t", false},
+            {662, "uint32_t", true},  {790, "uint16_t", false}, {918, "uint16_t", true},
+            {535, "uint32_t", false}, {567, "uint32_t", false}, {599, "uint64_t", false},
+            {631, "uint64_t", false}, {663, "uint32_t", true},  {695, "uint32_t", true},
+            {727, "uint64_t", true},  {759, "uint64_t", true}};
+        const uint32_t xo = instruction.extended_opcode();
+        for (const Form& form : forms) {
+            if (form.xo != xo) continue;
+            std::ostringstream line;
+            line << "    if (!memory.fast_span_ok<" << form.type << ">(";
+            if (instruction.ra() != 0) line << "cpu.gpr[" << instruction.ra() << "] + ";
+            line << "cpu.gpr[" << instruction.rb() << "], " << (form.write ? "true" : "false")
+                 << ")) [[unlikely]]\n"
+                 << "        return nwii::runtime::native_bail(cpu, " << pc << ", " << done << ");\n";
+            return line.str();
+        }
+        return {};
+    }
+    if (op < 32 || op > 55 || op == 46 || op == 47) return {};
+    const char* type = (op >= 50 && op <= 51) || op >= 54 ? "uint64_t"
+                       : op == 34 || op == 35 || op == 38 || op == 39 ? "uint8_t"
+                       : op >= 40 && op <= 45 ? "uint16_t" : "uint32_t";
+    const bool write = (op >= 36 && op <= 39) || op == 44 || op == 45 || op >= 52;
+    std::ostringstream line;
+    line << "    if (!memory.fast_span_ok<" << type << ">(";
+    if (instruction.ra() != 0) line << "cpu.gpr[" << instruction.ra() << "] + ";
+    line << "static_cast<uint32_t>(" << instruction.simm() << "), "
+         << (write ? "true" : "false") << ")) [[unlikely]]\n"
+         << "        return nwii::runtime::native_bail(cpu, " << pc << ", " << done << ");\n";
+    return line.str();
+}
+
 void emit_instruction(std::ostringstream& output, bool paired,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
@@ -1348,7 +1393,8 @@ std::string generate_native(
     if (batch) {
         output << "#include \"runtime/batch_accounting.h\"\n";
     }
-    if (!chain.empty() || indirect_tail) {
+    if (!chain.empty() || indirect_tail ||
+        (batch && !collect && options != nullptr && options->bail_miss)) {
         output << "#include \"runtime/block_chain.h\"\n"
                   "#if NWII_CAN_CHAIN\n";
         if (resume) {
@@ -1388,6 +1434,7 @@ std::string generate_native(
         output << "    try {\n";
     }
     const bool lean_pc = batch && !collect && options != nullptr && options->lean_pc;
+    const bool bail = batch && !collect && options != nullptr && options->bail_miss;
     emit_regions(output, instructions, regions, batch, [&](size_t index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
@@ -1397,7 +1444,12 @@ std::string generate_native(
                              address, index + 1 == instructions.size(),
                              branch_overrides, batch,
                              std::binary_search(spans.begin(), spans.end(), index));
-            output << (lean_pc ? lean_pc_text(one.str(), hex32(address)) : one.str());
+            std::string text = lean_pc ? lean_pc_text(one.str(), hex32(address)) : one.str();
+            if (bail) {
+                const auto line = bail_miss_line(instructions[index], hex32(address), index);
+                if (!line.empty()) text.insert(text.find('\n') + 1, line);
+            }
+            output << text;
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +

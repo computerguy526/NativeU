@@ -81,7 +81,7 @@ extern "C" void recomp_02000008(nwii::runtime::CPUContext& cpu,
 }
 
 extern "C" void dispatch_recompiled_blocks_0000(nwii::runtime::CPUContext& cpu, nwii::runtime::GuestMemory& memory) {
-    while (cpu.instruction_count < cpu.native_instruction_endpoint) {
+    while (cpu.instruction_count < cpu.native_instruction_endpoint && !cpu.native_bail) {
         switch (cpu.pc) {
         case 0x02000000:
             if (nwii::runtime::range_has_patch(0x02000000, 2)) return;
@@ -116,6 +116,9 @@ void register_recompiled_blocks_0000(nwii::runtime::Executor& executor) {
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/batch_accounting.h"
+#include "runtime/block_chain.h"
+#if NWII_CAN_CHAIN
+#endif
 
 extern "C" void recomp_02000014(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
@@ -139,6 +142,9 @@ extern "C" void recomp_02000014(nwii::runtime::CPUContext& cpu,
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/batch_accounting.h"
+#include "runtime/block_chain.h"
+#if NWII_CAN_CHAIN
+#endif
 
 extern "C" void recomp_02000018(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
@@ -161,7 +167,7 @@ extern "C" void recomp_02000018(nwii::runtime::CPUContext& cpu,
 }
 
 extern "C" void dispatch_recompiled_blocks_0001(nwii::runtime::CPUContext& cpu, nwii::runtime::GuestMemory& memory) {
-    while (cpu.instruction_count < cpu.native_instruction_endpoint) {
+    while (cpu.instruction_count < cpu.native_instruction_endpoint && !cpu.native_bail) {
         switch (cpu.pc) {
         case 0x02000014:
             if (nwii::runtime::range_has_patch(0x02000014, 1)) return;
@@ -196,6 +202,9 @@ void register_recompiled_blocks_0001(nwii::runtime::Executor& executor) {
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/batch_accounting.h"
+#include "runtime/block_chain.h"
+#if NWII_CAN_CHAIN
+#endif
 
 extern "C" void recomp_02000020(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
@@ -229,6 +238,8 @@ extern "C" void recomp_02000024(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000024: 0x80E80000
+    if (!memory.fast_span_ok<uint32_t>(cpu.gpr[8] + static_cast<uint32_t>(0), false)) [[unlikely]]
+        return nwii::runtime::native_bail(cpu, 0x02000024, 0);
     cpu.gpr[7] = memory.read32(cpu.gpr[8] + static_cast<uint32_t>(0), 0x02000024);
     // 0x02000028: 0x48000018
     cpu.pc = 0x02000028;
@@ -252,7 +263,7 @@ extern "C" void recomp_02000024(nwii::runtime::CPUContext& cpu,
 }
 
 extern "C" void dispatch_recompiled_blocks_0002(nwii::runtime::CPUContext& cpu, nwii::runtime::GuestMemory& memory) {
-    while (cpu.instruction_count < cpu.native_instruction_endpoint) {
+    while (cpu.instruction_count < cpu.native_instruction_endpoint && !cpu.native_bail) {
         switch (cpu.pc) {
         case 0x02000020:
             if (nwii::runtime::range_has_patch(0x02000020, 1)) return;
@@ -354,7 +365,7 @@ extern "C" void recomp_02000030(nwii::runtime::CPUContext& cpu,
 }
 
 extern "C" void dispatch_recompiled_blocks_0003(nwii::runtime::CPUContext& cpu, nwii::runtime::GuestMemory& memory) {
-    while (cpu.instruction_count < cpu.native_instruction_endpoint) {
+    while (cpu.instruction_count < cpu.native_instruction_endpoint && !cpu.native_bail) {
         switch (cpu.pc) {
         case 0x0200002C:
             if (nwii::runtime::range_has_patch(0x0200002C, 1)) return;
@@ -425,6 +436,9 @@ extern "C" void recomp_02000038(nwii::runtime::CPUContext& cpu,
 #include "runtime/memory.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/batch_accounting.h"
+#include "runtime/block_chain.h"
+#if NWII_CAN_CHAIN
+#endif
 
 extern "C" void recomp_02000040(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
@@ -447,7 +461,7 @@ extern "C" void recomp_02000040(nwii::runtime::CPUContext& cpu,
 }
 
 extern "C" void dispatch_recompiled_blocks_0004(nwii::runtime::CPUContext& cpu, nwii::runtime::GuestMemory& memory) {
-    while (cpu.instruction_count < cpu.native_instruction_endpoint) {
+    while (cpu.instruction_count < cpu.native_instruction_endpoint && !cpu.native_bail) {
         switch (cpu.pc) {
         case 0x02000038:
             if (nwii::runtime::range_has_patch(0x02000038, 2)) return;

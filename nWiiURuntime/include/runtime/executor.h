@@ -138,6 +138,7 @@ public:
         uint64_t imports{};    // import calls handled in the lean loop
         uint64_t end_budget{}; // loop left: slice end or block does not fit
         uint64_t end_other{};  // loop left: no native block, unaligned, bypass, pending import
+        uint64_t bails{};      // nxguest --bail-miss: instructions handed to the interpreter
     };
     static void set_exit_causes(bool enabled);
     static ExitCauses exit_causes();

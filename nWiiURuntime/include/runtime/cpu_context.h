@@ -44,5 +44,10 @@ struct CPUContext {
     // ChainSlot, one pointer per 64 KiB guest page) while NWIIU_INDIRECT_CHAIN
     // is on and the lean direct-entry loop would enter blocks itself; else null.
     const void* chain_pages{};
+    // nxguest --bail-miss: a block whose inline memory check failed stored the
+    // pc of that access and the instructions before it, set this and returned;
+    // the executor runs that instruction in the interpreter (slow path, MMIO,
+    // exact fault) instead of dispatching the block again.
+    uint8_t native_bail{};
 };
 }

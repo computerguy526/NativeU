@@ -1435,7 +1435,9 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         const uint32_t pc = cpu.pc;
         auto& ec = execcount::local().exits;
         // Exits that return to run_slice (slice end, no fit, unknown pc, bypass) are counted there once.
-        if (count >= endpoint || (pc & 3) != 0) {
+        // nxguest --bail-miss: the last block left before an access it could
+        // not do inline; run_slice interprets that instruction.
+        if (count >= endpoint || (pc & 3) != 0 || cpu.native_bail) {
             if (causes) ++(count >= endpoint ? g_exit_causes.end_budget : g_exit_causes.end_other);
             return;
         }
@@ -1758,6 +1760,11 @@ ExecutionSlice Executor::run_slice(
         }
         if (native != nullptr && consume_patch_bypass(cpu, cpu.pc)) {
             native = nullptr;  // a hook handed this dispatch to the guest code
+        }
+        if (cpu.native_bail) {  // nxguest --bail-miss: this instruction goes to the interpreter
+            cpu.native_bail = 0;
+            if (g_exit_causes_on) ++g_exit_causes.bails;
+            native = nullptr;
         }
         const uint64_t slice_left = absolute_instruction_endpoint - cpu.instruction_count;
         if (native != nullptr &&

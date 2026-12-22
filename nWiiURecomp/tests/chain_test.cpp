@@ -229,6 +229,7 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
     options.fast_guard = fast;
     options.indirect_chain = fast;
     options.lean_pc = fast;  // nxguest --lean-pc rides on the fast flavour
+    options.bail_miss = fast;  // and --bail-miss (fault scenario: interpreter takes the access)
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -333,8 +334,11 @@ void test_generator_output() {
                   "the fast guard replaces the lean and full guards");
     test::require(kFast || chained.find("chain_fast(") == std::string::npos,
                   "no fast guard without --fast-guard");
-    test::require(count_of(chained, gate) ==
-                      count_of(chained, "#include \"runtime/block_chain.h\""),
+    // (--bail-miss blocks include block_chain.h for native_bail without tails.)
+    test::require(kFast ? count_of(chained, gate) <=
+                              count_of(chained, "#include \"runtime/block_chain.h\"")
+                        : count_of(chained, gate) ==
+                              count_of(chained, "#include \"runtime/block_chain.h\""),
                   "every tail is behind the runtime gate");
     test::require(chained.find("&recomp_02000024);") != std::string::npos,
                   "blocks are registered with their own function");
@@ -372,6 +376,21 @@ void test_generator_output() {
                   "lean-pc blocks restore the pc from the fault");
     test::require(!kFast || count_of(chained, "    cpu.pc = 0x") < count_of(generate_shards(true, kBatch, kLean, false), "    cpu.pc = 0x"),
                   "lean-pc drops pc stores nothing observes");
+    test::require(kFast == (chained.find("return nwii::runtime::native_bail(cpu, 0x") != std::string::npos),
+                  "bail-miss tests every D-form access inline (fast flavour only)");
+    if (kFast) {
+        // X-forms: lwzx r3,r4,r5 / stwx r3,r0,r5 / lfdx f1,r4,r5, then blr.
+        nwiiu::recomp::NativeBlockOptions bail;
+        bail.batch_accounting = true;
+        bail.bail_miss = true;
+        const std::vector<uint32_t> words{0x7C64282Eu, 0x7C60292Eu, 0x7C242CAEu, 0x4E800020u};
+        const auto xform = nwiiu::recomp::generate_native_block("xform", 0x02200000, words, {}, bail);
+        test::require(xform.find("fast_span_ok<uint32_t>(cpu.gpr[4] + cpu.gpr[5], false)") != std::string::npos &&
+                          xform.find("fast_span_ok<uint32_t>(cpu.gpr[5], true)") != std::string::npos &&
+                          xform.find("fast_span_ok<uint64_t>(cpu.gpr[4] + cpu.gpr[5], false)") != std::string::npos &&
+                          xform.find("native_bail(cpu, 0x02200008, 2)") != std::string::npos,
+                      "bail-miss tests X-form accesses with (ra|0) + rb");
+    }
     test::require(chained.find("    cpu.instruction_count += 2;\n#if "
                                "NWII_CAN_CHAIN") != std::string::npos,
                   "the count is final before the chain tails test the budget");
@@ -401,7 +420,13 @@ void test_generator_output() {
         }
         return out;
     };
-    test::require(dispatchers(plain) == dispatchers(chained),
+    // --bail-miss (fast flavour) adds `&& !cpu.native_bail` to each loop.
+    std::string chained_dispatchers = dispatchers(chained);
+    for (std::string::size_type at; (at = chained_dispatchers.find(" && !cpu.native_bail")) != std::string::npos;)
+        chained_dispatchers.erase(at, 20);
+    test::require(kFast == (dispatchers(chained) != chained_dispatchers),
+                  "bail-miss dispatchers stop on cpu.native_bail");
+    test::require(dispatchers(plain) == chained_dispatchers,
                   "shard dispatchers identical with and without the option");
 }
 
@@ -770,7 +795,11 @@ void test_counted_copy_generation() {
 
 void test_tail_needs_executor_and_flag() {
     static ExecutionImage image = nwii::runtime::make_execution_image(make_rpx());
-    image.memory.map(kData, 0x100, {true, true, false});
+    // Two touched pages: the inline path needs the span bit (page and next
+    // page fast); --bail-miss would leave the block at the first access otherwise.
+    image.memory.map(kData, 0x2000, {true, true, false});
+    image.memory.write32(kData + 0x1000, 0, 0);  // pages become fast once touched
+    image.memory.write32(kData, 0, 0);
     Executor executor(image);
 #if defined(__clang__)
     test::require(NWII_CAN_CHAIN == 1, "clang builds compile the tails in");
@@ -833,6 +862,10 @@ void test_tail_needs_executor_and_flag() {
 } // namespace
 
 int main() {
+    // Fast flavour = the Switch rig: arena memory with the inline page table
+    // (--bail-miss tests it; legacy memory would send every access to the
+    // interpreter). Every image below is made after this.
+    if (kFast) ::setenv("NWIIU_GMEM_FAST", "1", 1);
     ::unsetenv("NWIIU_CHAIN_LEAVES");
     test_generator_output();
     ::setenv("NWIIU_CHAIN_LEAVES", "1", 1);
