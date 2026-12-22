@@ -16,6 +16,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -296,6 +297,33 @@ void test_cache() {
     test::require(cache.get(p, 1) == a, "addresses stay valid");
 }
 
+// SO_INLINE compiles and runs kernels on the guest thread while the render
+// thread does the same: two threads, each its own program + variant cache.
+void test_two_threads() {
+    const std::string text = blend_kernel();
+    auto c = make(529, 4, 1028, 4242);
+    c.uniforms[1024] = 0x3F800000u;
+    c.uniforms[1026] = 0u;
+    const auto reference = run(socpu::compile(text), c);
+    std::vector<uint32_t> outs[2];
+    std::thread t[2];
+    for (int i = 0; i < 2; ++i) {
+        t[i] = std::thread([&, i] {
+            for (int r = 0; r < 50; ++r) {
+                const auto p = socpu::compile(text);
+                socpu::SpecCache cache;
+                std::vector<uint32_t> scalars;
+                socpu::eval_scalars(p, c.uniforms.data(), c.uniforms.size(), scalars);
+                const auto* v = cache.get(p, socpu::spec_key(p, scalars.data()));
+                outs[i] = run(*v, c);
+                if (outs[i] != reference) return;
+            }
+        });
+    }
+    for (auto& th : t) th.join();
+    test::require(outs[0] == reference && outs[1] == reference, "two threads: same records");
+}
+
 void test_dumps() {
     const char* dir = std::getenv("SO_CPU_DUMPS");
     if (dir == nullptr) return;
@@ -363,6 +391,7 @@ int main() {
     test_random_programs();
     test_planar();
     test_cache();
+    test_two_threads();
     test_dumps();
     std::puts("so_spec_test: ok");
     return 0;
