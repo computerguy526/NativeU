@@ -19,7 +19,9 @@ struct Profiler {
     Thread thread{};
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> dump_swap{0};  // != 0: write a window for this swap
-    prof::PcHist guest{16384}, render{16384};
+    prof::PcHist guest{16384}, render{16384}, guest_lr{16384};
+    size_t rows{1000};
+    bool lr{false};
     uint64_t guest_ticks{}, render_ticks{};
     uint64_t last_dump_tick{};
     uint64_t pause_failures{};
@@ -39,7 +41,7 @@ uint64_t module_base() {
 }
 uint64_t g_base = 0;
 
-uint64_t sample(Handle h, prof::PcHist& hist, uint64_t& failures) {
+uint64_t sample(Handle h, prof::PcHist& hist, uint64_t& failures, prof::PcHist* lr_hist = nullptr) {
     if (h == INVALID_HANDLE) return 0;
     if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
         ++failures;
@@ -53,6 +55,7 @@ uint64_t sample(Handle h, prof::PcHist& hist, uint64_t& failures) {
         return 0;
     }
     hist.add(ctx.pc.x);
+    if (lr_hist != nullptr) lr_hist->add(ctx.lr);
     return ctx.pc.x;
 }
 
@@ -69,16 +72,19 @@ void write_window(Profiler& p, uint64_t swap) {
     std::FILE* f = std::fopen("sdmc:/nxport/prof.tsv", "a");
     if (f != nullptr) {
         const auto ms = [&](uint64_t t) { return static_cast<unsigned long long>(t * 1000 / freq); };
-        std::fprintf(f, "#window %llu %llu %llu %llu base=0x%llx failures=%llu\n", static_cast<unsigned long long>(swap),
+        char extra[128];
+        prof::window_extra(extra, sizeof extra, p.guest, p.render);
+        std::fprintf(f, "#window %llu %llu %llu %llu base=0x%llx failures=%llu%s\n", static_cast<unsigned long long>(swap),
                      static_cast<unsigned long long>(p.guest.samples()), static_cast<unsigned long long>(p.render.samples()),
                      p.last_dump_tick ? ms(now - p.last_dump_tick) : 0ull,
                      static_cast<unsigned long long>(g_base),
-                     static_cast<unsigned long long>(p.pause_failures));
+                     static_cast<unsigned long long>(p.pause_failures), extra);
         std::fprintf(f, "#ticks guest %llu\n#ticks render %llu\n", p.guest_ticks ? ms(gt - p.guest_ticks) : 0ull,
                      p.render_ticks ? ms(rt - p.render_ticks) : 0ull);
         const uint64_t base = g_base;
-        prof::write_rows(f, "guest", p.guest, base, 200);
-        prof::write_rows(f, "render", p.render, base, 100);
+        prof::write_rows(f, "guest", p.guest, base, p.rows);
+        prof::write_rows(f, "render", p.render, base, p.rows / 4);
+        if (p.lr) prof::write_rows(f, "guest_lr", p.guest_lr, base, p.rows / 2);
         std::fclose(f);
     }
     log("nxbest3: prof window swap=%llu guest_samples=%llu render_samples=%llu failures=%llu (sdmc:/nxport/prof.tsv)",
@@ -86,6 +92,7 @@ void write_window(Profiler& p, uint64_t swap) {
         static_cast<unsigned long long>(p.render.samples()), static_cast<unsigned long long>(p.pause_failures));
     p.guest.clear();
     p.render.clear();
+    p.guest_lr.clear();
     p.guest_ticks = gt;
     p.render_ticks = rt;
     p.last_dump_tick = now;
@@ -98,7 +105,7 @@ void prof_main(void* arg) {
     uint64_t next = armGetSystemTick();
     const uint64_t step = armGetSystemTickFreq() * p.period_ns / 1'000'000'000ull;
     while (!p.stop.load(std::memory_order_relaxed)) {
-        sample(guest_thread_handle(), p.guest, p.pause_failures);
+        sample(guest_thread_handle(), p.guest, p.pause_failures, p.lr ? &p.guest_lr : nullptr);
         sample(render_thread_handle(), p.render, p.pause_failures);
         if (const uint64_t s = p.dump_swap.exchange(0)) write_window(p, s);
         next += step;  // absolute deadlines: a late sample does not shift the grid
@@ -115,13 +122,16 @@ void prof_start() {
     auto* p = new Profiler;
     p->period_ns = 1'000'000'000u / prof::sample_hz(std::getenv("NWIIU_NX_PROF_HZ"));
     p->every = prof::every_swaps(std::getenv("NWIIU_NX_PROF_EVERY"));
+    p->rows = prof::guest_rows(std::getenv("NWIIU_NX_PROF_ROWS"));
+    p->lr = prof::lr_enabled(std::getenv("NWIIU_NX_PROF_LR"));
     std::remove("sdmc:/nxport/prof.tsv");
     const Result rc = threadCreate(&p->thread, prof_main, p, nullptr, 0x10000, threadplan::kProfiler, 2);
     if (R_SUCCEEDED(rc) && R_SUCCEEDED(threadStart(&p->thread))) {
         p->started = true;
         g_prof = p;
-        log("nxbest3: profiler on: %u Hz, window every %u swaps, prio 0x%X core 2, base=%p", 1'000'000'000u / p->period_ns,
-            p->every, threadplan::kProfiler, reinterpret_cast<void*>(g_base));
+        log("nxbest3: profiler on: %u Hz, window every %u swaps, prio 0x%X core 2, base=%p rows=%u lr=%d",
+            1'000'000'000u / p->period_ns, p->every, threadplan::kProfiler, reinterpret_cast<void*>(g_base),
+            static_cast<unsigned>(p->rows), p->lr ? 1 : 0);
     } else {
         log("nxbest3: profiler thread failed rc=0x%x", rc);
         delete p;

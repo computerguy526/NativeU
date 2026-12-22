@@ -98,6 +98,22 @@ inline uint32_t sample_hz(const char* v) {
     const long n = std::strtol(v, nullptr, 10);
     return n < 50 ? 50u : n > 4000 ? 4000u : static_cast<uint32_t>(n);
 }
+// nxover: NWIIU_NX_PROF_ROWS = top PCs written per guest window (default 1000, 50..16384; the render thread gets a
+// quarter). Guest time spreads over thousands of generated functions: 200 rows covered too little of it to sum.
+inline size_t guest_rows(const char* v) {
+    if (v == nullptr) return 1000;
+    const long n = std::strtol(v, nullptr, 10);
+    return n < 50 ? 50u : n > 16384 ? 16384u : static_cast<size_t>(n);
+}
+// nxover: NWIIU_NX_PROF_LR=1 also histograms the guest thread's LR (x30): for a leaf helper (the paged-store
+// accessors, a veneer) that is its caller, so the generated function paying for an access shows up by name.
+inline bool lr_enabled(const char* v) { return v != nullptr && v[0] == '1'; }
+// " dropped=<g>/<r> zero=<g>/<r>" appended to the #window line (table overflow / PC 0 samples).
+inline int window_extra(char* buf, size_t n, const PcHist& g, const PcHist& r) {
+    return std::snprintf(buf, n, " dropped=%llu/%llu zero=%llu/%llu", static_cast<unsigned long long>(g.dropped()),
+                         static_cast<unsigned long long>(r.dropped()), static_cast<unsigned long long>(g.zero()),
+                         static_cast<unsigned long long>(r.zero()));
+}
 inline uint32_t every_swaps(const char* v) {
     if (v == nullptr) return 300;
     const long n = std::strtol(v, nullptr, 10);
