@@ -15,6 +15,7 @@
 // Clip/depth: deko3d's default device (OriginUpperLeft, NDC +Y up, depth 0..1) is SDL_GPU's convention.
 #include "nx/bc_mask.h"
 #include "nx/dk_map.h"
+#include "nx/file_diag.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
 #include "nx/submit_ring.h"
@@ -31,6 +32,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -233,6 +235,7 @@ struct SDL_GPUDevice {
     std::vector<SDL_GPUCommandBuffer*> idle_cmdbufs;
     std::unordered_map<uint64_t, SDL_GPUShader*> shaders;  // by code hash + stage
     std::string dksh_dir;
+    filediag::OpenStats dksh_opens;  // nxshade: loose DKSH open times (hardware FAT lookups)
     SDL_PropertiesID props{0};
     NxGpuStats stats{};
     std::unordered_set<uint64_t> missing_dumped;
@@ -849,7 +852,46 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
             return nullptr;
         }
     } else {
+        // nxshade: time every loose open; on a failure log errno + the raw FS Result and retry once (first hardware
+        // run: files present on the FAT32 card failed fopen, see platform/switch/include/nx/file_diag.h).
+        const uint64_t t0 = armGetSystemTick();
         FILE* f = std::fopen(path.c_str(), "rb");
+        const int open_errno = f ? 0 : errno;
+        if (!f) {
+            svcSleepThread(2'000'000);
+            f = std::fopen(path.c_str(), "rb");
+            if (f) ++d->dksh_opens.retries_ok;
+        }
+        const uint64_t open_us = armTicksToNs(armGetSystemTick() - t0) / 1000;
+        if (d->dksh_opens.note(open_us, f != nullptr))
+            nwii::nx::log("nxgpu: slow DKSH open %llu us (%s, slow #%llu, opens=%llu mean=%llu us max=%llu us)",
+                          static_cast<unsigned long long>(open_us), f ? "ok" : "failed",
+                          static_cast<unsigned long long>(d->dksh_opens.slow),
+                          static_cast<unsigned long long>(d->dksh_opens.opens),
+                          static_cast<unsigned long long>(d->dksh_opens.mean_us()),
+                          static_cast<unsigned long long>(d->dksh_opens.max_us));
+        if (f && open_errno != 0)
+            nwii::nx::log("nxgpu: DKSH %s opened on the retry (first errno %d)", path.c_str(), open_errno);
+        if (!f && d->dksh_opens.fails <= 20) {
+            char res[40] = "n/a";
+            if (FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc")) {
+                char fp[FS_MAX_PATH];
+                std::snprintf(fp, sizeof fp, "%s", filediag::device_path(path.c_str()));
+                FsFile ff;
+                const Result rc = fsFsOpenFile(fs, fp, FsOpenMode_Read, &ff);
+                if (R_SUCCEEDED(rc)) {
+                    fsFileClose(&ff);
+                    std::snprintf(res, sizeof res, "fsFsOpenFile OK");
+                } else {
+                    filediag::format_result(rc, res, sizeof res);
+                }
+            }
+            struct stat st{};
+            const int sr = ::stat(path.c_str(), &st);
+            nwii::nx::log("nxgpu: DKSH open failed %s errno=%d (%s) retry errno=%d fs=%s stat=%d size=%lld",
+                          path.c_str(), open_errno, std::strerror(open_errno), errno, res, sr,
+                          sr == 0 ? static_cast<long long>(st.st_size) : -1LL);
+        }
         if (!f) {
             ++d->stats.shader_misses;
             if (d->missing_dumped.insert(key).second) {
@@ -922,11 +964,17 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     }
     d->shaders[key] = s;
     ++d->stats.shaders_loaded;
-    if (pak && (d->stats.shaders_loaded % 500 == 0)) {
-        const auto st = pak->stats();
-        nwii::nx::log("nxpak: shaders_loaded=%llu pack hits=%llu misses=%llu bytes=%llu",
+    if (d->stats.shaders_loaded % 500 == 0) {
+        const auto st = pak ? pak->stats() : pk::Reader::Stats{};
+        nwii::nx::log("nxpak: shaders_loaded=%llu pack hits=%llu misses=%llu bytes=%llu loose_opens=%llu fails=%llu "
+                      "retry_ok=%llu mean=%llu us max=%llu us",
                       static_cast<unsigned long long>(d->stats.shaders_loaded), static_cast<unsigned long long>(st.hits),
-                      static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.bytes));
+                      static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.bytes),
+                      static_cast<unsigned long long>(d->dksh_opens.opens),
+                      static_cast<unsigned long long>(d->dksh_opens.fails),
+                      static_cast<unsigned long long>(d->dksh_opens.retries_ok),
+                      static_cast<unsigned long long>(d->dksh_opens.mean_us()),
+                      static_cast<unsigned long long>(d->dksh_opens.max_us));
     }
     return s;
 }
