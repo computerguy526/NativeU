@@ -3867,7 +3867,11 @@ private:
         info.format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV;
         info.num_readonly_storage_buffers = 1;
         info.num_readwrite_storage_buffers = 1;
-        info.num_uniform_buffers = 1;
+        // 2 like the stream-out kernels: msl::spirv_to_msl numbers compute
+        // buffers as [[buffer(0..1)]] uniforms (set 2), then set 0, then set 1.
+        // With 1 the Metal kernel read its source from the destination and
+        // wrote nowhere (Metal validation: missing buffer binding 3).
+        info.num_uniform_buffers = 2;
         info.threadcount_x = kLatteSoGatherGroup;
         info.threadcount_y = 1;
         info.threadcount_z = 1;
