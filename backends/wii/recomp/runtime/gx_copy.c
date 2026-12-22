@@ -765,7 +765,7 @@ void gx_copy_to_texture(uint32_t control, int from_depth) {
     if (gx_backend->copy_filter) {
       const uint8_t *f = copy->encoding.filter;
       uint8_t weights[3] = {(uint8_t)(f[0] + f[1]), (uint8_t)(f[2] + f[3] + f[4]), (uint8_t)(f[5] + f[6])};
-      gx_backend->copy_filter(weights);
+      gx_backend->copy_filter(weights, copy->encoding.clamp_top, copy->encoding.clamp_bottom);
     }
     gx_backend->copy_color(copy->texture, &from, width, height, channels_for(control), half);
   }

@@ -89,6 +89,7 @@ static int sampler_count;
 // Our own pipelines: clears by color and alpha writes, copies by target format.
 static id<MTLRenderPipelineState> clear_pipelines[4], copy_color_pipelines[3], copy_depth_pipelines[3], copy_filtered_pipeline;
 static uint8_t copy_weights[3] = {0, 64, 0};  // The vertical filter for color copies (copy_filter).
+static int copy_clamp_top, copy_clamp_bottom;  // Its rows above and below stop at the copy's edges.
 static id<MTLSamplerState> nearest_clamp, linear_clamp;
 enum { TARGET_RGBA8, TARGET_R32F, TARGET_BGRA8 };
 
@@ -263,12 +264,15 @@ static const char own_source[] =
   "fragment float4 copy_color(Corner in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n"
   // The copy filter: rows above, own and below, weighted in 64ths on 8-bit values and
   // rounded down, as the chip does it (gx_encode.c's gx_copy_texel); alpha unfiltered.
-  "struct Filter { float4 weights; };\n"
+  // The rows beside stop at `edges` (the first and last own rows) where the copy clamps,
+  // and weights adding up to 128 or more wrap the sum at 9 bits.
+  "struct Filter { float4 weights; float2 edges; };\n"
   "fragment float4 copy_filtered(Corner in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Filter& f [[buffer(0)]]) {\n"
-  "  float2 row = float2(0.0, f.weights.w);\n"
   "  float4 own = t.sample(s, in.uv);\n"
-  "  float3 above = round(t.sample(s, in.uv - row).rgb * 255.0), below = round(t.sample(s, in.uv + row).rgb * 255.0);\n"
+  "  float2 up = float2(in.uv.x, max(in.uv.y - f.weights.w, f.edges.x)), down = float2(in.uv.x, min(in.uv.y + f.weights.w, f.edges.y));\n"
+  "  float3 above = round(t.sample(s, up).rgb * 255.0), below = round(t.sample(s, down).rgb * 255.0);\n"
   "  float3 sum = floor((above * f.weights.x + round(own.rgb * 255.0) * f.weights.y + below * f.weights.z) / 64.0);\n"
+  "  if (f.weights.x + f.weights.y + f.weights.z >= 128.0) sum -= 512.0 * floor(sum / 512.0);\n"
   "  return float4(min(sum, 255.0) / 255.0, own.a);\n"
   "}\n"
   "fragment float4 copy_depth(Corner in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
@@ -920,8 +924,15 @@ static void copy_pass_filtered(id<MTLTexture> from, MTLScissorRect source, id<MT
   id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
   [e setRenderPipelineState:weights ? copy_filtered_pipeline : depth ? copy_depth_pipelines[format] : copy_color_pipelines[format]];
   if (weights) {
-    float filter[4] = {weights[0], weights[1], weights[2], (float)EFB_SCALE / (float)from.height};  // One of the game's rows.
-    [e setFragmentBytes:filter length:sizeof filter atIndex:0];
+    // One of the game's rows apart, two for a halved copy, whose texels are two rows tall.
+    float h = (float)from.height, step = (float)(EFB_SCALE * (smooth ? 2 : 1)) / h;
+    // The first and last own rows, where the copy's edges clamp: the middles of its top
+    // and bottom target rows, as sampled. Unclamped, the rows beside may reach past.
+    float texel = 0.5f * (float)source.height / (float)target.height;
+    float top = copy_clamp_top ? ((float)source.y + texel) / h : 0.0f;
+    float bottom = copy_clamp_bottom ? ((float)(source.y + source.height) - texel) / h : 1.0f;
+    struct { float weights[4]; float edges[2]; float pad[2]; } filter = {{weights[0], weights[1], weights[2], step}, {top, bottom}, {0, 0}};
+    [e setFragmentBytes:&filter length:sizeof filter atIndex:0];
   }
   [e setViewport:(MTLViewport){target.x, target.y, target.width, target.height, 0, 1}];
   float w = (float)from.width, h = (float)from.height;
@@ -937,7 +948,11 @@ static void copy_pass(id<MTLTexture> from, MTLScissorRect source, id<MTLTexture>
   copy_pass_filtered(from, source, to, target, depth, smooth, format, 0);
 }
 
-static void copy_filter(const uint8_t weights[3]) { memcpy(copy_weights, weights, sizeof copy_weights); }
+static void copy_filter(const uint8_t weights[3], int clamp_top, int clamp_bottom) {
+  memcpy(copy_weights, weights, sizeof copy_weights);
+  copy_clamp_top = clamp_top;
+  copy_clamp_bottom = clamp_bottom;
+}
 
 static void copy_color(GxTexture *to, const GxRectangle *from, int width, int height, GxChannels channels, int smooth) {
   if (width <= 0 || height <= 0) return;

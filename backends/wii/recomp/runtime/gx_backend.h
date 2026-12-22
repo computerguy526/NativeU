@@ -119,9 +119,11 @@ typedef struct {
   void (*copy_depth)(GxTexture *to, const GxRectangle *from, int width, int height);
   // Optional. The vertical filter for the color copies that follow: weights in 64ths for the
   // game's row above, its own row and the row below (the chip's anti-aliasing and
-  // deflicker filter). 0, 64, 0 is none. Where a backend has this, copies drawn as
-  // textures keep the filter; otherwise it is left out and named as unsupported.
-  void (*copy_filter)(const uint8_t weights[3]);
+  // deflicker filter), and whether the rows above and below stop at the copy's top and
+  // bottom edges. 0, 64, 0 is none. Where a backend has this, copies drawn as textures
+  // keep the filter, and read backs come back filtered; otherwise it is left out and
+  // named as unsupported.
+  void (*copy_filter)(const uint8_t weights[3], int clamp_top, int clamp_bottom);
 
   void (*present)(const GxRectangle *from);
   // A backend may hold a finished picture back until the screen's field is over. Then the

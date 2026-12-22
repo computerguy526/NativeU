@@ -225,6 +225,29 @@ class PictureCopies(Scene):
         commands = made + use_texture(self.TARGET, 32, 32, self.TEXTURE_RGB565) + textured_quad(200, 200, 300, 300)
         self.assert_pixel(self.picture(textured_state(), commands), 250, 250, (100, 15, 30), tolerance=8)
 
+    def test_the_copy_filter_wraps_past_511(self):
+        # Weights adding up to 128 or more wrap the sum at 9 bits (gx_encode.c): 189 of 64
+        # on the own row takes 200, 30, 60 to 590, 88, 177, and 590 wraps to 78.
+        heavy = bp_command(0x53, (63 << 12) | (63 << 18)) + bp_command(0x54, 63)
+        whole = bp_command(0x53, (21 << 12) | (22 << 18)) + bp_command(0x54, 21)
+        made = flat_quad(self.RED, 0, 0, 64, 64) + heavy + copy_picture(self.TARGET, self.COPY_RGB565) + whole
+        commands = made + use_texture(self.TARGET, 32, 32, self.TEXTURE_RGB565) + textured_quad(200, 200, 300, 300)
+        self.assert_pixel(self.picture(textured_state(), commands), 250, 250, (78, 88, 177), tolerance=8)
+
+    @unittest.skipUnless(os.environ.get("WII_RECOMP_RENDERER") == "metal", "the card keeps the filter only on Metal")
+    def test_the_copy_filter_stops_at_a_clamped_edge(self):
+        # Green above row 64, red from there: a copy of the red with half the row above
+        # in its filter keeps its top row red when the top is clamped, as the chip does.
+        above = bp_command(0x53, 16 | (16 << 6) | (16 << 12) | (16 << 18)) + bp_command(0x54, 0)
+        whole = bp_command(0x53, (21 << 12) | (22 << 18)) + bp_command(0x54, 21)
+        clamp_top = 1
+        made = (flat_quad(self.GREEN, 0, 0, 64, 64) + flat_quad(self.RED, 0, 64, 64, 128) + above
+                + copy_picture(self.TARGET, self.COPY_RGB565 | clamp_top, y=64) + whole)
+        commands = made + use_texture(self.TARGET, 64, 64, self.TEXTURE_RGB565) + textured_quad(200, 200, 300, 300)
+        picture = self.picture(textured_state(), commands)
+        self.assert_pixel(picture, 250, 200, self.RED, tolerance=8)
+        self.assert_pixel(picture, 250, 250, self.RED, tolerance=8)
+
     def test_memory_written_after_the_copy_wins(self):
         commands = self.scene()
         before = flat_quad(self.RED, 0, 0, 64, 64) + copy_picture(self.TARGET, self.COPY_RGB565)
