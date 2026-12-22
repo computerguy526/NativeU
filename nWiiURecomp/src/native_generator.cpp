@@ -1,3 +1,4 @@
+#include <cctype>
 #include "nwiiu/recomp/copy_codegen.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/native_generator.h"
@@ -482,6 +483,32 @@ std::vector<size_t> pair_span_indices(std::span<const uint32_t> code, bool paire
     }
     if (sites.size() < 4) sites.clear();
     return sites;
+}
+
+// nxguest --lean-pc: drop an instruction's `cpu.pc = literal` store (and its
+// `cpu.pc += 4`) when its code reads nothing of the context but registers and
+// guest memory: the memory calls get the literal as their pc. The text test is
+// conservative: any other use of cpu.pc or of the whole context (`cpu` passed
+// to a helper) keeps the instruction as emitted.
+std::string lean_pc_text(const std::string& text, const std::string& pc) {
+    const std::string store = "    cpu.pc = " + pc + ";\n";
+    const auto at = text.find(store);
+    if (at == std::string::npos) return text;
+    std::string body = text.substr(0, at) + text.substr(at + store.size());
+    for (std::string::size_type p; (p = body.find("    cpu.pc += 4;\n")) != std::string::npos;)
+        body.erase(p, 17);
+    for (std::string::size_type p; (p = body.find(", cpu.pc)")) != std::string::npos;)
+        body.replace(p, 9, ", " + pc + ")");
+    if (body.find("cpu.pc") != std::string::npos ||
+        body.find("cpu.instruction_count") != std::string::npos)
+        return text;
+    // Any `cpu` not followed by '.' (the whole context passed on) keeps it.
+    for (std::string::size_type p = 0; (p = body.find("cpu", p)) != std::string::npos; p += 3) {
+        const bool word_start = p == 0 || !(std::isalnum(static_cast<unsigned char>(body[p - 1])) || body[p - 1] == '_');
+        const bool word_end = p + 3 >= body.size() || !(std::isalnum(static_cast<unsigned char>(body[p + 3])) || body[p + 3] == '_');
+        if (word_start && word_end && (p + 3 >= body.size() || body[p + 3] != '.')) return text;
+    }
+    return body;
 }
 
 void emit_instruction(std::ostringstream& output, bool paired,
@@ -1360,14 +1387,17 @@ std::string generate_native(
     if (batch) {
         output << "    try {\n";
     }
+    const bool lean_pc = batch && !collect && options != nullptr && options->lean_pc;
     emit_regions(output, instructions, regions, batch, [&](size_t index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
-            emit_instruction(output, paired, PpcInstruction{instructions[index]},
+            std::ostringstream one;
+            emit_instruction(one, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
                              branch_overrides, batch,
                              std::binary_search(spans.begin(), spans.end(), index));
+            output << (lean_pc ? lean_pc_text(one.str(), hex32(address)) : one.str());
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +
@@ -1379,6 +1409,12 @@ std::string generate_native(
         // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of
         // the instruction that threw; the handler adds the instructions up to
         // and including it, exactly what the per-instruction count held.
+        if (lean_pc)
+            output << "    } catch (const nwii::runtime::GuestFault& fault) {\n"
+                      "        if (fault.pc != 0) cpu.pc = fault.pc;\n"
+                      "        nwii::runtime::batch_fault(cpu, "
+                   << hex32(start_address) << ");\n"
+                      "        throw;\n";
         output << "    } catch (...) {\n"
                   "        nwii::runtime::batch_fault(cpu, "
                << hex32(start_address)

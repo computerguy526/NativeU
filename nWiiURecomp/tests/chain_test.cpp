@@ -228,6 +228,7 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
     options.lean_guard = lean;
     options.fast_guard = fast;
     options.indirect_chain = fast;
+    options.lean_pc = fast;  // nxguest --lean-pc rides on the fast flavour
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -268,6 +269,7 @@ std::string generate_fault_fixture() {
     const auto words = fault_block();
     nwiiu::recomp::NativeBlockOptions batched;
     batched.batch_accounting = true;
+    batched.lean_pc = kFast;  // fast flavour: pc stores only where observed
     return nwiiu::recomp::generate_native_block("batch_fault_plain",
                                                 kFaultText, words, {}) +
            "\n" +
@@ -362,8 +364,14 @@ void test_generator_output() {
                   "batched blocks do not count per instruction");
     test::require(count_of(chained, "    cpu.instruction_count += ") == 10,
                   "one count update per block");
-    test::require(count_of(chained, "nwii::runtime::batch_fault(cpu, ") == 10,
+    // --lean-pc (fast flavour) adds a GuestFault handler (restores the pc of
+    // the faulting access) in front of the catch-all one.
+    test::require(count_of(chained, "nwii::runtime::batch_fault(cpu, ") == (kFast ? 20u : 10u),
                   "one fault handler per block");
+    test::require(count_of(chained, "if (fault.pc != 0) cpu.pc = fault.pc;") == (kFast ? 10u : 0u),
+                  "lean-pc blocks restore the pc from the fault");
+    test::require(!kFast || count_of(chained, "    cpu.pc = 0x") < count_of(generate_shards(true, kBatch, kLean, false), "    cpu.pc = 0x"),
+                  "lean-pc drops pc stores nothing observes");
     test::require(chained.find("    cpu.instruction_count += 2;\n#if "
                                "NWII_CAN_CHAIN") != std::string::npos,
                   "the count is final before the chain tails test the budget");

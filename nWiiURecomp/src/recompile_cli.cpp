@@ -210,6 +210,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> lean_guard;
     std::optional<bool> fast_guard;
     std::optional<bool> indirect_chain;
+    std::optional<bool> lean_pc;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -240,6 +241,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             indirect_chain = true;
         } else if (arguments[index] == "--no-indirect-chain") {
             indirect_chain = false;
+        } else if (arguments[index] == "--lean-pc") {
+            lean_pc = true;
+        } else if (arguments[index] == "--no-lean-pc") {
+            lean_pc = false;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -276,7 +281,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
@@ -303,6 +308,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             fast_guard.value_or(config.generator_fast_guard);
         project_options.indirect_chain =
             indirect_chain.value_or(config.generator_indirect_chain);
+        project_options.lean_pc = lean_pc.value_or(config.generator_lean_pc);
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -361,6 +367,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.indirect_chain && project_options.fast_guard &&
                          project_options.chain_blocks
                      ? " indirect-chain=on" : "")
+             << (project_options.lean_pc && project_options.batch_accounting
+                     ? " lean-pc=on" : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");

@@ -29,6 +29,7 @@ namespace nwiiu::analyzer {
 //     lean_guard       = true      # default for --lean-guard (needs chain_blocks)
 //     fast_guard       = true      # default for --fast-guard (needs chain_blocks)
 //     indirect_chain   = true      # default for --indirect-chain (needs fast_guard)
+//     lean_pc          = true      # default for --lean-pc (needs batch accounting)
 //
 // Only `project_name` is required. Anything absent keeps the default below,
 // which is the loosest profile that still parses an RPX.
@@ -65,6 +66,7 @@ struct GameConfig {
     bool generator_lean_guard{false};  // pm19 --lean-guard
     bool generator_fast_guard{false};      // nxguest --fast-guard
     bool generator_indirect_chain{false};  // nxguest --indirect-chain
+    bool generator_lean_pc{false};         // nxguest --lean-pc
 
     // `target_prefix_override` if set, else `project_name` reduced to the
     // characters CMake targets and C++ prefixes tolerate: lowercase

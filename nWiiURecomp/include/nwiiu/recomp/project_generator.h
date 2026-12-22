@@ -58,6 +58,12 @@ struct ProjectOptions {
     // tail-call it instead of returning to the dispatcher; at runtime only with
     // NWIIU_INDIRECT_CHAIN=1. Needs fast_guard. Off = unchanged output.
     bool indirect_chain{false};
+    // --lean-pc (nxguest, batch accounting only): instructions whose code only
+    // touches registers and guest memory skip their `cpu.pc = literal` store
+    // (the memory call gets the literal); a GuestFault restores cpu.pc from
+    // the fault's pc in the block's handler. Other exceptions are fatal to the
+    // executor (it catches GuestFault only), so their pc is not needed.
+    bool lean_pc{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the

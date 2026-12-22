@@ -15,12 +15,14 @@ extern "C" void recomp_02000000(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000000: 0x38630001
-    cpu.pc = 0x02000000;
     cpu.gpr[3] = cpu.gpr[3] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x02000004: 0x4800002D
     cpu.pc = 0x02000004;
     nwii::runtime::ppc::b(cpu, 0x02000030, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000000);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000000);
         throw;
@@ -50,15 +52,17 @@ extern "C" void recomp_02000008(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000008: 0x38840002
-    cpu.pc = 0x02000008;
     cpu.gpr[4] = cpu.gpr[4] + static_cast<uint32_t>(2);
-    cpu.pc += 4;
     // 0x0200000C: 0x2C030006
     cpu.pc = 0x0200000C;
     nwii::runtime::ppc::cmpi(cpu, 0, 3, 6);
     // 0x02000010: 0x4180FFF0
     cpu.pc = 0x02000010;
     nwii::runtime::ppc::bc(cpu, 0x02000000, 12, 0, false);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000008);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000008);
         throw;
@@ -120,6 +124,10 @@ extern "C" void recomp_02000014(nwii::runtime::CPUContext& cpu,
     // 0x02000014: 0x480000ED
     cpu.pc = 0x02000014;
     nwii::runtime::ppc::b(cpu, 0x02000100, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000014);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000014);
         throw;
@@ -137,12 +145,14 @@ extern "C" void recomp_02000018(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000018: 0x38A50005
-    cpu.pc = 0x02000018;
     cpu.gpr[5] = cpu.gpr[5] + static_cast<uint32_t>(5);
-    cpu.pc += 4;
     // 0x0200001C: 0x48000008
     cpu.pc = 0x0200001C;
     nwii::runtime::ppc::b(cpu, 0x02000024, false);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000018);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000018);
         throw;
@@ -192,9 +202,11 @@ extern "C" void recomp_02000020(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000020: 0x60000000
-    cpu.pc = 0x02000020;
     cpu.gpr[0] = cpu.gpr[0] | 0;
-    cpu.pc += 4;
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000020);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000020);
         throw;
@@ -217,12 +229,14 @@ extern "C" void recomp_02000024(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000024: 0x80E80000
-    cpu.pc = 0x02000024;
-    cpu.gpr[7] = memory.read32(cpu.gpr[8] + static_cast<uint32_t>(0), cpu.pc);
-    cpu.pc += 4;
+    cpu.gpr[7] = memory.read32(cpu.gpr[8] + static_cast<uint32_t>(0), 0x02000024);
     // 0x02000028: 0x48000018
     cpu.pc = 0x02000028;
     nwii::runtime::ppc::b(cpu, 0x02000040, false);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000024);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000024);
         throw;
@@ -285,9 +299,11 @@ extern "C" void recomp_0200002C(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x0200002C: 0x60000000
-    cpu.pc = 0x0200002C;
     cpu.gpr[0] = cpu.gpr[0] | 0;
-    cpu.pc += 4;
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x0200002C);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x0200002C);
         throw;
@@ -316,12 +332,14 @@ extern "C" void recomp_02000030(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000030: 0x38C60003
-    cpu.pc = 0x02000030;
     cpu.gpr[6] = cpu.gpr[6] + static_cast<uint32_t>(3);
-    cpu.pc += 4;
     // 0x02000034: 0x4E800020
     cpu.pc = 0x02000034;
     nwii::runtime::ppc::bclr(cpu, 0x14, 0, false);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000030);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000030);
         throw;
@@ -381,13 +399,13 @@ extern "C" void recomp_02000038(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000038: 0x60000000
-    cpu.pc = 0x02000038;
     cpu.gpr[0] = cpu.gpr[0] | 0;
-    cpu.pc += 4;
     // 0x0200003C: 0x60000000
-    cpu.pc = 0x0200003C;
     cpu.gpr[0] = cpu.gpr[0] | 0;
-    cpu.pc += 4;
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000038);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000038);
         throw;
@@ -413,12 +431,14 @@ extern "C" void recomp_02000040(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02000040: 0x39290002
-    cpu.pc = 0x02000040;
     cpu.gpr[9] = cpu.gpr[9] + static_cast<uint32_t>(2);
-    cpu.pc += 4;
     // 0x02000044: 0x480000C1
     cpu.pc = 0x02000044;
     nwii::runtime::ppc::b(cpu, 0x02000104, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02000040);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02000040);
         throw;

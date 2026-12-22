@@ -767,6 +767,7 @@ ProjectSummary generate_native_project(
     block_options.lean_guard = options.lean_guard;
     block_options.fast_guard = options.fast_guard;
     block_options.indirect_chain = options.fast_guard && options.indirect_chain;
+    block_options.lean_pc = options.lean_pc;
     if (options.chain_blocks) {
         block_options.chain = true;
         const bool leaves = emit_leaf_chains();
