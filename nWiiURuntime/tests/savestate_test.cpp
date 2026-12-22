@@ -558,24 +558,29 @@ void test_save_and_load_file() {
 }  // namespace
 
 // lock60: an executable mapping that does not start on a page boundary is
-// hashed from its page start; the hash never reads past that page (it used to
-// read 4 KiB from the mapping start: heap overflow, layout depended on the
-// bytes after the page -> savestate_test failed on the build Mac only).
+// hashed over 4 KiB from its start, read per guest page (zeros for untouched
+// pages) - the arena value every saved state carries, never a read past a
+// separately allocated page (the old memcpy overflowed the heap there: layout
+// depended on heap garbage -> savestate_test failed on the build Mac only).
 void test_layout_unaligned_exec_mapping() {
-    auto make = [](uint32_t fill) {
+    auto make = [](uint32_t fill, bool tail) {
         auto image = make_image();
         map_words(image, 0x02100F00, {0x38600001, 0x4E800020});  // last bytes of a page
-        image.memory.map(0x02101000, 0x1000, {true, true, false});
-        for (uint32_t i = 0; i < 0x1000; i += 4) image.memory.write32(0x02101000 + i, fill ^ i, 0);
+        if (tail) {
+            image.memory.map(0x02101000, 0x1000, {true, true, false});
+            for (uint32_t i = 0; i < 0x1000; i += 4) image.memory.write32(0x02101000 + i, fill ^ i, 0);
+        }
         return image;
     };
-    auto image_f = make(0x11111111u);
-    auto image_g = make(0x99999999u);
-    Machine f(image_f);
-    Machine g(image_g);
-    test::require(f.guest_layout() == g.guest_layout(),
-                  "unaligned executable mapping: data after its page does not change the layout");
+    auto image_f = make(0x11111111u, false);
+    auto image_g = make(0x11111111u, false);
+    auto image_h = make(0x11111111u, true);
+    auto image_i = make(0x99999999u, true);
+    Machine f(image_f), g(image_g), h(image_h), i(image_i);
+    test::require(f.guest_layout() == g.guest_layout(), "same image -> same layout (no heap bytes)");
     test::require(f.guest_layout() == f.guest_layout(), "layout is deterministic");
+    test::require(h.guest_layout() != i.guest_layout(),
+                  "the 4 KiB window of an unaligned mapping reads the next guest page (arena format)");
 }
 
 // A paced run keeps guest time in the clock tie (wall-derived), ahead of coreinit's counter.
