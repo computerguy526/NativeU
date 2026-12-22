@@ -2281,6 +2281,14 @@ void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
     memory_.write_bytes(scan.address, scan_scratch_, pc);
 }
 
+bool Gx2Runtime::scan_guest_skip_on() {
+    static const bool on = [] {
+        const char* value = NWII_CACHED_GETENV("NWIIU_SCAN_GUEST_SKIP");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
 int Gx2Runtime::scan_guest_lazy_level() {
     static const int level = [] {
         const char* value = NWII_CACHED_GETENV("NWIIU_SCAN_GUEST_LAZY");
@@ -5501,7 +5509,12 @@ runtime.register_handler(
             // reports "no frame" and logs once so a title that reads it shows up.
             const bool skip_drc_guest =
                 std::getenv("NWIIU_SCAN_SKIP_DRC_GUEST") != nullptr;
-            if (!(skip_drc_guest && target == 4)) {
+            const int skip_index = target == 1 ? 0 : 1;
+            if (scan_guest_skip_on() && !skip_scan_sticky_[skip_index]) {
+                // nxbest3: no guest-memory copy (19.6 ms/frame on Switch hardware without the arena)
+                skip_scan_descriptor_[skip_index] = cpu.gpr[3];
+                ++scan_guest_skipped_;
+            } else if (!(skip_drc_guest && target == 4)) {
                 copy_color_buffer_to_scan(
                     cpu.gpr[3],
                     target == 1 ? state_.tv_scan_buffer : state_.drc_scan_buffer,
@@ -5556,6 +5569,16 @@ runtime.register_handler(
                                  MemoryAccess::read);
             }
 
+            // nxbest3 NWIIU_SCAN_GUEST_SKIP: make the skipped copy now and keep this target eager.
+            if (scan_guest_skip_on() && !skip_scan_sticky_[target == 1 ? 0 : 1]) {
+                const int index = target == 1 ? 0 : 1;
+                skip_scan_sticky_[index] = true;
+                if (skip_scan_descriptor_[index] != 0) {
+                    copy_color_buffer_to_scan(skip_scan_descriptor_[index], *scan, cpu.pc, index);
+                }
+                std::fprintf(stderr, "[gx2] GX2GetLastFrame(%u): scan target now eager (NWIIU_SCAN_GUEST_SKIP, %llu skipped)\n",
+                             target, static_cast<unsigned long long>(scan_guest_skipped_));
+            }
             // pmgmem: the returned texture points at the guest scan bytes;
             // flush, and keep this target eager from now on (the title may
             // hold the texture and expect fresh bytes every frame).

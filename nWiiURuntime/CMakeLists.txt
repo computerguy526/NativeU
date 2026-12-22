@@ -293,6 +293,11 @@ target_link_libraries(gx2_scan_lazy_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_scan_lazy_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_scan_lazy_test COMMAND gx2_scan_lazy_test)
 
+add_executable(gx2_scan_skip_test tests/gx2_scan_skip_test.cpp)
+target_link_libraries(gx2_scan_skip_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_scan_skip_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_scan_skip_test COMMAND gx2_scan_skip_test)
+
 add_executable(gx2_lean_test tests/gx2_lean_test.cpp)
 target_link_libraries(gx2_lean_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_lean_test PRIVATE ../nWiiUAnalyzer/tests tests)

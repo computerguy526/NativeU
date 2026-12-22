@@ -524,6 +524,7 @@ public:
     uint64_t lazy_scan_deferred() const { return lazy_scan_deferred_; }
     uint64_t scan_copy_fast_count() const { return scan_copy_fast_count_; }
     uint64_t lazy_scan_flushes() const { return lazy_scan_flushes_; }
+    uint64_t scan_guest_skipped() const { return scan_guest_skipped_; }
     std::vector<std::pair<uint32_t, uint32_t>> take_texture_invalidates() {
         return std::exchange(pending_texture_invalidates_, {});
     }
@@ -742,6 +743,13 @@ private:
     };
     std::array<LazyScan, 2> lazy_scan_{};
     std::array<bool, 2> lazy_scan_sticky_{};
+    // nxbest3 NWIIU_SCAN_GUEST_SKIP=1: the guest-memory scan copy is not made (the renderer presents from the GPU
+    // target); the last descriptor per target is kept and copied once if the title asks for GX2GetLastFrame, after
+    // which that target is eager again.
+    std::array<uint32_t, 2> skip_scan_descriptor_{};
+    std::array<bool, 2> skip_scan_sticky_{};
+    uint64_t scan_guest_skipped_{};
+    static bool scan_guest_skip_on();
     uint64_t lazy_scan_deferred_{};
     uint64_t lazy_scan_flushes_{};
     std::vector<HleHandler> display_list_handlers_;
