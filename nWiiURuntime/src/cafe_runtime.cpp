@@ -1,3 +1,4 @@
+#include "runtime/heap_oplog.h"
 #include "runtime/gx2_command_handler.h"
 #include "runtime/startup_trace.h"
 #include <string_view>
@@ -136,6 +137,11 @@ uint32_t scripted_pad_buttons(uint32_t swap) { return scripted_pad().buttons(swa
 
 // nxspeed2: progress markers / captures of NWIIU_PAD_SCRIPT (runtime/pad_script.h).
 void pad_script_marker(const char* kind, const char* text) {
+    // NWIIU_PAD_EVENT_LOG=1: every event with the renderer's swap (route authoring; cheap, no memory tracing)
+    static const bool log_all = NWII_CACHED_GETENV("NWIIU_PAD_EVENT_LOG") != nullptr;
+    if (log_all)
+        std::fprintf(stderr, "PAD-EVENT %s:%s rswap=%u\n", kind, text,
+                     oplog::swap_counter().load(std::memory_order_relaxed));
     const PadScript& script = scripted_pad();
     if (script.markers() == 0) return;
     if (const uint32_t seg = script.note(kind, text); seg != 0)
