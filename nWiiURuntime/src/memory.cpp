@@ -1004,7 +1004,9 @@ bool GuestMemory::write_bytes_bulk(uint32_t address,
                                    std::span<const uint8_t> input, uint32_t pc) {
     // nxslow: the paged store (no arena: a Switch NRO, which gets no memory window) copies page by page, the same
     // bytes the byte loop writes; before this every FSReadFile byte went through the checked write8 slow path there.
-    if (!(bulk_write_allowed() || bulk_write_paged_allowed()) ||
+    // (the paged-store condition lives here, not in memory.h: every recompiled shard includes that header)
+    const bool paged_ok = !arena_active() && !flat_base_ && !external() && !trace_on_;
+    if (!(bulk_write_allowed() || paged_ok) ||
         uint64_t{address} + input.size() > (uint64_t{1} << 32)) {
         return false;
     }
