@@ -944,6 +944,15 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertNotIn(str(source), launcher)
                 self.assertIn("NWIIU_USER_DIR", launcher)
 
+    def test_malformed_banner_skips_icon_not_build(self):
+        # A truncated U8 banner made the decoder raise struct.error, which escaped add_icon and failed the build.
+        res = self.root / "res"
+        res.mkdir()
+        for name, data in (("short.bnr", b"U\xaa8-\0\0\0\0"), ("empty.bnr", b""), ("junk.bnr", b"IMET" + bytes(60))):
+            with patch.object(build.sys, "stderr", StringIO()):
+                self.assertIsNone(build.add_icon(res, "wii", self.file(name, data)))
+        self.assertFalse((res / "icon.png").exists())
+
     def test_inspect_only(self):
         source = self.file("disc.iso", bytes(24) + build.WII_MAGIC)
         with ExitStack() as stack:

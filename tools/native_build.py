@@ -9,6 +9,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -918,7 +919,7 @@ def add_icon(res, platform, icon_source):
                  lambda src: native_icon.wii_banner_rgba(Path(src).read_bytes()))(icon_source)
         (res / "icon.png").write_bytes(native_icon.png_encode(*image))
         (res / "AppIcon.icns").write_bytes(native_icon.icns_encode(*image))
-    except (native_icon.IconError, OSError, ValueError, IndexError) as error:
+    except (native_icon.IconError, OSError, ValueError, IndexError, struct.error) as error:
         print(f"No app icon: {error}", file=sys.stderr)
         return None
     return "AppIcon"
