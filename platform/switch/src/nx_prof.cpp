@@ -13,8 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-extern "C" char __start__;
-
 namespace nwii::nx {
 namespace {
 struct Profiler {
@@ -30,6 +28,16 @@ struct Profiler {
     bool started{false};
 };
 Profiler* g_prof = nullptr;
+
+// The NRO's load address: the start of the code region holding this function (the .elf is linked at 0, so
+// pc - base = .elf address). `__start__` read 0 in the first build (b3R4), hence the memory query.
+uint64_t module_base() {
+    MemoryInfo mi{};
+    u32 pi = 0;
+    if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, reinterpret_cast<u64>(&module_base)))) return mi.addr;
+    return 0;
+}
+uint64_t g_base = 0;
 
 uint64_t sample(Handle h, prof::PcHist& hist, uint64_t& failures) {
     if (h == INVALID_HANDLE) return 0;
@@ -64,11 +72,11 @@ void write_window(Profiler& p, uint64_t swap) {
         std::fprintf(f, "#window %llu %llu %llu %llu base=0x%llx failures=%llu\n", static_cast<unsigned long long>(swap),
                      static_cast<unsigned long long>(p.guest.samples()), static_cast<unsigned long long>(p.render.samples()),
                      p.last_dump_tick ? ms(now - p.last_dump_tick) : 0ull,
-                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&__start__)),
+                     static_cast<unsigned long long>(g_base),
                      static_cast<unsigned long long>(p.pause_failures));
         std::fprintf(f, "#ticks guest %llu\n#ticks render %llu\n", p.guest_ticks ? ms(gt - p.guest_ticks) : 0ull,
                      p.render_ticks ? ms(rt - p.render_ticks) : 0ull);
-        const uint64_t base = reinterpret_cast<uintptr_t>(&__start__);
+        const uint64_t base = g_base;
         prof::write_rows(f, "guest", p.guest, base, 200);
         prof::write_rows(f, "render", p.render, base, 100);
         std::fclose(f);
@@ -103,6 +111,7 @@ void prof_main(void* arg) {
 
 void prof_start() {
     if (!prof::enabled(std::getenv("NWIIU_NX_PROF")) || g_prof != nullptr) return;
+    g_base = module_base();
     auto* p = new Profiler;
     p->period_ns = 1'000'000'000u / prof::sample_hz(std::getenv("NWIIU_NX_PROF_HZ"));
     p->every = prof::every_swaps(std::getenv("NWIIU_NX_PROF_EVERY"));
@@ -112,7 +121,7 @@ void prof_start() {
         p->started = true;
         g_prof = p;
         log("nxbest3: profiler on: %u Hz, window every %u swaps, prio 0x%X core 2, base=%p", 1'000'000'000u / p->period_ns,
-            p->every, threadplan::kProfiler, static_cast<void*>(&__start__));
+            p->every, threadplan::kProfiler, reinterpret_cast<void*>(g_base));
     } else {
         log("nxbest3: profiler thread failed rc=0x%x", rc);
         delete p;
