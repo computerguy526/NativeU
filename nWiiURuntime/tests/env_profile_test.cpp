@@ -921,11 +921,18 @@ void test_yoshi_nx_profile() {
     const auto nx = title_profile_vars("yoshi-nx", path.c_str());
     test::require(nx.found && nx.error.empty(), "yoshi-nx parses");
     for (const auto& [k, v] : plain.vars) {
+        if (k == "NWIIU_AUDIO_WALL_CLOCK") continue;  // nxbest3: the one Switch exception, checked below
         test::require(has(nx.vars, k.c_str(), v.c_str()), "yoshi-nx keeps every yoshi row: " + k);
     }
+    // nxbest3: swap-clock audio (wall clock = 91 AX callbacks per slow Switch frame) and no guest scan-buffer copy
+    test::require(has(nx.vars, "NWIIU_AUDIO_WALL_CLOCK", "0") && has(nx.vars, "NWIIU_SCAN_GUEST_SKIP", "1"),
+                  "yoshi-nx: swap-clock audio, guest scan copy skipped");
+    test::require(!has(plain.vars, "NWIIU_SCAN_GUEST_SKIP", "1") && !has(fast.vars, "NWIIU_SCAN_GUEST_SKIP", "1"),
+                  "the Mac yoshi profiles keep the guest scan copy");
     // the speed rows of yoshi-fast carry over unless the Switch profile names them
     static const char* const kSwitchRows[] = {"NWIIU_SHADER_OPTIMIZE", "NWIIU_MSL_SCALAR_REGS",
-        "NWIIU_METAL_PARALLEL_STAGES", "NWIIU_RENDER_THREAD_RING", "NWIIU_TEX_PRELOAD_THREADS", "NWIIU_SCAN_SKIP_DRC"};
+        "NWIIU_METAL_PARALLEL_STAGES", "NWIIU_RENDER_THREAD_RING", "NWIIU_TEX_PRELOAD_THREADS", "NWIIU_SCAN_SKIP_DRC",
+        "NWIIU_AUDIO_WALL_CLOCK"};
     for (const auto& [k, v] : fast.vars) {
         bool switch_row = false;
         for (const char* r : kSwitchRows) switch_row = switch_row || k == r;

@@ -233,3 +233,9 @@ NWIIU_SCAN_SKIP_DRC = "1"
 # re-dispatches 0) and a wider slice (fewer budget exits). Proven only together (ABBA nxgA/nxgB).
 NWIIU_INDIRECT_CHAIN = "1"
 NWIIU_SLICE_SLACK = "64"
+# nxbest3 (12-22): Switch hardware census (hw5/hw6): the wall-clock audio queued 33 AX frames = 91 callbacks per
+# 125 ms frame (11.4 ms in the capture alone); the swap clock is 5.6 per frame. The guest scan-buffer copy is
+# 19.6 ms/frame without the arena and nothing on the Switch reads it (the picture comes from the GPU target;
+# GX2GetLastFrame makes the copy on demand). Both overridable in env.txt.
+NWIIU_AUDIO_WALL_CLOCK = "0"
+NWIIU_SCAN_GUEST_SKIP = "1"
