@@ -323,6 +323,28 @@ uint32_t parse_addr(const std::string& v, std::string_view spec) {
     return static_cast<uint32_t>(a);
 }
 
+// lock60c: optional heap=rN + head=0xNN (both or neither) for the shadow index.
+void parse_heap(Params& p, std::map<std::string, std::string>& kv, std::string_view spec) {
+    const auto h = kv.find("heap");
+    const auto o = kv.find("head");
+    if (h == kv.end() && o == kv.end()) return;
+    if (h == kv.end() || o == kv.end()) {
+        throw std::runtime_error("HLE hook '" + std::string(spec) + "': heap= and head= go together");
+    }
+    p.heap = parse_reg(h->second, spec);
+    char* end = nullptr;
+    const unsigned long off = std::strtoul(o->second.c_str(), &end, 16);
+    if (o->second.empty() || *end != '\0' || off > 0xFFFF || (off & 3) != 0) {
+        throw std::runtime_error("HLE hook '" + std::string(spec) + "': head= must be a word-aligned hex offset");
+    }
+    p.head_off = static_cast<uint32_t>(off);
+    kv.erase(h);
+    kv.erase(kv.find("head"));
+    if (p.heap == p.node || p.heap == p.key || p.heap == p.tmp) {
+        throw std::runtime_error("HLE hook '" + std::string(spec) + "': heap register must differ");
+    }
+}
+
 struct Counters {
     std::atomic<uint64_t> calls{}, native{}, partial{}, declined{}, verified{},
         mismatches{}, count_mismatches{}, guest_instructions{};
@@ -370,6 +392,7 @@ Params parse(std::string_view spec) {
         p.tmp = parse_reg(take("tmp"), spec);
         p.exit_a = parse_addr(take("found"), spec);
         p.exit_b = parse_addr(take("end"), spec);
+        parse_heap(p, kv, spec);
     } else if (name == "ExpHeapAddrLoop") {
         p.kind = Kind::addr;
         p.node = parse_reg(take("node"), spec);
@@ -377,6 +400,7 @@ Params parse(std::string_view spec) {
         p.tmp = parse_reg(take("tmp"), spec);
         p.exit_a = parse_addr(take("below"), spec);
         p.exit_b = parse_addr(take("end"), spec);
+        parse_heap(p, kv, spec);
     } else if (name == "StrlenLoop") {
         p.kind = Kind::strlen_loop;
         p.node = parse_reg(take("cur"), spec);

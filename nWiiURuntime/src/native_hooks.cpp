@@ -2,6 +2,7 @@
 #include "runtime/cheats.h"
 #include "runtime/env_cache.h"
 #include "runtime/leaf_hooks.h"
+#include "runtime/heap_index.h"
 #include "runtime/lz.h"
 #include "runtime/patch_bypass.h"
 
@@ -142,6 +143,7 @@ struct HookState {
     std::map<uint32_t, uint32_t> leaf_exit_of;
     std::map<uint64_t, LeafPending> leaf_pending;
     std::set<uint64_t> leaf_active;
+    leaf::heapidx::Registry leaf_index;  // lock60c NWIIU_HLE_LEAF_INDEX
 };
 std::mutex g_hook_states_mutex;
 std::map<GuestMemory*, std::weak_ptr<HookState>> g_hook_states;
@@ -531,7 +533,7 @@ void lz11_exit_check(CPUContext& cpu, GuestMemory& memory) {
 // stack words and the instruction count at the exit checkpoint.
 uint64_t leaf_key(uint32_t r1, uint32_t hook) { return (uint64_t{r1} << 32) | hook; }
 
-void leaf_log_summary(const char* why) {
+void leaf_log_summary(const char* why, HookState* st = nullptr) {
     const leaf::Stats s = leaf::stats();
     std::fprintf(stderr,
                  "LEAF-HLE %s calls=%llu native=%llu partial=%llu declined=%llu "
@@ -544,6 +546,25 @@ void leaf_log_summary(const char* why) {
                  static_cast<unsigned long long>(s.mismatches),
                  static_cast<unsigned long long>(s.count_mismatches),
                  static_cast<unsigned long long>(s.guest_instructions));
+    if (leaf::heapidx::mode() != 0) {
+        leaf::heapidx::Stats x;
+        if (st != nullptr) {
+            std::lock_guard lock(st->mutex);
+            x = st->leaf_index.stats();
+        }
+        std::fprintf(stderr,
+                     "LEAF-INDEX %s mode=%d queries=%llu rebuilds=%llu rebuild_nodes=%llu repairs=%llu "
+                     "repair_nodes=%llu fallbacks=%llu skipped=%llu verified=%llu mismatches=%llu\n",
+                     why, leaf::heapidx::mode(), static_cast<unsigned long long>(x.queries),
+                     static_cast<unsigned long long>(x.rebuilds),
+                     static_cast<unsigned long long>(x.rebuild_nodes),
+                     static_cast<unsigned long long>(x.repairs),
+                     static_cast<unsigned long long>(x.repair_nodes),
+                     static_cast<unsigned long long>(x.fallbacks),
+                     static_cast<unsigned long long>(x.skipped_nodes),
+                     static_cast<unsigned long long>(x.verified),
+                     static_cast<unsigned long long>(x.mismatches));
+    }
 }
 
 void leaf_hook(CPUContext& cpu, GuestMemory& memory) {
@@ -569,7 +590,36 @@ void leaf_hook(CPUContext& cpu, GuestMemory& memory) {
         const uint64_t limit = cpu.native_instruction_endpoint > cpu.instruction_count
                                    ? cpu.native_instruction_endpoint - cpu.instruction_count
                                    : 1;
-        const leaf::Outcome o = leaf::run(p, cpu, memory, hook, limit);
+        // lock60c NWIIU_HLE_LEAF_INDEX: the heap walks are answered by the shadow free-list index
+        // (verify: by the walk, with the index result compared).
+        const int imode = p.indexable() ? leaf::heapidx::mode() : 0;
+        const uint32_t heap = imode != 0 ? cpu.gpr[p.heap] : 0;
+        leaf::Outcome o;
+        if (imode != 0) {
+            std::optional<leaf::Outcome> ix;
+            {
+                std::lock_guard lock(state->mutex);
+                ix = state->leaf_index.run(p, cpu, memory, hook, limit, heap, p.head_off);
+            }
+            if (imode == 2 || !ix) o = leaf::run(p, cpu, memory, hook, limit);
+            else o = *ix;
+            if (imode == 2 && ix) {
+                const bool bad = !leaf::heapidx::same(*ix, o);
+                std::lock_guard lock(state->mutex);
+                state->leaf_index.count_verify(bad);
+                const auto x = state->leaf_index.stats();
+                if (bad && x.mismatches <= 8) {
+                    std::fprintf(stderr,
+                                 "LEAF-INDEX mismatch #%llu at=%08X heap=%08X start=%08X key=%08X idx(pc=%08X n=%llu node=%08X) "
+                                 "walk(pc=%08X n=%llu node=%08X)\n",
+                                 static_cast<unsigned long long>(x.mismatches), hook, heap, cpu.gpr[p.node],
+                                 cpu.gpr[p.key], ix->pc, static_cast<unsigned long long>(ix->count),
+                                 ix->gpr[p.node], o.pc, static_cast<unsigned long long>(o.count), o.gpr[p.node]);
+                }
+            }
+        } else {
+            o = leaf::run(p, cpu, memory, hook, limit);
+        }
         if (o.ok) {
             try {
                 leaf::apply(o, cpu, memory, hook);
@@ -577,12 +627,24 @@ void leaf_hook(CPUContext& cpu, GuestMemory& memory) {
                 // A stack store faulted before any register changed; the
                 // guest code repeats the same stores and faults precisely.
                 leaf::detail::count_declined();
+                if (imode != 0) {
+                    std::lock_guard lock(state->mutex);
+                    state->leaf_index.invalidate_all();
+                }
                 request_patch_bypass(cpu, hook);
                 return;
             }
+            if (imode != 0) {
+                std::lock_guard lock(state->mutex);
+                state->leaf_index.note_result(heap, o.gpr[p.node]);
+            }
             const uint64_t n = leaf::detail::count_native(o.partial, o.count);
-            if ((n & 0xFFFF) == 0) leaf_log_summary("summary");
+            if ((n & 0xFFFF) == 0) leaf_log_summary("summary", state.get());
             return;
+        }
+        if (imode != 0) {  // the guest walks (and may change the list) without the index seeing it
+            std::lock_guard lock(state->mutex);
+            state->leaf_index.invalidate_all();
         }
         const uint64_t d = leaf::detail::count_declined();
         if (d <= 8 || (d & (d - 1)) == 0) {

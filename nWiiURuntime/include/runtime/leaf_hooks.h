@@ -42,6 +42,11 @@ struct Params {
     Kind kind = Kind::fit;
     uint32_t node = 0, key = 0, tmp = 0;  // registers (cur = node for strlen)
     uint32_t exit_a = 0, exit_b = 0;      // found/below/exit/tail ; end (0 = none)
+    // lock60c (fit / addr, optional): heap=rN (register holding the heap object) and head=0xNN (offset of
+    // its free-list head word) enable the shadow free-list index (runtime/heap_index.h).
+    uint32_t heap = kNoReg, head_off = 0;
+    static constexpr uint32_t kNoReg = 0xFFu;
+    bool indexable() const { return (kind == Kind::fit || kind == Kind::addr) && heap != kNoReg; }
 };
 
 // One native run of a hook at `hook`. ok=false: decline (nothing was written).
