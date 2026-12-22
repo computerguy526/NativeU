@@ -81,4 +81,30 @@ inline VpadInput merge_pad_samples(const VpadInput& main, const VpadInput& pad) 
     return out;
 }
 
+// nxinput: press stretch (NWIIU_PAD_MIN_READS=n, 0/unset = off). At low frame rates (Switch NRO: 5-20 fps on the
+// title) a normal tap lasts one VPADRead or falls between two reads, and the title ignores it (Ryujinx: single-read
+// A presses never left the boot screen; the pad script holds A for 4 swaps). Every button that went down -- seen by
+// the guest read (held now, not held at the previous read) or caught between reads by the pad thread (`downs`) --
+// is reported held for at least n consecutive reads. Pure; unit tested (pad_press_stretch_test).
+struct PressStretch {
+    uint8_t left[32]{};
+    uint32_t prev{0};
+    uint32_t apply(uint32_t held, uint32_t downs, unsigned min_reads) {
+        const uint32_t start = downs | (held & ~prev);
+        prev = held;
+        if (min_reads == 0) return held;
+        const uint8_t n = static_cast<uint8_t>(min_reads > 255 ? 255 : min_reads);
+        uint32_t out = held;
+        for (int b = 0; b < 32; ++b) {
+            const uint32_t m = 1u << b;
+            if (start & m) left[b] = n;
+            if (left[b] != 0) {
+                out |= m;
+                --left[b];
+            }
+        }
+        return out;
+    }
+};
+
 }  // namespace nwii::runtime

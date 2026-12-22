@@ -1239,7 +1239,18 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         const bool pro_only = kpad_pro_mode() == kpad_pro::Mode::pro &&
                                               padscore_.state().kpad_pro_samples != 0;
                         const uint32_t scripted = pro_only ? 0u : scripted_pad_buttons(input_swap);
-                        const uint32_t host_buttons = pro_only ? 0u : host.buttons;
+                        // nxinput: NWIIU_PAD_MIN_READS=n: every host press is held for >= n reads
+                        // (taps shorter than a frame are caught by the pad thread's edge accumulator).
+                        static const unsigned min_reads = [] {
+                            const char* v = NWII_CACHED_GETENV("NWIIU_PAD_MIN_READS");
+                            const unsigned n = v ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : 0u;
+                            if (n != 0) std::fprintf(stderr, "PAD-MIN-READS n=%u (press stretch on)\n", n);
+                            return n;
+                        }();
+                        const uint32_t downs = (min_reads != 0 && fast_pad_downs_ != nullptr && !script_only)
+                            ? fast_pad_downs_->exchange(0, std::memory_order_acquire) : 0u;
+                        const uint32_t host_buttons =
+                            pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
                         uint32_t held = host_buttons | scripted;
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
