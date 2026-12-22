@@ -3,7 +3,7 @@
 // nustate (2026-12-21): save states for NativeU titles (debug feature, default
 // off). Design + limits: work/research/nustate-2026-12-21.md (local).
 //
-//   NWIIU_STATE=1                 F10 saves a state (keep playing), F11 relaunches
+//   NWIIU_STATE=1                 Shift+= (or F10) saves a state (keep playing), Shift+- (or F11) relaunches
 //                                 the game into the latest state of this title
 //   NWIIU_STATE_DIR=<dir>         where states go (default $NWIIU_USER_DIR/states,
 //                                 else ./states)

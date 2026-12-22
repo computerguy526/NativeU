@@ -719,7 +719,7 @@ void at_run_boundary(Machine& machine) {
     if (g_relaunch_req.exchange(false)) {
         const auto latest = latest_state(state_dir());
         if (!latest) {
-            set_status("LOAD no state yet (F10 saves one)");
+            set_status("LOAD no state yet (Shift+= saves one)");
         } else {
             try {
                 std::ifstream in(*latest, std::ios::binary);

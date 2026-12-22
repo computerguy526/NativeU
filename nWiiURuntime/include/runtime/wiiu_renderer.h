@@ -455,20 +455,26 @@ public:
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
             }
-            // nustate (savestate.h, NWIIU_STATE=1): F10 saves a state, F11 (or
-            // Shift+F10) relaunches into the latest one. Not passed to the pad.
-            if (event.type == SDL_EVENT_KEY_DOWN && savestate::enabled() &&
-                (event.key.scancode == SDL_SCANCODE_F10 ||
-                 event.key.scancode == SDL_SCANCODE_F11)) {
-                if (!event.key.repeat) {
-                    if (event.key.scancode == SDL_SCANCODE_F11 ||
-                        (event.key.mod & SDL_KMOD_SHIFT) != 0) {
-                        savestate::request_relaunch_latest();
-                    } else {
-                        savestate::request_save("F10");
+            // nustate (savestate.h, NWIIU_STATE=1): Shift+= (or F10) saves a state,
+            // Shift+- (or F11 / Shift+F10) relaunches into the latest one. Mac F-keys
+            // are often media keys, hence the Shift+= / Shift+- pair. Not passed to the pad.
+            if (event.type == SDL_EVENT_KEY_DOWN && savestate::enabled()) {
+                const SDL_Scancode sc = event.key.scancode;
+                const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
+                const bool save_key = sc == SDL_SCANCODE_F10 && !shift;
+                const bool load_key = sc == SDL_SCANCODE_F11 || (sc == SDL_SCANCODE_F10 && shift);
+                const bool save_eq = sc == SDL_SCANCODE_EQUALS && shift;
+                const bool load_minus = sc == SDL_SCANCODE_MINUS && shift;
+                if (save_key || load_key || save_eq || load_minus) {
+                    if (!event.key.repeat) {
+                        if (load_key || load_minus) {
+                            savestate::request_relaunch_latest();
+                        } else {
+                            savestate::request_save(save_eq ? "Shift+=" : "F10");
+                        }
                     }
+                    continue;
                 }
-                continue;
             }
             input_controls_.handle(event, menu_controls_);
             if (!gamepad_display_.handle(event)) {
