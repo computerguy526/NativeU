@@ -460,6 +460,14 @@ public:
                        static_cast<bool>(live_wait_);
     }
     bool render_live() const { return render_live_; }
+    // ddfast NWIIU_DD_FAST: the renderer's DrawDone fence (waits for what the
+    // guest could observe, counts). Only used with RENDER_THREAD_FRAMES=0;
+    // the swap fence never goes through it.
+    void set_render_live_dd(std::function<void()> fence, bool log_callback = false) {
+        live_dd_fence_ = std::move(fence);
+        live_dd_cb_logged_ = !log_callback;
+    }
+    bool render_live_dd() const { return static_cast<bool>(live_dd_fence_); }
     // csrender stage 2b: the guest-RAM path of a surface request that was
     // queued without a wait and that the renderer did not handle (a
     // misprediction). Reads the descriptors from `descriptors` (by-value
@@ -634,6 +642,8 @@ private:
     bool render_live_{};
     std::function<uint64_t()> live_ticket_;
     std::function<void(uint64_t, int)> live_wait_;
+    std::function<void()> live_dd_fence_;  // ddfast
+    bool live_dd_cb_logged_{true};
     Gx2SurfaceHook live_surface_;
     std::function<uint64_t()> live_completed_;
     // csrender F5: released replay blocks not yet safe to reuse (ticket order).
@@ -668,6 +678,11 @@ private:
     // DrawDone. frames 0: everything queued. frames 1: the previous frame.
     void live_frame_fence(int kind, bool is_swap) {
         if (!render_live_) return;
+        if (!is_swap && live_frames_ == 0 && live_dd_fence_) {
+            live_dd_fence_();
+            live_frame_fenced_ = true;
+            return;
+        }
         const uint64_t now = live_ticket_();
         if (live_frames_ == 0) {
             live_wait_(now, kind);

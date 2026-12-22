@@ -4126,6 +4126,12 @@ runtime.register_handler(
             // timestamp to retire): everything queued is executed on return.
             live_frame_fence(rthread::kFenceDrawDone, false);
             ++state_.flush_count;
+            if (live_dd_fence_ && !live_dd_cb_logged_ && guest_events_[1].function) {
+                // ddfast: the bottom-of-pipe callback now fires before unobservable commands ran
+                live_dd_cb_logged_ = true;
+                std::fprintf(stderr, "DD-FAST callback event1 fn=%08X data=%08X (fires at DrawDone return)\n",
+                             guest_events_[1].function, guest_events_[1].data);
+            }
             signal_guest_event(1);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
