@@ -9056,57 +9056,6 @@ private:
         so_stats_ = {};
     }
 
-    // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
-    // batches; synchronous mode keeps one round trip per stream-out draw.
-    bool so_batching() const { return so_batch_mode_ != 0 && current_live_ != nullptr && gpu_; }
-    void so_flush(sobatch::Reason why) {
-        if (so_batch_.empty()) return;
-        cpprof::EventScope cp_so(cpprof::EvSo);
-        cpprof::count(cpprof::SoWaits);
-        const uint64_t t0 = cpprof::now_ns();
-        std::vector<uint32_t> out;
-        bool ok = true;
-        try {
-            out = gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords());
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "STREAM-OUT batch of %zu failed: %s\n", so_batch_.size(), e.what());
-            ok = false;
-        }
-        if (ok) {
-            for (const auto& job : so_batch_.jobs()) {
-                for (uint32_t i = 0; i < job.write_count; ++i) {
-                    const auto& w = job.writes[i];
-                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + w.out_dword);
-                    image_.memory.write_bytes(w.address, std::span<const uint8_t>(bytes, w.bytes), 0);
-                    stream_cache_.invalidate_range(w.address, w.address + w.bytes);
-                }
-                ++so_draws_;
-                cpprof::count(cpprof::SoDraws);
-            }
-        }
-        so_stats_.jobs += so_batch_.size();
-        ++so_stats_.flushes;
-        ++so_stats_.reasons[why];
-        so_stats_.wait_ns += cpprof::now_ns() - t0;
-        so_batch_.clear();
-    }
-    void so_report(unsigned long long swap) {
-        if (so_batch_mode_ == 0 || so_stats_.flushes == 0) return;
-        std::string reasons;
-        for (uint32_t i = 0; i < sobatch::kReasons; ++i) {
-            char text[48];
-            std::snprintf(text, sizeof text, " %s=%llu", sobatch::kReasonNames[i],
-                          static_cast<unsigned long long>(so_stats_.reasons[i]));
-            reasons += text;
-        }
-        framelog::print("SO-BATCH swap=%llu jobs=%llu flushes=%llu jobs_per_flush=%.2f ms_per_flush=%.3f%s\n",
-                        swap, static_cast<unsigned long long>(so_stats_.jobs),
-                        static_cast<unsigned long long>(so_stats_.flushes),
-                        static_cast<double>(so_stats_.jobs) / static_cast<double>(so_stats_.flushes),
-                        so_stats_.wait_ns / 1e6 / static_cast<double>(so_stats_.flushes), reasons.c_str());
-        so_stats_ = {};
-    }
-
     void draw(const Gx2State& state) {
         framecost::Scope draw_cost(framecost::Draw);
         // yoshidraw NWIIU_SO_BATCH: pending stream-out records this draw (or
