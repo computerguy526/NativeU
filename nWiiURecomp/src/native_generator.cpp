@@ -1297,6 +1297,15 @@ std::string generate_native(
     const auto copy_edge = !collect && std::find(chain.begin(), chain.end(), start_address) != chain.end()
         ? counted_copy_edge(instructions) : std::string{};
     const bool batch = options != nullptr && options->batch_accounting;
+    // nxguest --indirect-chain: a block ending in bclr / bcctr (no static taken
+    // target) tail-calls the executor's registered block for cpu.pc when the
+    // runtime publishes the table (NWIIU_INDIRECT_CHAIN=1), instead of
+    // returning to the dispatcher that would make the same lookup.
+    const bool indirect_tail = options != nullptr && options->chain &&
+        options->fast_guard && options->indirect_chain && !collect &&
+        terminator.opcode() == 19 &&
+        (terminator.extended_opcode() == 16 || terminator.extended_opcode() == 528);
+    const bool fast = options != nullptr && options->fast_guard;
     const bool paired = use_paired_loads(instructions);
     const auto regions = selected_native_regions(instructions);
     std::ostringstream output;
@@ -1312,7 +1321,7 @@ std::string generate_native(
     if (batch) {
         output << "#include \"runtime/batch_accounting.h\"\n";
     }
-    if (!chain.empty()) {
+    if (!chain.empty() || indirect_tail) {
         output << "#include \"runtime/block_chain.h\"\n"
                   "#if NWII_CAN_CHAIN\n";
         if (resume) {
@@ -1390,21 +1399,31 @@ std::string generate_native(
                << ";\n";
     }
     if (collect) emit_outcome(output, terminator);
-    if (!chain.empty()) {
+    if (!chain.empty() || indirect_tail) {
         // Guarded tail call into a static successor: the same tests the shard
         // dispatcher and the executor make before entering a block, so
         // pre-emption points do not move (block_chain.h).
         const bool lean = options->lean_guard;
+        // nxguest --fast-guard: one bound per edge (chain_fast); the gate,
+        // executor and patch tests are folded into cpu.chain_endpoint.
+        const auto guard = [&](uint32_t pc, uint64_t n) {
+            std::ostringstream text;
+            if (fast)
+                text << "nwii::runtime::chain_fast(cpu, " << n << ")";
+            else
+                text << (lean ? "nwii::runtime::chain_ok_lean(cpu, "
+                              : "nwii::runtime::chain_ok(cpu, ")
+                     << hex32(pc) << ", " << n << ")";
+            return text.str();
+        };
         output << "#if NWII_CAN_CHAIN\n"
-               << (lean ? "    if (nwii::runtime::g_chain_gate.enabled) {\n"
-                        : "    if (nwii::runtime::g_block_chain) {\n");
+               << (fast ? "    {\n"
+                   : lean ? "    if (nwii::runtime::g_chain_gate.enabled) {\n"
+                          : "    if (nwii::runtime::g_block_chain) {\n");
         for (const uint32_t successor : chain) {
             const auto& target = options->chain_targets.at(successor);
-            output << "        if (cpu.pc == " << hex32(successor)
-                   << (lean ? " && nwii::runtime::chain_ok_lean(cpu, "
-                            : " && nwii::runtime::chain_ok(cpu, ")
-                   << hex32(successor)
-                   << ", " << target.instruction_count << ")) {\n";
+            output << "        if (cpu.pc == " << hex32(successor) << " && "
+                   << guard(successor, target.instruction_count) << ") {\n";
             if (collect)
                 output << "            nwii::runtime::edges::hit(" << hex32(start_address)
                        << ", cpu.pc, outcome);\n";
@@ -1413,16 +1432,23 @@ std::string generate_native(
             if (resume) {
                 const auto& next = options->chain_targets.at(*resume);
                 output << "            " << target.symbol << "(cpu, memory);\n"
-                       << "            if (cpu.running && cpu.pc == " << hex32(*resume)
-                       << (lean ? " && nwii::runtime::g_chain_gate.enabled && nwii::runtime::chain_ok_lean(cpu, "
-                                : " && nwii::runtime::g_block_chain && nwii::runtime::chain_ok(cpu, ")
-                       << hex32(*resume) << ", " << next.instruction_count << "))\n"
+                       << "            if (cpu.running && cpu.pc == " << hex32(*resume);
+                if (fast)
+                    output << " && " << guard(*resume, next.instruction_count) << ")\n";
+                else
+                    output << (lean ? " && nwii::runtime::g_chain_gate.enabled && nwii::runtime::chain_ok_lean(cpu, "
+                                    : " && nwii::runtime::g_block_chain && nwii::runtime::chain_ok(cpu, ")
+                           << hex32(*resume) << ", " << next.instruction_count << "))\n";
+                output
                        << "                NWII_MUSTTAIL return " << next.symbol << "(cpu, memory);\n";
             } else {
                 output << "            NWII_MUSTTAIL return " << target.symbol << "(cpu, memory);\n";
             }
             output << "        }\n";
         }
+        if (indirect_tail)
+            output << "        if (const auto next = nwii::runtime::indirect_target(cpu))\n"
+                      "            NWII_MUSTTAIL return next(cpu, memory);\n";
         output << "    }\n#endif\n";
     }
     if (collect) {

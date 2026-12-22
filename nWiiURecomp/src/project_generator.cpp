@@ -765,6 +765,8 @@ ProjectSummary generate_native_project(
     NativeBlockOptions block_options;
     block_options.batch_accounting = options.batch_accounting;
     block_options.lean_guard = options.lean_guard;
+    block_options.fast_guard = options.fast_guard;
+    block_options.indirect_chain = options.fast_guard && options.indirect_chain;
     if (options.chain_blocks) {
         block_options.chain = true;
         const bool leaves = emit_leaf_chains();

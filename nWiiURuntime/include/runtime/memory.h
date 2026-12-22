@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/env_cache.h"
+#include "runtime/hot_inline.h"
 
 #include <algorithm>
 #include <array>
@@ -106,14 +107,101 @@ public:
         const uint8_t attr = fast_attr_[address >> 12];
         return (attr & span) || ((attr & one) && (address & (kPageSize - 1)) <= kPageSize - sizeof(T));
     }
-    uint8_t read8(uint32_t address, uint32_t pc) const {
+    // nxguest: split accessors. *_hot is the inline part (one attribute load, one bit test, the access);
+    // everything else (the in-page second chance on the last fast page of a run, the flat mapping, the
+    // slow path) is in one cold out-of-line *_miss per width. Same result as the legacy accessors for every
+    // address (memory_fast_test fuzzes both); GCC builds (NWII_HOT_INLINE) route read*/write* through them.
+    template <class T>
+    static constexpr uint8_t span_bit(bool write) {
+        // A byte never crosses a page: the plain fast bit is enough.
+        return sizeof(T) == 1 ? (write ? kFastWrite : kFastRead) : (write ? kSpanWrite : kSpanRead);
+    }
+    template <class T>
+    static T swap_bytes(T raw) {
+        if constexpr (sizeof(T) == 1) return raw;
+        else if constexpr (sizeof(T) == 2) return NWII_BSWAP16(raw);
+        else if constexpr (sizeof(T) == 4) return NWII_BSWAP32(raw);
+        else return NWII_BSWAP64(raw);
+    }
+    // The guest arena is accessed through an alignment-1 alias of T itself, not through memcpy on a byte
+    // pointer: a byte store may alias every object (GCC then reloads fast_attr_ and every CPUContext field
+    // after each guest store), a T store only aliases T. Guest bytes are only ever accessed as these
+    // integer types or as raw bytes, never as host pointers or the CPUContext.
+#if defined(__GNUC__) || defined(__clang__)
+    template <class T>
+    using unaligned_t [[gnu::aligned(1)]] = T;
+#else
+    template <class T>
+    using unaligned_t = T;
+#endif
+    template <class T>
+    NWII_FORCE_INLINE T load_hot(uint32_t address, uint32_t pc) const {
+        if (fast_attr_[address >> 12] & span_bit<T>(false)) [[likely]] {
+            return swap_bytes<T>(*reinterpret_cast<const unaligned_t<T>*>(fast_attr_ + kAttrBytes + address));
+        }
+        return load_miss<T>(address, pc);
+    }
+    template <class T>
+    NWII_FORCE_INLINE void store_hot(uint32_t address, T value, uint32_t pc) {
+        if (fast_attr_[address >> 12] & span_bit<T>(true)) [[likely]] {
+            *reinterpret_cast<unaligned_t<T>*>(fast_attr_ + kAttrBytes + address) = swap_bytes<T>(value);
+            return;
+        }
+        store_miss<T>(address, value, pc);
+    }
+    template <class T>
+    NWII_COLD_PATH T load_miss(uint32_t address, uint32_t pc) const {
+        const bool fast = sizeof(T) == 1 ? (fast_attr_[address >> 12] & kFastRead) != 0
+                                         : fast_ok<T>(address, kFastRead, kSpanRead);
+        if (fast) {
+            T raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+            return swap_bytes<T>(raw);
+        }
+        if (flat_base_ != nullptr) {
+            T raw;
+            std::memcpy(&raw, flat_base_ + address, sizeof raw);
+            return swap_bytes<T>(raw);
+        }
+        if constexpr (sizeof(T) == 1) return read8_slow(address, pc);
+        else if constexpr (sizeof(T) == 2) return read16_slow(address, pc);
+        else if constexpr (sizeof(T) == 4) return read32_slow(address, pc);
+        else return read64_slow(address, pc);
+    }
+    template <class T>
+    NWII_COLD_PATH void store_miss(uint32_t address, T value, uint32_t pc) {
+        const bool fast = sizeof(T) == 1 ? (fast_attr_[address >> 12] & kFastWrite) != 0
+                                         : fast_ok<T>(address, kFastWrite, kSpanWrite);
+        if (fast) {
+            const T raw = swap_bytes<T>(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
+        if (flat_base_ != nullptr) {
+            const T raw = swap_bytes<T>(value);
+            std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+            return;
+        }
+        if constexpr (sizeof(T) == 1) write8_slow(address, value, pc);
+        else if constexpr (sizeof(T) == 2) write16_slow(address, value, pc);
+        else if constexpr (sizeof(T) == 4) write32_slow(address, value, pc);
+        else write64_slow(address, value, pc);
+    }
+    NWII_HOT_ATTR uint8_t read8(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint8_t>(address, pc);
+#else
         if (fast_attr_[address >> 12] & kFastRead) [[likely]]
             return (fast_attr_ + kAttrBytes)[address];
         if (flat_base_ != nullptr)
             return flat_base_[address];
         return read8_slow(address, pc);
+#endif
     }
-    uint16_t read16(uint32_t address, uint32_t pc) const {
+    NWII_HOT_ATTR uint16_t read16(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint16_t>(address, pc);
+#else
         if (fast_ok<uint16_t>(address, kFastRead, kSpanRead)) [[likely]] {
             uint16_t raw;
             std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
@@ -125,8 +213,12 @@ public:
             return NWII_BSWAP16(raw);
         }
         return read16_slow(address, pc);
+#endif
     }
-    uint32_t read32(uint32_t address, uint32_t pc) const {
+    NWII_HOT_ATTR uint32_t read32(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint32_t>(address, pc);
+#else
         if (fast_ok<uint32_t>(address, kFastRead, kSpanRead)) [[likely]] {
             uint32_t raw;
             std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
@@ -138,8 +230,12 @@ public:
             return NWII_BSWAP32(raw);
         }
         return read32_slow(address, pc);
+#endif
     }
-    uint64_t read64(uint32_t address, uint32_t pc) const {
+    NWII_HOT_ATTR uint64_t read64(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint64_t>(address, pc);
+#else
         if (fast_ok<uint64_t>(address, kFastRead, kSpanRead)) [[likely]] {
             uint64_t raw;
             std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
@@ -151,8 +247,12 @@ public:
             return NWII_BSWAP64(raw);
         }
         return read64_slow(address, pc);
+#endif
     }
-    void write8(uint32_t address, uint8_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write8(uint32_t address, uint8_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint8_t>(address, value, pc);
+#else
         if (fast_attr_[address >> 12] & kFastWrite) [[likely]] {
             (fast_attr_ + kAttrBytes)[address] = value;
             return;
@@ -162,8 +262,12 @@ public:
             return;
         }
         write8_slow(address, value, pc);
+#endif
     }
-    void write16(uint32_t address, uint16_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write16(uint32_t address, uint16_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint16_t>(address, value, pc);
+#else
         if (fast_ok<uint16_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
             const uint16_t raw = NWII_BSWAP16(value);
             std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
@@ -175,8 +279,12 @@ public:
             return;
         }
         write16_slow(address, value, pc);
+#endif
     }
-    void write32(uint32_t address, uint32_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write32(uint32_t address, uint32_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint32_t>(address, value, pc);
+#else
         if (fast_ok<uint32_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
             const uint32_t raw = NWII_BSWAP32(value);
             std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
@@ -188,8 +296,12 @@ public:
             return;
         }
         write32_slow(address, value, pc);
+#endif
     }
-    void write64(uint32_t address, uint64_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write64(uint32_t address, uint64_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint64_t>(address, value, pc);
+#else
         if (fast_ok<uint64_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
             const uint64_t raw = NWII_BSWAP64(value);
             std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
@@ -201,6 +313,7 @@ public:
             return;
         }
         write64_slow(address, value, pc);
+#endif
     }
     // Non-faulting probe for a straight-line native region. Borrow only
     // until the next mapping change or callback. The same full-page flags

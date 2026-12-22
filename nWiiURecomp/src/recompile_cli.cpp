@@ -208,6 +208,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> chain_blocks;
     std::optional<bool> batch_accounting;
     std::optional<bool> lean_guard;
+    std::optional<bool> fast_guard;
+    std::optional<bool> indirect_chain;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -230,6 +232,14 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             lean_guard = true;
         } else if (arguments[index] == "--no-lean-guard") {
             lean_guard = false;
+        } else if (arguments[index] == "--fast-guard") {
+            fast_guard = true;
+        } else if (arguments[index] == "--no-fast-guard") {
+            fast_guard = false;
+        } else if (arguments[index] == "--indirect-chain") {
+            indirect_chain = true;
+        } else if (arguments[index] == "--no-indirect-chain") {
+            indirect_chain = false;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -266,7 +276,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] "
+                 "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
@@ -288,6 +299,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             batch_accounting.value_or(config.generator_batch_accounting);
         project_options.lean_guard =
             lean_guard.value_or(config.generator_lean_guard);
+        project_options.fast_guard =
+            fast_guard.value_or(config.generator_fast_guard);
+        project_options.indirect_chain =
+            indirect_chain.value_or(config.generator_indirect_chain);
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -298,6 +313,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             std::fprintf(stderr,
                          "warning: --lean-guard has no effect without "
                          "--chain-blocks\n");
+        }
+        if ((project_options.fast_guard && !project_options.chain_blocks) ||
+            (project_options.indirect_chain && !project_options.fast_guard)) {
+            std::fprintf(stderr,
+                         "warning: --fast-guard needs --chain-blocks and "
+                         "--indirect-chain needs --fast-guard\n");
         }
         const auto image = analyzer::load_rpx(positional[0], config.target);
         if (!edge_path.empty()) {
@@ -335,6 +356,11 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                     ? (project_options.chain_blocks ? " lean-guard=on"
                                                     : " lean-guard=on (inactive)")
                     : "")
+             << (project_options.fast_guard && project_options.chain_blocks
+                     ? " fast-guard=on" : "")
+             << (project_options.indirect_chain && project_options.fast_guard &&
+                         project_options.chain_blocks
+                     ? " indirect-chain=on" : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");

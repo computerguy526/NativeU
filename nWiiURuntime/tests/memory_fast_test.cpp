@@ -316,6 +316,69 @@ void test_span_bits() {
     test::require(a == b, "span: bytes identical");
 }
 
+// nxguest: the split accessors (load_hot/store_hot inline + one cold *_miss) that GCC builds route
+// read*/write* through must give the legacy accessors' result (value or fault) for every address and
+// width: run-end pages (span bit clear, second chance in the miss), page crossings into RW/RO/partial/
+// unmapped pages, read-only stores, and every store mode (legacy store = all-zero attribute table, so the
+// hot path always misses). Twin memories, one written through each path; bytes compared at the end.
+template <class T>
+void split_same(GuestMemory& a, GuestMemory& b, uint32_t address, uint64_t value, const char* what) {
+    test::require(run([&] { return uint64_t{a.read8(address, 7)}; }) ==
+                      run([&] { return uint64_t{b.template load_hot<uint8_t>(address, 7)}; }), what);
+    if constexpr (sizeof(T) == 2)
+        test::require(run([&] { return uint64_t{a.read16(address, 7)}; }) ==
+                          run([&] { return uint64_t{b.template load_hot<uint16_t>(address, 7)}; }), what);
+    if constexpr (sizeof(T) == 4)
+        test::require(run([&] { return uint64_t{a.read32(address, 7)}; }) ==
+                          run([&] { return uint64_t{b.template load_hot<uint32_t>(address, 7)}; }), what);
+    if constexpr (sizeof(T) == 8)
+        test::require(run([&] { return a.read64(address, 7); }) ==
+                          run([&] { return b.template load_hot<uint64_t>(address, 7); }), what);
+    const auto legacy_store = [&] {
+        if constexpr (sizeof(T) == 1) a.write8(address, static_cast<uint8_t>(value), 9);
+        else if constexpr (sizeof(T) == 2) a.write16(address, static_cast<uint16_t>(value), 9);
+        else if constexpr (sizeof(T) == 4) a.write32(address, static_cast<uint32_t>(value), 9);
+        else a.write64(address, value, 9);
+        return 0ull;
+    };
+    test::require(run(legacy_store) ==
+                      run([&] { b.template store_hot<T>(address, static_cast<T>(value), 9); return 0ull; }), what);
+}
+
+void test_split_hot_accessors() {
+    for (const GmemMode mode : {GmemMode::fast, GmemMode::arena, GmemMode::legacy}) {
+        GuestMemory a(mode), b(mode);
+        for (auto* m : {&a, &b}) {
+            m->map(0x50000000, 0x3000, {true, true, false});   // a run of 3 RW pages (last: no span bit)
+            m->map(0x50003000, 0x1000, {true, false, false});  // RO page after it
+            m->map(0x50005000, 0x1000, {true, true, false});
+            m->map(0x50006000, 0x800, {true, true, false});    // partial page
+            for (uint32_t page = 0x50000000; page < 0x50007000; page += 0x1000)
+                if (page != 0x50004000) try { m->write8(page, 1, 0); } catch (const GuestFault&) {}
+        }
+        uint64_t value = 0x0123456789ABCDEFull;
+        for (const uint32_t base : {0x50000000u, 0x50001000u, 0x50002000u, 0x50003000u, 0x50005000u, 0x50006000u}) {
+            for (uint32_t off = 0; off < 0x1000; off += (off < 8 || off > 0xFF0) ? 1 : 0x99) {
+                value = value * 6364136223846793005ull + 1442695040888963407ull;
+                split_same<uint8_t>(a, b, base + off, value, "split: 8-bit");
+                split_same<uint16_t>(a, b, base + off, value, "split: 16-bit");
+                split_same<uint32_t>(a, b, base + off, value, "split: 32-bit");
+                split_same<uint64_t>(a, b, base + off, value, "split: 64-bit");
+            }
+        }
+        for (const uint32_t address : {0x4FFFFFFCu, 0x50003FFEu, 0x50004000u, 0x50006FFCu, 0x50007000u})
+            split_same<uint32_t>(a, b, address, 0x55AA55AAu, "split: unmapped / crossing into unmapped");
+        std::vector<uint8_t> x(0x7000), y(0x7000);
+        for (uint32_t page = 0; page < 0x7000; page += 0x1000) {
+            if (page == 0x4000) continue;
+            const uint32_t size = page == 0x6000 ? 0x800 : 0x1000;
+            a.read_bytes(0x50000000 + page, std::span(x).subspan(page, size), 0);
+            b.read_bytes(0x50000000 + page, std::span(y).subspan(page, size), 0);
+        }
+        test::require(x == y, "split: bytes identical after the stores");
+    }
+}
+
 void test_trace_env_disables_bits() {
     setenv("NWIIU_FS_TRACE", "1", 1);
     GuestMemory traced(GmemMode::fast);
@@ -457,6 +520,7 @@ int main() {
     test_untouched_and_first_write();
     test_cross_page();
     test_span_bits();
+    test_split_hot_accessors();
     test_trace_env_disables_bits();
     test_fetch_permissions();
     test_atomics_patch_fetch_move();
