@@ -15,6 +15,22 @@ title_id     = "0005000010184E00"
 sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb"
 
 [hle_hooks]
+# heaphook 2026-12-22: native leaf-loop hooks (runtime/leaf_hooks.h), installed only with
+# NWIIU_HLE_LEAF=1 (=verify runs the guest code too and compares every register / CR / XER / LR /
+# stack word at the exit). Default off: these rows only make the generated code test for a patch at
+# these block starts. 1-4 respawn bursts (~110 ms of guest CPU): expanded-heap first-fit scan,
+# address-ordered free-list insertion scan, the string dictionary (trie) lookup and two strlen loops.
+"02BBFD30" = "ExpHeapFitLoop(node=r27,req=r29,tmp=r0,found=02BBFD3C,end=02BBFEB8)"
+"02BC00A0" = "ExpHeapAddrLoop(node=r7,blk=r29,tmp=r0,below=02BC00A8,end=02BC0110)"
+"02C44910" = "ResDicFind(tail=02C449DC)"
+"02C44A0C" = "StrlenLoop(cur=r12,tmp=r0,exit=02C44A18)"
+"02C44A7C" = "StrlenLoop(cur=r12,tmp=r11,exit=02C44A88)"
+# Cheats (yoshicheat 2026-12-22), off unless named in NWIIU_CHEATS (runtime/cheats.h). invuln: the player
+# health setter (this = player, health word at +0x5C4, clamped 0..20) stores its new value at this block;
+# raising r0 to the stored value first means damage never lowers health while hearts/healing still raise
+# it. Same site as the public "infinite hearts" ELF patch (nop of this stw). expect = the stw instruction,
+# so another version installs nothing.
+"02929750" = "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C4)"
 
 # Static shader scanner (wp7 2026-12-20): the game's GX2 shaders sit in plain GFD (*.gsh) and Nintendo Web
 # Shader archives (*.bfsha, FSHA 3.5+; the 3.4 test archives are skipped) under content/shader and

@@ -1373,6 +1373,66 @@ void test_lz11_loop_hook_off_installs_nothing() {
                   "Lz11Loop off: the guest loop runs unchanged");
 }
 
+
+// ---- CheatReg (NWIIU_CHEATS): edit a register, then run the guest block ----
+// Guest stand-in for a health store: stw r0,0x5C4(r29), then b exit. The
+// invuln row raises r0 to the stored value first (op=max), so a lower value
+// (damage) never lands while a higher one (healing) still does.
+constexpr uint32_t kCheatHook = 0x02001800;
+constexpr uint32_t kCheatData = 0x10400000;
+constexpr const char* kCheatSpec =
+    "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C4)";
+
+ExecutionImage make_cheat_image() {
+    auto image = make_image();
+    image.memory.map(kCheatData, 0x1000, {true, true, false});
+    image.memory.write32(kCheatData + 0x5C4, 10, 0);
+    map_code(image, kCheatHook, {0x901D05C4u, branch_to(kCheatHook + 4, kReturnA)});
+    return image;
+}
+
+uint32_t run_cheat_store(const char* env, uint32_t value, const char* spec = kCheatSpec,
+                         bool* installed = nullptr) {
+    if (env == nullptr) unsetenv("NWIIU_CHEATS"); else setenv("NWIIU_CHEATS", env, 1);
+    auto image = make_cheat_image();
+    const std::map<uint32_t, std::string> hooks{{kCheatHook, spec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    if (installed) *installed = machine.executor().is_patched(kCheatHook);
+    CPUContext cpu;
+    cpu.pc = kCheatHook;
+    cpu.lr = kReturnB;
+    cpu.gpr[1] = 0x4FFF0000;
+    cpu.gpr[0] = value;
+    cpu.gpr[29] = kCheatData;
+    machine.executor().run(cpu, 4);
+    unsetenv("NWIIU_CHEATS");
+    return image.memory.read32(kCheatData + 0x5C4, 0);
+}
+
+void test_cheat_reg_hook() {
+    bool installed = true;
+    test::require(run_cheat_store(nullptr, 3, kCheatSpec, &installed) == 3 && !installed,
+                  "CheatReg off (NWIIU_CHEATS unset): not installed, the store lands");
+    test::require(run_cheat_store("other", 3, kCheatSpec, &installed) == 3 && !installed,
+                  "CheatReg: a cheat not named in NWIIU_CHEATS stays off");
+    test::require(run_cheat_store("invuln", 3, kCheatSpec, &installed) == 10 && installed,
+                  "CheatReg invuln: a lower value (damage) never lands");
+    test::require(run_cheat_store("speed,invuln", 15) == 15,
+                  "CheatReg invuln: a higher value (healing) still lands");
+    test::require(run_cheat_store("all", 0) == 10, "NWIIU_CHEATS=all enables the row");
+    test::require(
+        run_cheat_store("invuln", 3,
+                        "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C8)",
+                        &installed) == 3 && !installed,
+        "CheatReg: a different instruction at the address (other version) installs nothing");
+    test::require(nwii::runtime::native_hook_addresses(kCheatHook, kCheatSpec) ==
+                      std::vector<uint32_t>{kCheatHook},
+                  "CheatReg covers its own address whatever NWIIU_CHEATS says");
+    test::require_throws(
+        [] { nwii::runtime::native_hook_addresses(kCheatHook, "CheatReg(cheat=x,reg=r40,op=max,src=#1)"); },
+        "register must be r0..r31", "a malformed CheatReg row fails at generation time");
+}
+
 // The generator asks which addresses a profile entry can patch to place its
 // is_patched tests. The answer must not depend on the runtime gate: a module
 // generated with NWIIU_HLE_LZ11 unset still has to honour =verify later.
@@ -1612,6 +1672,7 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_native();
     test_lz11_loop_hook_off_installs_nothing();
     test_native_hook_addresses_gate_independent();
+    test_cheat_reg_hook();
     test_uncovered_profile_hook_refused();
     test_lz11_loop_hook_verify(false);
     test_lz11_loop_hook_verify(true);
