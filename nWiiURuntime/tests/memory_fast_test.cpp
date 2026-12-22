@@ -510,6 +510,33 @@ double bench(GmemMode mode, bool write, uint32_t size, uint32_t step) {
 }
 }  // namespace
 
+// nxguest: miss_class (bail diagnostics) and NWIIU_GMEM_READ_TOUCH (a slow read of an untouched mapped page
+// makes it fast; values unchanged, unmapped / unreadable pages still fault).
+void test_read_touch_and_miss_class() {
+    ::unsetenv("NWIIU_GMEM_READ_TOUCH");
+    GuestMemory plain(GmemMode::fast);
+    ::setenv("NWIIU_GMEM_READ_TOUCH", "1", 1);
+    GuestMemory touch(GmemMode::fast);
+    ::unsetenv("NWIIU_GMEM_READ_TOUCH");
+    for (auto* m : {&plain, &touch}) {
+        m->map(0x30000000, 0x2000, {true, true, false});
+        m->map(0x30002000, 0x1000, {false, false, false});  // no access
+        test::require(m->miss_class(0x30000000, 4, false) == 1, "untouched page");
+        test::require(m->miss_class(0x30000FFE, 4, false) == 4, "page crossing");
+        test::require(m->read32(0x30000010, 1) == 0, "untouched reads zero");
+        test::require(m->read32(0x30001010, 1) == 0, "untouched reads zero (2)");
+    }
+    test::require(plain.miss_class(0x30000010, 4, false) == 1, "reads do not touch without the word");
+    test::require(touch.miss_class(0x30000010, 4, false) == 0, "read-touched page pair takes the inline path");
+    test::require(touch.miss_class(0x30001010, 4, false) == 3, "last page: fast, no span (next page not fast)");
+    test::require(touch.miss_class(0x30000010, 4, true) == 0, "read-touch sets the write bit of a writable page");
+    test::require(run([&] { return uint64_t{touch.read32(0x30002000, 1)}; }) ==
+                      run([&] { return uint64_t{plain.read32(0x30002000, 1)}; }), "no-access page still faults");
+    test::require(touch.miss_class(0x30002000, 4, false) == 1, "no-access page is not touched");
+    touch.write32(0x30000020, 0xAABBCCDD, 1);
+    test::require(touch.read32(0x30000020, 1) == 0xAABBCCDD, "values after read-touch");
+}
+
 int main() {
     std::set_terminate([] {
         try { throw; } catch (const GuestFault& f) {
@@ -525,6 +552,7 @@ int main() {
     test_fetch_permissions();
     test_atomics_patch_fetch_move();
     test_move_bytes();
+    test_read_touch_and_miss_class();
     const uint32_t ops = 1000000;
     test_fuzz(GmemMode::fast, 1, ops);
     test_fuzz(GmemMode::fast, 2, ops);

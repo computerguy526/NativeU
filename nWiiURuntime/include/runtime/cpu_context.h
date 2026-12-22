@@ -49,5 +49,7 @@ struct CPUContext {
     // the executor runs that instruction in the interpreter (slow path, MMIO,
     // exact fault) instead of dispatching the block again.
     uint8_t native_bail{};
+    uint8_t bail_access{};  // bytes | 0x80 for a store (diagnostics)
+    uint32_t bail_address{};
 };
 }

@@ -513,6 +513,17 @@ std::string lean_pc_text(const std::string& text, const std::string& pc) {
 
 // nxguest --bail-miss: the inline page test emitted in front of a D-form
 // load/store (after its comment line). Empty for every other instruction.
+std::string bail_test(const std::string& type, const std::string& ea, bool write,
+                      const std::string& pc, size_t done) {
+    const int bytes = type == "uint8_t" ? 1 : type == "uint16_t" ? 2 : type == "uint32_t" ? 4 : 8;
+    std::ostringstream line;
+    line << "    if (!memory.fast_span_ok<" << type << ">(" << ea << ", "
+         << (write ? "true" : "false") << ")) [[unlikely]]\n"
+         << "        return nwii::runtime::native_bail(cpu, " << pc << ", " << done << ", " << ea << ", "
+         << (bytes | (write ? 0x80 : 0)) << ");\n";
+    return line.str();
+}
+
 std::string bail_miss_line(uint32_t word, const std::string& pc, size_t done) {
     const PpcInstruction instruction{word};
     const uint32_t op = instruction.opcode();
@@ -532,13 +543,10 @@ std::string bail_miss_line(uint32_t word, const std::string& pc, size_t done) {
         const uint32_t xo = instruction.extended_opcode();
         for (const Form& form : forms) {
             if (form.xo != xo) continue;
-            std::ostringstream line;
-            line << "    if (!memory.fast_span_ok<" << form.type << ">(";
-            if (instruction.ra() != 0) line << "cpu.gpr[" << instruction.ra() << "] + ";
-            line << "cpu.gpr[" << instruction.rb() << "], " << (form.write ? "true" : "false")
-                 << ")) [[unlikely]]\n"
-                 << "        return nwii::runtime::native_bail(cpu, " << pc << ", " << done << ");\n";
-            return line.str();
+            std::string ea = instruction.ra() != 0
+                                 ? "cpu.gpr[" + std::to_string(instruction.ra()) + "] + " : std::string{};
+            ea += "cpu.gpr[" + std::to_string(instruction.rb()) + "]";
+            return bail_test(form.type, ea, form.write, pc, done);
         }
         return {};
     }
@@ -547,13 +555,10 @@ std::string bail_miss_line(uint32_t word, const std::string& pc, size_t done) {
                        : op == 34 || op == 35 || op == 38 || op == 39 ? "uint8_t"
                        : op >= 40 && op <= 45 ? "uint16_t" : "uint32_t";
     const bool write = (op >= 36 && op <= 39) || op == 44 || op == 45 || op >= 52;
-    std::ostringstream line;
-    line << "    if (!memory.fast_span_ok<" << type << ">(";
-    if (instruction.ra() != 0) line << "cpu.gpr[" << instruction.ra() << "] + ";
-    line << "static_cast<uint32_t>(" << instruction.simm() << "), "
-         << (write ? "true" : "false") << ")) [[unlikely]]\n"
-         << "        return nwii::runtime::native_bail(cpu, " << pc << ", " << done << ");\n";
-    return line.str();
+    std::string ea = instruction.ra() != 0
+                         ? "cpu.gpr[" + std::to_string(instruction.ra()) + "] + " : std::string{};
+    ea += "static_cast<uint32_t>(" + std::to_string(instruction.simm()) + ")";
+    return bail_test(type, ea, write, pc, done);
 }
 
 void emit_instruction(std::ostringstream& output, bool paired,

@@ -1763,7 +1763,22 @@ ExecutionSlice Executor::run_slice(
         }
         if (cpu.native_bail) {  // nxguest --bail-miss: this instruction goes to the interpreter
             cpu.native_bail = 0;
-            if (g_exit_causes_on) ++g_exit_causes.bails;
+            if (g_exit_causes_on) {
+                ++g_exit_causes.bails;
+                const int cls = image_.memory.miss_class(cpu.bail_address, cpu.bail_access & 0x7Fu,
+                                                         (cpu.bail_access & 0x80u) != 0);
+                ++g_exit_causes.bail_class[cls];
+                static uint32_t page_votes[64]{};
+                static uint32_t page_keys[64]{};
+                if ((g_exit_causes.bails & 15) == 0) {
+                    const uint32_t page = cpu.bail_address >> 12;
+                    auto& key = page_keys[page & 63];
+                    if (key != page) { key = page; page_votes[page & 63] = 0; }
+                    if (++page_votes[page & 63] > page_votes[g_exit_causes.bail_page & 63] ||
+                        page_keys[g_exit_causes.bail_page & 63] != g_exit_causes.bail_page)
+                        g_exit_causes.bail_page = page;
+                }
+            }
             native = nullptr;
         }
         const uint64_t slice_left = absolute_instruction_endpoint - cpu.instruction_count;

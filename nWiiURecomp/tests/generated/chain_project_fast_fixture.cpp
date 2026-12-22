@@ -239,7 +239,7 @@ extern "C" void recomp_02000024(nwii::runtime::CPUContext& cpu,
     try {
     // 0x02000024: 0x80E80000
     if (!memory.fast_span_ok<uint32_t>(cpu.gpr[8] + static_cast<uint32_t>(0), false)) [[unlikely]]
-        return nwii::runtime::native_bail(cpu, 0x02000024, 0);
+        return nwii::runtime::native_bail(cpu, 0x02000024, 0, cpu.gpr[8] + static_cast<uint32_t>(0), 4);
     cpu.gpr[7] = memory.read32(cpu.gpr[8] + static_cast<uint32_t>(0), 0x02000024);
     // 0x02000028: 0x48000018
     cpu.pc = 0x02000028;

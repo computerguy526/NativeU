@@ -388,7 +388,7 @@ void test_generator_output() {
         test::require(xform.find("fast_span_ok<uint32_t>(cpu.gpr[4] + cpu.gpr[5], false)") != std::string::npos &&
                           xform.find("fast_span_ok<uint32_t>(cpu.gpr[5], true)") != std::string::npos &&
                           xform.find("fast_span_ok<uint64_t>(cpu.gpr[4] + cpu.gpr[5], false)") != std::string::npos &&
-                          xform.find("native_bail(cpu, 0x02200008, 2)") != std::string::npos,
+                          xform.find("native_bail(cpu, 0x02200008, 2, cpu.gpr[4] + cpu.gpr[5], 8)") != std::string::npos,
                       "bail-miss tests X-form accesses with (ra|0) + rb");
     }
     test::require(chained.find("    cpu.instruction_count += 2;\n#if "

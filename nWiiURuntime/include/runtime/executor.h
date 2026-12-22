@@ -139,6 +139,8 @@ public:
         uint64_t end_budget{}; // loop left: slice end or block does not fit
         uint64_t end_other{};  // loop left: no native block, unaligned, bypass, pending import
         uint64_t bails{};      // nxguest --bail-miss: instructions handed to the interpreter
+        uint64_t bail_class[5]{};  // GuestMemory::miss_class of the bailed access
+        uint32_t bail_page{};      // most frequent bailed page in the window (sampled 1/16)
     };
     static void set_exit_causes(bool enabled);
     static ExitCauses exit_causes();

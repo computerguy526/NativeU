@@ -136,6 +136,10 @@ public:
 #endif
     // nxguest --bail-miss: the inline page test of load_hot/store_hot alone. Generated code tests it before
     // an access and leaves the block on a miss (the access then folds to the plain fast path: no call, no frame).
+    // nxguest: why an inline access of `width` bytes at address misses (bail diagnostics, NWIIU_EXIT_CAUSES):
+    // 0 inline path would take it, 1 page never touched, 2 touched but no fast bit (permissions / partial page),
+    // 3 fast page without the span bit (next page not fast), 4 crosses into the next page.
+    int miss_class(uint32_t address, uint32_t width, bool write) const;
     template <class T>
     NWII_FORCE_INLINE bool fast_span_ok(uint32_t address, bool write) const {
         return (fast_attr_[address >> 12] & span_bit<T>(write)) != 0;
@@ -493,6 +497,9 @@ private:
 
     bool arena_active() const { return arena_ != nullptr; }
     void touch_page(uint32_t page_index);
+    // nxguest NWIIU_GMEM_READ_TOUCH=1: a slow-path read of a mapped readable page nobody has written yet marks it
+    // touched (fast) instead of returning zero through the slow path on every later read.
+    void read_touch(uint32_t address) const;
     void validate_slow(uint32_t address, uint32_t width, uint32_t pc,
                        MemoryAccess access) const;
     void validate_range_slow(uint32_t address, uint32_t size, uint32_t pc,
@@ -538,6 +545,7 @@ private:
     uint8_t* arena_{};  // base of the mapping (attribute table), or null
     GmemMode mode_{GmemMode::legacy};
     bool fast_bits_{};
+    bool read_touch_{};  // nxguest NWIIU_GMEM_READ_TOUCH
     bool trace_on_{};  // a memory trace env was set at construction
     GuestMemoryCallbacks callbacks_{};
     const uint8_t* flat_base_{};
