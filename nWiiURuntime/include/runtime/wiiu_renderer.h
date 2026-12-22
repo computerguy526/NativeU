@@ -30,6 +30,7 @@
 #include "runtime/frame_cost.h"
 #include "runtime/cp_prof.h"
 #include "runtime/so_batch.h"
+#include "runtime/dd_fast.h"
 #include "runtime/so_guest.h"
 #include "runtime/memory_watch.h"
 #include "runtime/uniform_direct.h"
@@ -362,6 +363,23 @@ public:
                     if (live_snap_level_ >= 2 && live_verify_)
                         live_shadow_ = std::make_unique<rthread::SnapArena>(size_t{256} << 20);
                 }
+                // ddfast NWIIU_DD_FAST=1|2 (default off): DrawDone waits only for
+                // the newest queued command the guest could observe (dd_fast.h)
+                dd_mode_ = ddfast::parse_mode(NWII_CACHED_GETENV("NWIIU_DD_FAST"));
+                if (dd_mode_ != 0 && (live_serial_ || frames != 0 || !live_snap_)) {
+                    std::fprintf(stderr, "DD-FAST off: needs the threaded render thread, FRAMES=0 and "
+                                         "NWIIU_RENDER_THREAD_SNAP>=1 (serial=%d frames=%u snap=%u)\n",
+                                 live_serial_ ? 1 : 0, frames, live_snap_level_);
+                    dd_mode_ = 0;
+                }
+                if (dd_mode_ == 2 && !so_guest_sync_) {
+                    std::fprintf(stderr, "DD-FAST=2 needs NWIIU_SO_GUEST_SYNC=1 (safety net): using 1\n");
+                    dd_mode_ = 1;
+                }
+                gx2_.set_render_live_dd([this] { dd_fence(); }, dd_mode_ != 0);
+                if (dd_mode_ != 0)
+                    std::fprintf(stderr, "DD-FAST on: mode=%d (%s)\n", dd_mode_,
+                                 dd_mode_ == 2 ? "stream-out writes exempt" : "strict");
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
                              "frames_in_flight=%u ring=%zu surf_async=%d snap=%u snap_mb=%zu "
@@ -378,6 +396,7 @@ public:
     ~WiiURenderer() {
         shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
+            gx2_.set_render_live_dd({});
             gx2_.set_render_live({}, {}, {});
             gx2_.set_async_render({}, {});
             std::lock_guard lock(async_mutex_);
@@ -11277,7 +11296,50 @@ private:
                 std::chrono::steady_clock::now() - start).count());
         live_fence_ns_[static_cast<size_t>(kind)].fetch_add(waited, std::memory_order_relaxed);
         live_fence_total_ns_.fetch_add(waited, std::memory_order_relaxed);  // csgpu FTR
+        live_fence_cum_ns_[static_cast<size_t>(kind)].fetch_add(waited, std::memory_order_relaxed);  // ddfast
         if (!ok) live_rethrow();
+    }
+
+    // Guest thread (GX2DrawDone / GX2Flush with a callback): wait for the
+    // newest queued command the guest could observe (dd_mode_ 0: everything
+    // queued, as before). Counters print per 300 swaps (DD-FAST line).
+    void dd_fence() {
+        const uint64_t now = live_ring_->submitted();
+        const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now);
+        const ddfast::Outcome outcome = ddfast::classify(plan, live_ring_->completed(), now);
+        uint64_t waited = 0;
+        if (outcome != ddfast::Outcome::fast) {
+            const auto start = std::chrono::steady_clock::now();
+            live_wait(plan.ticket, rthread::kFenceDrawDone);
+            waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
+        }
+        const uint64_t done = live_ring_->completed();
+        dd_stats_.record(plan, outcome, waited, now > done ? now - done : 0);
+    }
+    void dd_note(int reason, uint64_t ticket) { dd_tracker_.note(reason, ticket); }
+    void dd_swap_line() {
+        const uint64_t total = live_fence_total_ns_.load(std::memory_order_relaxed);
+        const uint64_t swap_ns = live_fence_cum_ns_[rthread::kFenceSwap].load(std::memory_order_relaxed);
+        const auto& st = dd_stats_;
+        char text[640];
+        int n = std::snprintf(text, sizeof text,
+            "DD-FAST mode=%d swaps=%llu calls=%.2f/f fast=%.2f partial=%.2f full=%.2f dd_wait=%.2fms/f "
+            "swap_wait=%.2fms/f guest_wait_total=%.2fms/f inflight_avg=%.1f inflight_max=%llu blockers(n/f,ms/f):",
+            dd_mode_, static_cast<unsigned long long>(dd_swaps_), st.calls / 300.0, st.fast / 300.0,
+            st.partial / 300.0, st.full / 300.0, st.wait_ns / 300.0 / 1e6,
+            (swap_ns - dd_swap_ns_prev_) / 300.0 / 1e6, (total - dd_total_ns_prev_) / 300.0 / 1e6,
+            st.calls ? static_cast<double>(st.inflight_sum) / st.calls : 0.0,
+            static_cast<unsigned long long>(st.inflight_max));
+        for (int r = 0; r < ddfast::kReasons && n > 0 && static_cast<size_t>(n) < sizeof text; ++r)
+            n += std::snprintf(text + n, sizeof text - n, " %s=%.2f,%.2f", ddfast::reason_name(r),
+                               st.block_n[r] / 300.0, st.block_ns[r] / 300.0 / 1e6);
+        if (n > 0 && static_cast<size_t>(n) < sizeof text)
+            std::snprintf(text + n, sizeof text - n, " all=%.2f,%.2f", st.full_n / 300.0, st.full_ns / 300.0 / 1e6);
+        std::fprintf(stderr, "%s\n", text);
+        dd_swap_ns_prev_ = swap_ns;
+        dd_total_ns_prev_ = total;
+        dd_stats_ = {};
     }
 
     // Guest thread: queue one GX2 event. The state is by value (what the
@@ -11300,6 +11362,7 @@ private:
         command.use_content = 0;
         command.shadow.clear();
         command.shadow_kind.clear();
+        dd_hit_so_ = dd_hit_other_ = false;  // ddfast: live reads noted by the snapshot capture
         if (live_snap_ && event != Gx2Event::swap_scan_buffers) {
             if (snap_clock_off_) {
                 live_snap_capture(command, event, state);
@@ -11341,6 +11404,20 @@ private:
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();
+        if (event != Gx2Event::swap_scan_buffers) {  // ddfast: what could the guest observe of this command
+            if (event == Gx2Event::draw && state.stream_out.draw_mask != 0) {
+                for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                    if ((state.stream_out.draw_mask & (1u << b)) != 0 && state.stream_out.draw_bytes[b] != 0) {
+                        dd_note(ddfast::kSo, ticket);
+                        break;
+                    }
+                }
+            }
+            if (!live_snap_ || dd_hit_other_) dd_note(ddfast::kLiveRead, ticket);
+            else if (dd_hit_so_) dd_note(ddfast::kSoRead, ticket);
+        } else if (++dd_swaps_ % 300 == 0) {
+            dd_swap_line();
+        }
         if (so_watch_on_) so_guest_note(event, state, ticket);  // sogpu
         if (timeline::enabled() && ((ticket & 127) == 0 || event == Gx2Event::swap_scan_buffers)) {
             const bool swap = event == Gx2Event::swap_scan_buffers;
@@ -11420,7 +11497,10 @@ private:
         note_stream_out_targets(event, state);
         const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
             if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
-            if (so_live_range(address, size)) return;  // read live (NWIIU_STREAM_OUT_LIVE)
+            if (so_live_range(address, size)) {  // read live (NWIIU_STREAM_OUT_LIVE)
+                dd_hit_so_ = true;
+                return;
+            }
             if (live_desc_ && kind <= rthread::kSnapSampler &&
                 size <= rthread::DescCache::kStride &&
                 live_desc_add(command, desc_first, address, static_cast<uint32_t>(size),
@@ -11448,6 +11528,7 @@ private:
                 },
                 &offset);
             if (to == nullptr) {  // read live, as without the copy
+                dd_hit_other_ = true;
                 live_snap_overflow_.fetch_add(plan.size(), std::memory_order_relaxed);
                 plan.clear();
                 return nullptr;
@@ -11472,6 +11553,7 @@ private:
                     else std::memcpy(dest, src, size);
                 } catch (...) {
                     last = nullptr;  // unmapped: the renderer meets the fault live, as before
+                    dd_hit_other_ = true;
                     continue;
                 }
                 last = to + at;
@@ -11587,6 +11669,7 @@ private:
         for (const auto& b : state.attribute_buffers) {
             if (!b.valid || b.size == 0) continue;
             if (b.size > vtx_max) {
+                dd_hit_other_ = true;
                 ++snap_batch_.skipped;
                 snap_batch_.skipped_bytes += b.size;
                 continue;  // too large to copy per draw: read live
@@ -11622,6 +11705,7 @@ private:
                 command.cube_valid = true;
             } catch (...) {
                 command.cube_valid = false;  // the renderer reads it live, as before
+                dd_hit_other_ = true;
             }
         }
         if (unique_textures_) rthread::plan_unique_textures(state, use, options, add);
@@ -11644,6 +11728,7 @@ private:
             } else if (draw.count != 0) {
                 // not copied (too large / overflow): the range from live bytes,
                 // as the renderer will read them
+                dd_hit_other_ = true;
                 try {
                     range = drawprep::read_indices(image_.memory, desc, live_snap_index_scratch_);
                 } catch (...) {
@@ -11665,6 +11750,7 @@ private:
         rthread::plan_vertices(state, use, options, range,
             [&](uint32_t kind, uint32_t address, uint64_t size) {
                 if (size > live_snap_vtx_max_) {
+                    dd_hit_other_ = true;
                     ++snap_batch_.skipped;
                     snap_batch_.skipped_bytes += size;
                     return;
@@ -11792,6 +11878,8 @@ private:
         command.op = op;
         const uint64_t ticket = live_ring_->commit();
         if (queue_async) {
+            // ddfast: a queued surface op may write guest RAM on the render thread (fallback / query result)
+            dd_note(op.kind == Gx2SurfaceOp::Kind::query ? ddfast::kQuery : ddfast::kSurface, ticket);
             live_surface_async_n_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -12154,6 +12242,13 @@ private:
     bool live_{};
     bool live_serial_{};
     bool live_verify_{};
+    // ddfast (dd_fast.h): guest-thread state
+    int dd_mode_{};
+    ddfast::Tracker dd_tracker_;
+    ddfast::Stats dd_stats_;
+    bool dd_hit_so_{}, dd_hit_other_{};
+    uint64_t dd_swaps_{}, dd_swap_ns_prev_{}, dd_total_ns_prev_{};
+    std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_cum_ns_{};
     bool live_yield_{};  // wwhd5 NWIIU_RENDER_THREAD_YIELD
     std::unique_ptr<rthread::Ring<LiveCommand>> live_ring_;
     const LiveCommand* current_live_{};        // render thread only
