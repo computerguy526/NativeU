@@ -1,12 +1,15 @@
 #pragma once
 #include "runtime/thread_role.h"
 #include "runtime/pad_script.h"
+#include "runtime/savestate.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/dock_icon.h"
 
 #include "runtime/frame_log.h"
+#include "runtime/draw_input_extra.h"
+#include "runtime/gpu_written.h"
 #include "runtime/native_movie.h"
 #include "runtime/gpu_time.h"
 #include "runtime/env_cache.h"
@@ -30,6 +33,10 @@
 #include "runtime/frame_cost.h"
 #include "runtime/cp_prof.h"
 #include "runtime/so_batch.h"
+#include "runtime/so_cpu.h"
+#include "runtime/dd_fast.h"
+#include "runtime/so_guest.h"
+#include "runtime/memory_watch.h"
 #include "runtime/uniform_direct.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
@@ -46,6 +53,7 @@
 #include "runtime/gx2_surface_copy.h"
 #include "runtime/gx2_surface_readback.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/special_state.h"
 #include "runtime/gx2_texture_extent.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
@@ -53,6 +61,7 @@
 #include "runtime/compile_card.h"
 #include "runtime/load_overlay.h"
 #include "runtime/present_hold.h"
+#include "runtime/frame_spike.h"
 #include "runtime/load_block.h"
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
@@ -360,6 +369,28 @@ public:
                     if (live_snap_level_ >= 2 && live_verify_)
                         live_shadow_ = std::make_unique<rthread::SnapArena>(size_t{256} << 20);
                 }
+                // ddfast NWIIU_DD_FAST=1|2 (default off): DrawDone waits only for
+                // the newest queued command the guest could observe (dd_fast.h)
+                dd_mode_ = ddfast::parse_mode(NWII_CACHED_GETENV("NWIIU_DD_FAST"));
+                if (dd_mode_ != 0 && (live_serial_ || frames != 0 || !live_snap_)) {
+                    std::fprintf(stderr, "DD-FAST off: needs the threaded render thread, FRAMES=0 and "
+                                         "NWIIU_RENDER_THREAD_SNAP>=1 (serial=%d frames=%u snap=%u)\n",
+                                 live_serial_ ? 1 : 0, frames, live_snap_level_);
+                    dd_mode_ = 0;
+                }
+                if (dd_mode_ == 2 && !so_guest_sync_) {
+                    std::fprintf(stderr, "DD-FAST=2 needs NWIIU_SO_GUEST_SYNC=1 (safety net): using 1\n");
+                    dd_mode_ = 1;
+                }
+                // ddcemu NWIIU_DD_SO_SYNC=1 (debug, =3 only): stream-out waits for execution again
+                dd_so_sync_ = dd_mode_ == 3 && NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC") != nullptr &&
+                              NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC")[0] == '1';
+                gx2_.set_render_live_dd([this] { dd_fence(); }, dd_mode_ != 0);
+                if (dd_mode_ != 0)
+                    std::fprintf(stderr, "DD-FAST on: mode=%d (%s)\n", dd_mode_,
+                                 dd_mode_ == 3 ? (dd_so_sync_ ? "Cemu dequeue-ack, stream-out synced (DD_SO_SYNC)"
+                                                              : "Cemu dequeue-ack, stream-out GPU-only")
+                                 : dd_mode_ == 2 ? "stream-out writes exempt" : "strict");
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
                              "frames_in_flight=%u ring=%zu surf_async=%d snap=%u snap_mb=%zu "
@@ -376,6 +407,7 @@ public:
     ~WiiURenderer() {
         shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
+            gx2_.set_render_live_dd({});
             gx2_.set_render_live({}, {}, {});
             gx2_.set_async_render({}, {});
             std::lock_guard lock(async_mutex_);
@@ -450,6 +482,27 @@ public:
                 event.key.scancode == SDL_SCANCODE_F1 && !menu_controls_.attached() &&
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
+            }
+            // nustate (savestate.h, NWIIU_STATE=1): Shift+= (or F10) saves a state,
+            // Shift+- (or F11 / Shift+F10) relaunches into the latest one. Mac F-keys
+            // are often media keys, hence the Shift+= / Shift+- pair. Not passed to the pad.
+            if (event.type == SDL_EVENT_KEY_DOWN && savestate::enabled()) {
+                const SDL_Scancode sc = event.key.scancode;
+                const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
+                const bool save_key = sc == SDL_SCANCODE_F10 && !shift;
+                const bool load_key = sc == SDL_SCANCODE_F11 || (sc == SDL_SCANCODE_F10 && shift);
+                const bool save_eq = sc == SDL_SCANCODE_EQUALS && shift;
+                const bool load_minus = sc == SDL_SCANCODE_MINUS && shift;
+                if (save_key || load_key || save_eq || load_minus) {
+                    if (!event.key.repeat) {
+                        if (load_key || load_minus) {
+                            savestate::request_relaunch_latest();
+                        } else {
+                            savestate::request_save(save_eq ? "Shift+=" : "F10");
+                        }
+                    }
+                    continue;
+                }
             }
             input_controls_.handle(event, menu_controls_);
             if (!gamepad_display_.handle(event)) {
@@ -2861,8 +2914,14 @@ private:
                                              desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
-                last_sample_src_ = TexSource::static_upload;
-                return found->second;
+                if (!layered_upload_stale(value)) {
+                    last_sample_src_ = TexSource::static_upload;
+                    return found->second;
+                }
+                gpu_->release(found->second);  // rewritten in place: upload again
+                gpu_cube_textures_.erase(found);
+            } else {
+                layered_upload_stale(value);  // record the first signature
             }
             const uint32_t slice = value.image_size / layers;
             std::vector<uint8_t> all;
@@ -2936,8 +2995,14 @@ private:
                                              desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
-                last_sample_src_ = TexSource::static_upload;
-                return found->second;
+                if (!layered_upload_stale(value)) {
+                    last_sample_src_ = TexSource::static_upload;
+                    return found->second;
+                }
+                gpu_->release(found->second);  // rewritten in place: upload again
+                gpu_cube_textures_.erase(found);
+            } else {
+                layered_upload_stale(value);  // record the first signature
             }
             auto slices = gx2_array_slices(value.image, value.image_size,
                                            desc_read32(descriptor + 0x0C),
@@ -3141,6 +3206,27 @@ private:
                          guest_mips, created.levels);
         }
         return created;
+    }
+
+    // textfix2: cube maps and 2D arrays (NWIIU_CUBE / NWIIU_TEX_ARRAY) are
+    // uploaded once and were cached by key with no content check, so an image
+    // the guest rewrites in place (a font sheet reused for the next banner:
+    // Yoshi "TIME'S UP!" sampled the previous text's glyphs) kept the first
+    // upload. Same once-per-swap sampled signature as 2D textures
+    // (refresh_gpu_texture); NWIIU_TEX_REVALIDATE=0 or
+    // NWIIU_TEX_LAYERED_REVALIDATE=0 restores the old behaviour.
+    bool layered_upload_stale(const Surface& value) {
+        static const bool layered_on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_LAYERED_REVALIDATE");
+            return v == nullptr || std::string_view(v) != "0";
+        }();
+        const auto key = texture_key(value);
+        if (snapshot_async()) {
+            return texture_revalidate_ && layered_on && current_async_ != nullptr &&
+                   current_async_->refresh.count(key) != 0;
+        }
+        return texture_upload_stale(texture_revalidate_ && layered_on, gpu_layered_sigs_[key],
+                                    swap_count_, [&] { return content_signature(mem_, value); });
     }
 
     // Content signature of a guest-memory image (bounded read, one span).
@@ -3786,17 +3872,22 @@ private:
             }
         }
         const bool prio_mode = !prio_tag.empty();
-        const auto log_prewarm = [hold, start](const shcache::PrewarmResult& done) {
+        const auto log_prewarm = [this, hold, start](const shcache::PrewarmResult& done) {
             std::fprintf(stderr,
                          "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
-                         "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d\n",
+                         "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d "
+                         "unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu pipelines=%zu\n",
                          static_cast<unsigned long long>(done.entries),
                          static_cast<unsigned long long>(done.built),
                          static_cast<unsigned long long>(done.skipped),
                          static_cast<unsigned long long>(done.failed), hold ? 1 : 0,
                          static_cast<unsigned long long>(SDL_GetTicks() - start),
                          static_cast<unsigned long long>(spirvopt::runs()),
-                         msl::opt_cache_enabled() ? 1 : 0);
+                         msl::opt_cache_enabled() ? 1 : 0,
+                         static_cast<unsigned long long>(done.unresolved_vs),
+                         static_cast<unsigned long long>(done.unresolved_ps),
+                         static_cast<unsigned long long>(done.unresolved_legacy),
+                         gpu_ ? gpu_->pipeline_count() : size_t{0});
         };
         const auto commit_scan_marker = [pending = scan_marker_pending,
                                          dir = cache->disk().dir()](const shcache::PrewarmResult& r) {
@@ -3963,8 +4054,13 @@ private:
         }
         if (progress::card_enabled()) {
             const uint64_t now = progress::now_ms();
-            progress::draw_card(
-                renderer_, progress_overlay_.step(progress::read(), now), now);
+            auto snap = progress::read();
+            if (shader_async::enabled()) {  // yoshiload NWIIU_COMPILE_OVERLAY corner badge
+                const auto st = shader_async::queue().stats();
+                snap.async_queued = st.queued;
+                snap.async_finished = st.built + st.failed;
+            }
+            progress::draw_card(renderer_, progress_overlay_.step(snap, now), now);
         }
         return true;
     }
@@ -4644,6 +4740,49 @@ private:
             }
         }
         line += "]";
+        // yoshiroll2 (runtime/draw_input_extra.h): fetch shader + its inputs (cached translation
+        // vs parsed live), vertex fetch blocks, stream-out state.
+        try {
+            const auto owned = read_shader_input(state);
+            line += ",\"fs\":" + inputextra::fetch_shader_json(
+                                     state.fetch_shader_address,
+                                     static_cast<uint32_t>(owned.fs.size()),
+                                     fnv1a64(owned.fs.data(), owned.fs.size()));
+            line += ",\"fetch\":" + inputextra::inputs_json(translated.vertex_inputs);
+            try {
+                line += ",\"fetch_live\":" +
+                        inputextra::inputs_json(latte_vertex_inputs(owned.fs, owned.vs_regs));
+            } catch (const std::exception&) {
+                line += ",\"fetch_live\":\"error\"";
+            }
+        } catch (const std::exception&) {
+            line += ",\"fs\":\"unreadable\"";
+        }
+        {
+            std::vector<inputextra::FetchBlockInfo> fbs;
+            const uint32_t vectors = latte_fetch_block_vectors(translated.vertex_fetch_blocks.size());
+            for (const uint32_t block : translated.vertex_fetch_blocks) {
+                inputextra::FetchBlockInfo fb{};
+                fb.block = block;
+                if (block < state.vertex_uniform_blocks.size() &&
+                    state.vertex_uniform_blocks[block].valid) {
+                    const auto& b = state.vertex_uniform_blocks[block];
+                    fb.valid = true;
+                    fb.address = b.address;
+                    fb.size = b.size;
+                    fb.copied_vectors = std::min<uint32_t>(b.size / 16, vectors);
+                    try {
+                        std::vector<uint8_t> bytes(std::min<uint32_t>(b.size, 1u << 20));
+                        mem_.read_bytes(b.address, bytes, 0);
+                        fb.fnv = fnv1a64(bytes.data(), bytes.size());
+                    } catch (const std::exception&) {
+                    }
+                }
+                fbs.push_back(fb);
+            }
+            line += ",\"vfb\":" + inputextra::fetch_blocks_json(fbs);
+        }
+        line += ",\"so\":" + inputextra::stream_out_json(state.stream_out);
         if (state.last_draw.indexed) {
             const uint32_t isz = state.last_draw.index_type == 0 || state.last_draw.index_type == 4 ? 2u : 4u;
             char part[160];
@@ -4797,6 +4936,9 @@ private:
         k.word((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
         k.word((uint64_t{d.index_type} << 32) ^ d.offset);
         k.word(e.instances);
+        if (uint64_t sw = 0; specialstate::prep_key_word(special_state_on_, state.special_flags, sw)) {
+            k.word(sw);  // yoshicolour: a reused plan never crosses a special-state change
+        }
         if (d.indexed && index_memo_mode_ != prepdraw::MemoMode::Off &&
             prepdraw::fast_index_hash_enabled()) {
             // nucp S1 NWIIU_PREP_INDEX_MEMO: same key words, digest memoised per swap.
@@ -5290,6 +5432,7 @@ private:
         }
         const auto fallback = [&](std::string_view reason,
                                   uint32_t input_buffer = UINT32_MAX) {
+            if (so_gpu_draw_) { so_gpu_draw_ = false; ++so_stats_.read_sites[2]; so_flush(sobatch::Read); }  // yoshidraw2
             // stage 2d: the software path reads whole buffers; this pair's
             // later draws are copied as stage 2c
             if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_mark_full(state);
@@ -5422,7 +5565,8 @@ private:
         prepdraw::Digest prep_digest;
         const bool prep_reuse = (prep_draw_mode_ == prepdraw::Mode::Reuse ||
                                  prep_draw_mode_ == prepdraw::Mode::Verify) &&
-                                prep_reuse_allowed();
+                                prep_reuse_allowed() &&
+                                !so_gpu_draw_;  // yoshidraw2: memory under pending records is stale
         if (prep_reuse) {
             auto& st = prep_draw_.stats();
             if (prep_draw_key(state, translated, prep_digest) &&
@@ -5468,6 +5612,12 @@ private:
         if (range_mode || vtx_cache_on_ || shader_memo_on_) {
             prep_stats_tick(state);
         }
+        if (so_gpu_draw_ && !range_mode) {  // yoshidraw2: gathers need the index range
+            so_gpu_draw_ = false;
+            ++so_stats_.read_sites[3];
+            so_flush(sobatch::Read);
+        }
+        bool so_gpu_served = false;
         if (prep_draw_mode_ == prepdraw::Mode::Profile) {
             prep_draw_profile(state, translated);
         }
@@ -5577,6 +5727,28 @@ private:
                 }
                 streams.push_back(std::move(stream));
                 continue;
+            }
+            if (so_gpu_draw_ && !so_batch_.empty() && so_batch_.overlaps(source.address, source.size)) {
+                // yoshidraw2 NWIIU_SO_GPU: pending records -> gather on the GPU
+                sobatch::Gather g;
+                const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+                const auto serve = sobatch::plan_gather(
+                    so_batch_.jobs(), source.address, source.stride, input.offset,
+                    drawprep::wide_components(input.data_format),
+                    drawprep::element_bytes(input.data_format), input.endian, range_first,
+                    max_index - range_first + 1, available, g);
+                ++so_stats_.serves[serve];
+                if (serve == sobatch::ServeOk && !narrow) {
+                    gpu_->so_gpu_gather(g, stream);
+                    so_gpu_served = true;
+                    streams.push_back(std::move(stream));
+                    continue;
+                }
+                if (serve != sobatch::ServeNotPending) {
+                    so_gpu_draw_ = false;
+                    ++so_stats_.read_sites[4];
+                    so_flush(sobatch::Read);  // the rest of this draw reads memory
+                }
             }
             if (range_mode || vtx_cache_on_) {
                 const auto prep_t0 = prep_clock();
@@ -5758,6 +5930,7 @@ private:
             }
             streams.push_back(std::move(stream));
         }
+        if (so_gpu_served) ++so_stats_.served_draws;
         if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count <= 20) {
             for (size_t stream_index = 0; stream_index < streams.size();
@@ -7682,6 +7855,111 @@ private:
         }
     }
 
+    // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h): census of
+    // draws under special states; a state-8 (clear colour as depth) draw is a
+    // full-surface clear of every host colour target at the bound depth image
+    // to pixel uniform register 0. Returns true when the draw was consumed.
+    bool special_state_draw(const Gx2State& state) {
+        special_census_.add(state.special_flags);
+        if (const auto lines = special_census_.lines(swap_count_); !lines.empty()) {
+            for (const auto& line : lines) std::fprintf(stderr, "%s\n", line.c_str());
+            std::fprintf(stderr,
+                         "SPECIAL-STATE 8 totals swap=%llu draws=%llu targets_cleared=%llu created=%llu "
+                         "alias_depth_dropped=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(special_clears_),
+                         static_cast<unsigned long long>(special_targets_cleared_),
+                         static_cast<unsigned long long>(special_created_),
+                         static_cast<unsigned long long>(special_unaliased_));
+        }
+        if (specialstate::draw_action(true, state.special_flags) !=
+            specialstate::DrawAction::clear_as_depth) {
+            return false;
+        }
+        const uint32_t depth_image = state.depth_buffer_address != 0
+            ? depth_view_surface(state.depth_buffer_address).image : 0u;
+        const auto value = specialstate::clear_value(state.uniforms.pixel().data(),
+                                                     state.uniforms.pixel_valid());
+        target_dump_event(DumpEvent::clear);
+        std::vector<specialstate::TargetRef> refs;
+        std::vector<TargetKey> keys;
+        for (const auto& [key, texture] : gpu_targets_) {
+            refs.push_back({key[0], key[1], key[2], key[8]});
+            keys.push_back(key);
+        }
+        for (const auto& [key, software] : targets_) {
+            if (gpu_targets_.contains(key)) continue;
+            refs.push_back({key[0], key[1], key[2], key[8]});
+            keys.push_back(key);
+        }
+        auto picks = specialstate::clear_targets(depth_image, refs);
+        // No host target at that base yet: the legacy path would have created
+        // one from the bound alias colour buffer (its draw); create it and clear.
+        const uint32_t cb0 = state.color_buffers[0].valid ? state.color_buffers[0].args[0] : 0u;
+        const auto bound = cb0 != 0 ? color_surface(cb0) : Surface{};
+        if (picks.empty() && gpu_ &&
+            specialstate::create_from_bound(depth_image, bound.image, bound.color_slice,
+                                            bound.width, bound.height)) {
+            gpu_target_unseeded(cb0);
+            keys.push_back(target_key(bound));
+            picks.push_back(keys.size() - 1);
+            ++special_created_;
+        }
+        ++special_clears_;
+        for (const size_t i : picks) {
+            const auto& key = keys[i];
+            const auto software = targets_.find(key);
+            if (const auto gpu = gpu_targets_.find(key); gpu != gpu_targets_.end() && gpu_) {
+                if (software != targets_.end()) pending_clears_.erase(software->second.texture);
+                gpu_->clear(gpu->second, value);
+                mark_color_write(key, 0);
+            } else if (software != targets_.end()) {
+                pending_clears_[software->second.texture] = value;
+            }
+            ++rt_.clears;
+            ++special_targets_cleared_;
+            if (special_logged_ < 4) {
+                ++special_logged_;
+                std::fprintf(stderr, "SPECIAL-STATE 8 clear image=%08X %ux%u value=%g,%g,%g,%g\n",
+                             key[0], key[1], key[2], value[0], value[1], value[2], value[3]);
+            }
+        }
+        if (picks.empty() && special_noop_logged_ < 4) {
+            ++special_noop_logged_;
+            std::fprintf(stderr, "SPECIAL-STATE 8 no colour target image=%08X (no-op)\n",
+                         depth_image);
+        }
+        if (visual_trace_active()) {
+            std::fprintf(stderr, "VISSPECIAL8 swap=%llu d=%llu image=%08X targets=%zu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(state.draw_count), depth_image,
+                         picks.size());
+        }
+        return true;
+    }
+    // The helper leaves its colour-as-depth alias bound: a later draw whose
+    // depth image is also one of its colour images gets no depth attachment
+    // (it would depth-test against a stale host depth texture). Returns the
+    // unaliased copy, or nullptr when the draw is not aliased.
+    const Gx2State* special_state_unalias(const Gx2State& state) {
+        if (state.depth_buffer_address == 0) return nullptr;
+        std::array<uint32_t, 8> images{};
+        size_t count = 0;
+        for (const auto& buffer : state.color_buffers) {
+            if (buffer.valid && buffer.args[0] != 0) images[count++] = color_surface(buffer.args[0]).image;
+        }
+        const uint32_t depth_image = depth_view_surface(state.depth_buffer_address).image;
+        if (!specialstate::depth_aliases_color(true, depth_image, images.data(), count)) return nullptr;
+        if (!special_unalias_) special_unalias_ = std::make_unique<Gx2State>();
+        *special_unalias_ = state;
+        special_unalias_->depth_buffer_address = 0;
+        if (++special_unaliased_ <= 4) {
+            std::fprintf(stderr, "SPECIAL-STATE alias depth dropped image=%08X d=%llu\n",
+                         depth_image, static_cast<unsigned long long>(state.draw_count));
+        }
+        return special_unalias_.get();
+    }
+
     void clear(const Gx2State& state) {
         const auto descriptor = state.last_color_clear.args[0];
         if (color_array_on_ && gpu_ && desc_read32(descriptor) == kGx2SurfaceDim2DArray) {
@@ -7757,6 +8035,8 @@ private:
         std::vector<LatteVertexInput> inputs;
         std::string error;
         uint64_t key{};
+        socpu::Program cpu;  // socpu NWIIU_SO_CPU: accepted when cpu.ok()
+        mutable socpu::SpecCache spec;  // yarn2 NWIIU_SO_SPEC variants of cpu
     };
     static uint64_t so_fnv(const void* data, size_t bytes, uint64_t h) {
         const auto* p = static_cast<const uint8_t*>(data);
@@ -7771,23 +8051,85 @@ private:
                          state.last_draw.instances);
         }
     }
-    void run_stream_out(const Gx2State& state) {
+    static bool so_trace_ranged() {
+        const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE");
+        return v != nullptr && std::strchr(v, '-') != nullptr;
+    }
+    static bool so_trace_window(uint64_t swap) {
+        static const std::pair<uint64_t, uint64_t> range = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE");
+            if (v == nullptr || std::strchr(v, '-') == nullptr) return std::pair<uint64_t, uint64_t>{1, 0};
+            return std::pair<uint64_t, uint64_t>{std::strtoull(v, nullptr, 10),
+                                                 std::strtoull(std::strchr(v, '-') + 1, nullptr, 10)};
+        }();
+        return swap >= range.first && swap <= range.second;
+    }
+    // Returns true when the stream-out ran or was queued. hoisting (yoshidraw
+    // NWIIU_SO_HOIST): return false instead of flushing when its inputs read a
+    // pending record, so the look-ahead stops there.
+    bool run_stream_out(const Gx2State& state, bool hoisting = false) {
         static const bool on = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT");
             return v == nullptr || v[0] != '0';
         }();
         const auto& so = state.stream_out;
-        if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) return;
-        if (state.last_draw.indexed) { note_stream_out("indexed-draw-unsupported", state); return; }
-        if (state.last_draw.instances > 1) { note_stream_out("instanced-draw-unsupported", state); return; }
+        // yoshiroll2: NWIIU_STREAM_OUT_TRACE=<lo>-<hi> traces every stream-out draw of those
+        // swaps (skips included) with its inputs and checksums; =1 keeps the first-32 trace.
+        const bool swap_trace = so.draw_mask != 0 && so_trace_window(swap_count_);
+        const auto skip = [&](const char* why) {
+            if (swap_trace)
+                std::fprintf(stderr, "STREAM-OUT-T swap=%llu d=%llu vs=%08X skip=%s\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.vertex_shader_address, why);
+        };
+        const uint64_t so_t0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;  // socpu: whole-job cost
+        if (current_live_ != nullptr && current_live_->so_inline && so.draw_mask != 0) {
+            // yarn2 NWIIU_SO_INLINE: the guest thread wrote the records at the
+            // draw call; here, in program order, only the caches learn of it.
+            if (hoisting) return false;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+                stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
+            }
+            cpprof::count(cpprof::SoDraws);
+            ++so_draws_;
+            ++so_yarn_.inline_seen;
+            return true;
+        }
+        if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) {
+            skip("off-or-no-fetch-shader");
+            return false;
+        }
+        if (state.last_draw.indexed) { skip("indexed"); note_stream_out("indexed-draw-unsupported", state); return false; }
+        if (state.last_draw.instances > 1) { skip("instanced"); note_stream_out("instanced-draw-unsupported", state); return false; }
         const uint32_t vertices = so.draw_vertices;
-        if (vertices == 0) return;
-        const auto owned = read_shader_input(state);
-        uint64_t key = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
-        key = so_fnv(owned.fs.data(), owned.fs.size(), key);
-        key = so_fnv(owned.vs_regs.data(), owned.vs_regs.size() * 4, key);
+        if (vertices == 0) { skip("no-room-or-vertices"); return false; }
+        // yarn2 NWIIU_SO_FAST: the kernel key from a per-(vs, fs) memo (cheap
+        // fingerprint per draw, full key once per swap, GX2Invalidate shader
+        // mode drops it: the trust of NWIIU_SHADER_MEMO); =2 checks it.
+        const uint64_t ph_key0 = so_fast_mode_ != 0 ? cpprof::now_ns() : 0;
+        std::optional<OwnedShaderInput> owned_in;
+        uint64_t key = 0;
+        const bool key_hit = so_fast_mode_ != 0 && so_fast_key(state, key);
+        if (!key_hit || so_fast_mode_ == 2) {
+            owned_in.emplace(read_shader_input(state));
+            const auto& owned = *owned_in;
+            uint64_t full = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
+            full = so_fnv(owned.fs.data(), owned.fs.size(), full);
+            full = so_fnv(owned.vs_regs.data(), owned.vs_regs.size() * 4, full);
+            if (key_hit && full != key) ++so_yarn_.key_mismatch;
+            key = full;
+            if (so_fast_mode_ != 0 && !key_hit) so_fast_note(state, key);
+        }
+        if (so_fast_mode_ != 0) {
+            ++(key_hit ? so_yarn_.key_hits : so_yarn_.key_misses);
+            so_yarn_.ph_key_ns += cpprof::now_ns() - ph_key0;
+        }
         auto it = so_kernels_.find(key);
         if (it == so_kernels_.end()) {
+            if (!owned_in) owned_in.emplace(read_shader_input(state));
+            const auto& owned = *owned_in;
             StreamOutKernel k;
             k.key = key;
             try {
@@ -7804,20 +8146,140 @@ private:
                 std::fprintf(stderr, "STREAM-OUT translate vs=%08X failed: %s\n",
                              state.vertex_shader_address, e.what());
             }
+            // yoshiroll2 diagnostic: NWIIU_STREAM_OUT_DUMP=<dir> writes each translated kernel once
+            if (const char* dir = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_DUMP"); dir != nullptr && k.error.empty()) {
+                try {
+                    std::filesystem::create_directories(dir);
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "so_%08X_%016llx.comp", state.vertex_shader_address,
+                                  static_cast<unsigned long long>(key));
+                    std::ofstream(std::filesystem::path(dir) / name) << k.program.glsl;
+                } catch (const std::exception&) {
+                }
+            }
+            // socpu NWIIU_SO_CPU: the same kernel text as a CPU program; any
+            // unmatched line keeps this kernel on the GPU path (logged once).
+            if (so_cpu_mode_ != 0 && k.error.empty()) {
+                k.cpu = socpu::compile(k.program.glsl);
+                if (k.cpu.ok()) {
+                    ++so_cpu_stats_.kernels_ok;
+                } else {
+                    ++so_cpu_stats_.kernels_rejected;
+                    std::fprintf(stderr, "SO-CPU reject vs=%08X key=%016llx: %s\n", state.vertex_shader_address,
+                                 static_cast<unsigned long long>(key), k.cpu.error.c_str());
+                }
+            }
             it = so_kernels_.emplace(key, std::move(k)).first;
         }
         const StreamOutKernel& k = it->second;
-        if (!k.error.empty()) return;
+        if (!k.error.empty()) { skip("kernel-error"); return false; }
+        // socpu: CPU kernels land synchronously in program order, so they are
+        // never hoisted ahead of their draw and never chained on the GPU.
+        const bool cpu_kernel = so_cpu_mode_ != 0 && k.cpu.ok();
+        if (cpu_kernel && hoisting) return false;
+        if (so_cpu_mode_ != 0 && !cpu_kernel) ++so_cpu_stats_.gpu_jobs;
         // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
         const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
         const uint32_t first = state.last_draw.offset;
+        // yoshidraw2 NWIIU_SO_GPU chain: inputs read from pending records of
+        // this (GPU-resident) batch are gathered on the GPU (per slot).
+        std::vector<sobatch::Gather> chain;
+        if (!so_batch_.empty()) {
+            // yoshidraw: only the buffers and blocks this kernel really reads
+            // (stale attribute bindings of the yarn draws point at the records).
+            bool dep = false;
+            for (const auto& in : k.inputs) {
+                if (in.buffer >= state.attribute_buffers.size()) continue;
+                const auto& ab = state.attribute_buffers[in.buffer];
+                dep = dep || (ab.valid && so_batch_.overlaps(ab.address, ab.size));
+            }
+            const auto block_dep = [&](uint32_t block) {
+                if (block >= state.vertex_uniform_blocks.size()) return false;
+                const auto& ub = state.vertex_uniform_blocks[block];
+                return ub.valid && so_batch_.overlaps(ub.address, ub.size);
+            };
+            const bool dep_attr = dep;
+            bool dep_block = false;
+            for (const auto& ref : k.program.uniform_blocks) dep_block = dep_block || block_dep(ref.block);
+            for (const uint32_t fb : k.program.fetch_blocks) dep_block = dep_block || block_dep(fb);
+            dep = dep || dep_block;
+            if (dep && !hoisting && !dep_block && !cpu_kernel && so_batch_gpu_ && so_gpu_active() &&
+                !so_batch_.full_for(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u,
+                                    so_out_dwords(so, vertices))) {
+                dep = !so_chain_plan(state, k, first, vertices, slots, chain);
+                if (dep) chain.clear();
+                else ++so_stats_.chained_jobs;
+            }
+            if (dep) {
+                if (hoisting) return false;
+                ++so_stats_.read_sites[0];
+                ++so_stats_.read_sites[dep_attr ? 6 : 7];
+                so_flush(sobatch::Read);
+            }
+        }
+        if (cpu_kernel && !so_batch_.empty()) {
+            // a pending (GPU) job writing this job's targets must land first
+            bool hit = false;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+                if ((so.draw_mask & (1u << b)) != 0 && so.draw_bytes[b] != 0)
+                    hit = hit || so_batch_.overlaps(so.draw_address[b], so.draw_bytes[b]);
+            if (hit) {
+                ++so_stats_.read_sites[0];
+                so_flush(sobatch::Read);
+            }
+        }
+        // yarn2 NWIIU_SO_FAST=1: referenced uniform words only, live input
+        // slots only (one bulk copy per attribute buffer), straight to planes.
+        std::vector<uint32_t> out;
+        bool cpu_landed = false;
+        if (cpu_kernel && so_cpu_mode_ == 1 && so_fast_mode_ != 0) {
+            std::array<uint32_t, 12> fparams{vertices, slots, first, 0};
+            uint32_t fout_dwords = 0;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                fparams[4 + b] = fout_dwords;
+                fparams[8 + b] = so.draw_stride[b] / 4u;
+                fout_dwords += vertices * (so.draw_stride[b] / 4u);
+            }
+            const int r = so_cpu_fast(k, state, slots, first, vertices, fparams, fout_dwords, out);
+            if (r < 0) { skip("uniforms-failed"); note_stream_out("uniforms-failed", state); return false; }
+            if (r > 0 && so_fast_mode_ == 1) {
+                cpu_landed = true;
+                const uint64_t ph_land0 = cpprof::now_ns();
+                for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                    if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + fparams[4 + b]);
+                    image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+                    stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
+                }
+                cpprof::count(cpprof::SoDraws);
+                ++so_draws_;
+                so_yarn_.ph_land_ns += cpprof::now_ns() - ph_land0;
+                so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
+                ++so_yarn_.fast_jobs;
+                so_inline_compare(k, out, vertices, fparams);
+                if (swap_trace)
+                    std::fprintf(stderr, "STREAM-OUT-T swap=%llu d=%llu vs=%08X key=%016llx verts=%u first=%u fast out_fnv=%016llx\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count), state.vertex_shader_address,
+                                 static_cast<unsigned long long>(key), vertices, first,
+                                 static_cast<unsigned long long>(so_fnv(out.data(), out.size() * 4, 0xcbf29ce484222325ull)));
+                return true;
+            }
+            if (r > 0) so_fast_out_ = std::move(out);  // =2: compared with the legacy result below
+            out.clear();
+        }
+        const uint64_t ph_in0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;
         std::vector<uint8_t> input(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u, 0);
         std::vector<uint8_t> decoded;
         for (uint32_t slot = 0; slot < slots; ++slot) {
             const auto& in = k.inputs[slot];
-            if (in.buffer >= state.attribute_buffers.size()) return;
+            if (in.buffer >= state.attribute_buffers.size()) return false;
             const auto& source = state.attribute_buffers[in.buffer];
             if (!source.valid) continue;  // zero, like an unbound input
+            bool chained = false;
+            for (const auto& g : chain) chained = chained || g.dst_dword == slot * 4u;
+            if (chained) continue;  // gathered on the GPU (zero here)
             const uint32_t pitch = drawprep::stream_pitch(in.data_format);
             const drawprep::InputFmt fmt{in.data_format, in.offset, in.endian, in.num_format,
                                          in.is_signed,
@@ -7831,14 +8293,18 @@ private:
                             decoded.data() + size_t{v} * pitch, std::min<uint32_t>(pitch, 16u));
             }
         }
+        if (so_cpu_mode_ != 0) so_yarn_.ph_in_ns += cpprof::now_ns() - ph_in0;
+        const uint64_t ph_uni0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;
         std::vector<uint32_t> uniforms;
         try {
             uniforms = gpu_uniforms(state.uniforms.vertex(), state.vertex_uniform_blocks,
                                     k.program.uniform_blocks, k.program.fetch_blocks);
         } catch (const std::exception& e) {
+            skip("uniforms-failed");
             note_stream_out("uniforms-failed", state);
-            return;
+            return false;
         }
+        if (so_cpu_mode_ != 0) so_yarn_.ph_uni_ns += cpprof::now_ns() - ph_uni0;
         std::array<uint32_t, 12> params{vertices, slots, first, 0};
         uint32_t out_dwords = 0;
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
@@ -7847,7 +8313,11 @@ private:
             params[8 + b] = so.draw_stride[b] / 4u;
             out_dwords += vertices * (so.draw_stride[b] / 4u);
         }
-        if (so_batching()) {
+        if (cpu_kernel && so_cpu_mode_ == 1)
+            cpu_landed = so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
+        if (cpu_landed && so_fast_mode_ == 2) so_fast_compare(k, out, vertices, params);
+        if (cpu_landed) so_inline_compare(k, out, vertices, params);
+        if (!cpu_landed && so_batching() && !(cpu_kernel && so_cpu_mode_ == 2)) {
             // yoshidraw NWIIU_SO_BATCH: queue; the results are written when a
             // reader, a non-draw command or render-thread idle needs them.
             if (so_batch_.full_for(input.size(), out_dwords)) so_flush(sobatch::Cap);
@@ -7860,29 +8330,51 @@ private:
             job.input = std::move(input);
             job.vertices = vertices;
             job.vs = state.vertex_shader_address;
+            job.ticket = current_ticket_;
+            if (so_audit_) job.uni_fnv = so_fnv(job.uniforms.data(), job.uniforms.size() * 4, 0xcbf29ce484222325ull);
+            uint32_t rebased = 0;
             for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
                 if ((so.draw_mask & (1u << b)) == 0) continue;
                 job.params[4 + b] += base;
+                rebased |= 1u << b;
                 if (so.draw_bytes[b] == 0) continue;
-                job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b]};
+                job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b],
+                                                 vertices * (so.draw_stride[b] / 4u) * 4u};
+            }
+            if (so_batch_.empty()) {
+                so_batch_gpu_ = so_gpu_active();
+                so_pending_min_.store(std::max<uint64_t>(1, current_ticket_), std::memory_order_seq_cst);  // sogpu
             }
             so_batch_.add(std::move(job));
-            return;
+            if (so_batch_gpu_) {
+                // yoshidraw2 NWIIU_SO_GPU: the GPU side owns inputs and uniforms now
+                auto& j = so_batch_.jobs().back();
+                gpu_->so_gpu_add(j.key, j.spirv, std::move(j.uniforms), j.params, rebased,
+                                 std::move(j.input), j.vertices, base, out_dwords, std::move(chain));
+            }
+            return true;
         }
-        std::vector<uint32_t> out;
-        try {
-            cpprof::EventScope cp_so(cpprof::EvSo);
-            cpprof::count(cpprof::SoWaits);
-            out = gpu_->run_stream_out(k.key, k.program.spirv, uniforms,
-                                       std::span<const uint32_t, 12>(params), input,
-                                       vertices, out_dwords);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "STREAM-OUT run vs=%08X failed: %s\n",
-                         state.vertex_shader_address, e.what());
-            so_kernels_[key].error = e.what();
-            return;
+        if (!cpu_landed) {
+            const uint64_t rt0 = cpprof::now_ns();
+            try {
+                cpprof::EventScope cp_so(cpprof::EvSo);
+                cpprof::count(cpprof::SoWaits);
+                out = gpu_->run_stream_out(k.key, k.program.spirv, uniforms,
+                                           std::span<const uint32_t, 12>(params), input,
+                                           vertices, out_dwords);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "STREAM-OUT run vs=%08X failed: %s\n",
+                             state.vertex_shader_address, e.what());
+                so_kernels_[key].error = e.what();
+                skip("run-failed");
+                return false;
+            }
+            so_spike_ns_ += cpprof::now_ns() - rt0;
+            if (cpu_kernel && so_cpu_mode_ == 2)
+                so_cpu_verify(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
         }
         cpprof::count(cpprof::SoDraws);
+        const uint64_t ph_land0 = cpu_landed ? cpprof::now_ns() : 0;
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
             const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
@@ -7890,9 +8382,70 @@ private:
                                       std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
             stream_cache_.invalidate_range(so.draw_address[b],
                                            so.draw_address[b] + so.draw_bytes[b]);
+            if (so_audit_) so_audit_land(state.vertex_shader_address, current_ticket_, so_fnv(uniforms.data(), uniforms.size() * 4, 0xcbf29ce484222325ull),
+                                         so.draw_address[b], bytes, so.draw_bytes[b]);
         }
         ++so_draws_;
-        if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && so_traced_ < 32) {
+        if (cpu_landed) so_yarn_.ph_land_ns += cpprof::now_ns() - ph_land0;
+        if (cpu_landed) so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
+        if (swap_trace) {
+            std::string t;
+            char part[192];
+            std::snprintf(part, sizeof(part),
+                          "STREAM-OUT-T swap=%llu d=%llu vs=%08X key=%016llx verts=%u first=%u mode=%u",
+                          static_cast<unsigned long long>(swap_count_),
+                          static_cast<unsigned long long>(state.draw_count),
+                          state.vertex_shader_address, static_cast<unsigned long long>(key),
+                          vertices, first, state.last_draw.mode);
+            t += part;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                std::snprintf(part, sizeof(part), " so%u=%08X+%u(base=%08X size=%u off=%u stride=%u)", b,
+                              so.draw_address[b], so.draw_bytes[b], so.base[b], so.size[b],
+                              so.offset[b], so.draw_stride[b]);
+                t += part;
+            }
+            for (uint32_t slot = 0; slot < slots; ++slot) {
+                const auto& in = k.inputs[slot];
+                const bool okb = in.buffer < state.attribute_buffers.size();
+                const auto* src = okb ? &state.attribute_buffers[in.buffer] : nullptr;
+                std::snprintf(part, sizeof(part), " in%u=b%u@%08X/%u/s%u+%u f%X e%u v%u", slot, in.buffer,
+                              src ? src->address : 0u, src ? src->size : 0u, src ? src->stride : 0u,
+                              in.offset, in.data_format, in.endian, src && src->valid ? 1u : 0u);
+                t += part;
+            }
+            std::snprintf(part, sizeof(part), " in_fnv=%016llx uni_fnv=%016llx uni_words=%zu out_fnv=%016llx out=",
+                          static_cast<unsigned long long>(so_fnv(input.data(), input.size(), 0xcbf29ce484222325ull)),
+                          static_cast<unsigned long long>(so_fnv(uniforms.data(), uniforms.size() * 4, 0xcbf29ce484222325ull)),
+                          uniforms.size(),
+                          static_cast<unsigned long long>(so_fnv(out.data(), out.size() * 4, 0xcbf29ce484222325ull)));
+            t += part;
+            for (uint32_t i = 0; i < 6 && i < out.size(); ++i) {
+                std::snprintf(part, sizeof(part), "%s%08X", i ? "," : "", out[i]);
+                t += part;
+            }
+            // the referenced uniform vectors (they follow the register words) + block addresses
+            const size_t refs = k.program.uniform_blocks.size();
+            t += " ub=";
+            for (size_t r = 0; r < refs; ++r) {
+                const auto& ref = k.program.uniform_blocks[r];
+                const bool vb = ref.block < state.vertex_uniform_blocks.size() &&
+                                state.vertex_uniform_blocks[ref.block].valid;
+                std::snprintf(part, sizeof(part), "%s%u.%u@%08X", r ? "," : "", ref.block, ref.vector,
+                              vb ? state.vertex_uniform_blocks[ref.block].address : 0u);
+                t += part;
+            }
+            t += " vec=";
+            const size_t first_ref = uniforms.size() >= refs * 4 ? uniforms.size() - refs * 4 : 0;
+            for (size_t w = first_ref; w < uniforms.size() && w < first_ref + 16; ++w) {
+                float f;
+                std::memcpy(&f, &uniforms[w], 4);
+                std::snprintf(part, sizeof(part), "%s%.4g", w != first_ref ? "," : "", f);
+                t += part;
+            }
+            std::fprintf(stderr, "%s fb=%zu\n", t.c_str(), k.program.fetch_blocks.size());
+        }
+        if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && !so_trace_ranged() && so_traced_ < 32) {
             ++so_traced_;
             std::fprintf(stderr, "STREAM-OUT draw#%llu vs=%08X verts=%u mask=%X buf0=%08X+%u",
                          static_cast<unsigned long long>(state.draw_count),
@@ -7902,6 +8455,605 @@ private:
                 std::fprintf(stderr, " %08X", out[i]);
             std::fputc('\n', stderr);
         }
+        return true;
+    }
+
+    // socpu NWIIU_SO_CPU (so_cpu.h): run an accepted kernel on the CPU into
+    // `out` (same layout as the GPU path's soOut). A record word the kernel
+    // does not write keeps the target's current bytes (hardware component
+    // mask; the GPU path leaves stale buffer words there). False = the job
+    // does not fit the program (counted, the caller takes the GPU path).
+    bool so_cpu_exec(const StreamOutKernel& k, const Gx2State& state, const std::vector<uint8_t>& input,
+                     uint32_t slots, const std::vector<uint32_t>& uniforms, const std::array<uint32_t, 12>& params,
+                     uint32_t vertices, uint32_t first, uint32_t out_dwords, std::vector<uint32_t>& out) {
+        socpu::Job job;
+        job.input = reinterpret_cast<const uint32_t*>(input.data());
+        job.slots = slots;
+        job.uniforms = uniforms.data();
+        job.uniform_words = uniforms.size();
+        job.vertices = vertices;
+        job.first = first;
+        const socpu::Program* p = so_spec_mode_ == 1 ? so_spec_pick(k, job) : &k.cpu;
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, out)) return false;
+        if (so_spec_mode_ == 2) so_spec_verify(k, state, job, params, vertices, out_dwords, out);
+        return true;
+    }
+    // Runs program p (k.cpu or a variant of it) for job into out; false = refused.
+    bool so_cpu_land(const socpu::Program& p, const StreamOutKernel& k, const Gx2State& state, socpu::Job job,
+                     const std::array<uint32_t, 12>& params, uint32_t vertices, uint32_t out_dwords,
+                     std::vector<uint32_t>& out) {
+        cpprof::EventScope cp_so(cpprof::EvSo);
+        const uint64_t t0 = cpprof::now_ns();
+        const auto& so = state.stream_out;
+        out.assign(out_dwords, 0);
+        for (uint32_t b = 0; b < 4; ++b) {
+            job.base[b] = params[4 + b];
+            job.stride[b] = params[8 + b];
+        }
+        job.out = out.data();
+        job.out_words = out.size();
+        std::string why;
+        if (!socpu::run(p, job, &why)) {
+            ++so_cpu_stats_.refused_jobs;
+            if (so_notes_.insert("socpu-refused-" + why).second)
+                std::fprintf(stderr, "SO-CPU refused vs=%08X key=%016llx: %s (GPU path)\n",
+                             state.vertex_shader_address, static_cast<unsigned long long>(k.key), why.c_str());
+            out.clear();
+            return false;
+        }
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            if (socpu::covers(p, b, params[8 + b])) continue;
+            // keep the words the kernel does not export: copy the target in, then overlay
+            std::vector<uint32_t> keep(out.begin() + params[4 + b],
+                                       out.begin() + params[4 + b] + so.draw_bytes[b] / 4u);
+            image_.memory.read_bytes(so.draw_address[b],
+                                     std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data() + params[4 + b]),
+                                                        so.draw_bytes[b]), 0);
+            for (const auto& st : p.stores) {
+                if (st.buffer != b) continue;
+                for (uint32_t v = 0; v < vertices; ++v) {
+                    const size_t w = size_t{v} * params[8 + b] + st.offset;
+                    if (w < keep.size()) out[params[4 + b] + w] = keep[w];
+                }
+            }
+            ++so_cpu_stats_.partial_jobs;
+        }
+        ++so_cpu_stats_.jobs;
+        so_cpu_stats_.vertices += vertices;
+        so_cpu_stats_.ns += cpprof::now_ns() - t0;
+        so_spike_ns_ += cpprof::now_ns() - t0;
+        return true;
+    }
+
+    // ---- yarn2 NWIIU_SO_SPEC / NWIIU_SO_FAST (so_cpu.h) ------------------------
+    // The variant of k.cpu for this job's scalar classes (generic past the cache cap).
+    const socpu::Program* so_spec_pick(const StreamOutKernel& k, const socpu::Job& job) {
+        if (k.cpu.spec_slots.empty()) return &k.cpu;
+        if (!socpu::eval_scalars(k.cpu, job.uniforms, job.uniform_words, so_scalars_)) return &k.cpu;
+        bool built = false;
+        const socpu::Program* p = k.spec.get(k.cpu, socpu::spec_key(k.cpu, so_scalars_.data()), &built);
+        ++so_yarn_.spec_jobs;
+        so_yarn_.spec_built += built ? 1 : 0;
+        so_yarn_.spec_generic += p == &k.cpu ? 1 : 0;
+        so_yarn_.ops_generic += k.cpu.code.size();
+        so_yarn_.ops_run += p->code.size();
+        so_yarn_.slots_generic += static_cast<uint64_t>(std::popcount(k.cpu.live_slots));
+        so_yarn_.slots_run += static_cast<uint64_t>(std::popcount(p->live_slots));
+        return p;
+    }
+    // NWIIU_SO_SPEC=2: the generic result landed in out; run the variant and compare.
+    void so_spec_verify(const StreamOutKernel& k, const Gx2State& state, const socpu::Job& job,
+                        const std::array<uint32_t, 12>& params, uint32_t vertices, uint32_t out_dwords,
+                        const std::vector<uint32_t>& out) {
+        const socpu::Program* p = so_spec_pick(k, job);
+        if (p == &k.cpu) return;
+        std::vector<uint32_t> alt;
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, alt)) {
+            ++so_yarn_.verify_refused;
+            return;
+        }
+        // undo the double count of the second run
+        --so_cpu_stats_.jobs;
+        so_cpu_stats_.vertices -= vertices;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size() || w >= alt.size()) break;
+                ++so_yarn_.verify_words;
+                if (out[w] != alt[w]) {
+                    if (so_yarn_.verify_diff++ == 0)
+                        std::fprintf(stderr, "SO-SPEC differ key=%016llx v%u b%u+%u generic=%08X variant=%08X\n",
+                                     static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w], alt[w]);
+                }
+            }
+        }
+    }
+    // SO_FAST=2: the fast result (so_fast_out_) against the legacy CPU result that landed.
+    void so_fast_compare(const StreamOutKernel& k, const std::vector<uint32_t>& out, uint32_t vertices,
+                         const std::array<uint32_t, 12>& params) {
+        if (so_fast_out_.empty()) return;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size() || w >= so_fast_out_.size()) break;
+                ++so_yarn_.fast_words;
+                if (out[w] != so_fast_out_[w] && so_yarn_.fast_diff++ == 0)
+                    std::fprintf(stderr, "SO-FAST differ key=%016llx v%u b%u+%u legacy=%08X fast=%08X\n",
+                                 static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w],
+                                 so_fast_out_[w]);
+            }
+        }
+        so_fast_out_.clear();
+    }
+    // NWIIU_SO_INLINE=2: the records the guest thread computed for this queued
+    // draw (after draining the queue, so it saw every earlier landing) against
+    // the render thread's CPU result that landed.
+    void so_inline_compare(const StreamOutKernel& k, const std::vector<uint32_t>& out, uint32_t vertices,
+                           const std::array<uint32_t, 12>& params) {
+        if (current_live_ == nullptr || !current_live_->so_check) return;
+        const auto& g = *current_live_->so_check;
+        ++so_yarn_.inline_checked;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size()) break;
+                ++so_yarn_.inline_words;
+                if (w >= g.size() || out[w] != g[w]) {
+                    if (so_yarn_.inline_diff++ == 0)
+                        std::fprintf(stderr, "SO-INLINE differ key=%016llx v%u b%u+%u render=%08X guest=%08X\n",
+                                     static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w],
+                                     w < g.size() ? g[w] : 0u);
+                }
+            }
+        }
+    }
+    // Kernel-key memo per (vs, fs) descriptor: fingerprint equal, same swap
+    // window (NWIIU_SHADER_MEMO_RECHECK, default 1), no GX2Invalidate shader
+    // mode since it was stored.
+    bool so_fast_key(const Gx2State& state, uint64_t& key) {
+        drawprep::drain_invalidates(
+            so_fast_seen_inv_, state.invalidate_seq, state.invalidate_ring,
+            [&](uint32_t mode, uint32_t, uint32_t) { if ((mode & 0x8u) != 0) so_fast_memo_.clear(); },
+            [&](uint32_t) { so_fast_memo_.clear(); },
+            [&](uint32_t mode) { if ((mode & 0x8u) != 0) so_fast_memo_.clear(); });
+        static const size_t recheck = envparse::count_at_least(std::getenv("NWIIU_SHADER_MEMO_RECHECK"), 1, 1);
+        const auto it = so_fast_memo_.find({state.vertex_shader_address, state.fetch_shader_address});
+        if (it == so_fast_memo_.end() || swap_count_ < it->second.swap || swap_count_ - it->second.swap >= recheck)
+            return false;
+        if (drawprep::shader_fingerprint(mem_, state.vertex_shader_address, drawprep::vs_layout) != it->second.fp_vs ||
+            drawprep::shader_fingerprint(mem_, state.fetch_shader_address, drawprep::fs_layout) != it->second.fp_fs)
+            return false;
+        key = it->second.key;
+        return true;
+    }
+    void so_fast_note(const Gx2State& state, uint64_t key) {
+        auto& e = so_fast_memo_[{state.vertex_shader_address, state.fetch_shader_address}];
+        e.fp_vs = drawprep::shader_fingerprint(mem_, state.vertex_shader_address, drawprep::vs_layout);
+        e.fp_fs = drawprep::shader_fingerprint(mem_, state.fetch_shader_address, drawprep::fs_layout);
+        e.swap = swap_count_;
+        e.key = key;
+    }
+    // yarn2: one uniform image word range read the way gpu_uniforms reads it
+    // (captured copy when the render thread has one, else big-endian words).
+    template <class Mem>
+    static void so_upload(const Mem& mem, uint32_t address, std::span<uint32_t> words) {
+        if constexpr (std::endian::native == std::endian::little &&
+                      requires { mem.captured_span(address, uint32_t{}); }) {
+            if (const auto* bytes = mem.captured_span(address, static_cast<uint32_t>(words.size_bytes()))) {
+                std::memcpy(words.data(), bytes, words.size_bytes());
+                return;
+            }
+        }
+        for (size_t i = 0; i < words.size(); ++i) words[i] = SDL_Swap32(mem.read32(address + uint32_t(i * 4), 0));
+    }
+    // The words of the gpu_uniforms image the program reads (others stay 0);
+    // returns the image size the legacy path would build (run() refuses a
+    // program needing more, exactly as before). Throws like gpu_uniforms.
+    template <class Mem>
+    static size_t so_fill_uniforms(const Mem& mem, const Gx2State& state, const LatteStreamOutProgram& program,
+                                   const socpu::Program& cpu, std::vector<uint32_t>& uni) {
+        const auto& refs = program.uniform_blocks;
+        const auto& fbs = program.fetch_blocks;
+        const uint32_t fv = latte_fetch_block_vectors(fbs.size());
+        const size_t ref_words = refs.empty() ? 4u : refs.size() * 4u;
+        const size_t image_words = 1024u + ref_words + fbs.size() * size_t{fv} * 4u;
+        uni.assign(std::max<uint32_t>(1u, cpu.uniform_words), 0u);
+        const auto upload = [&mem](uint32_t address, std::span<uint32_t> words) { so_upload(mem, address, words); };
+        const auto& regs = state.uniforms.vertex();
+        int64_t loaded_ref = -1;
+        std::array<uint32_t, 4> vec{};
+        for (const auto& u : cpu.uniform_loads) {
+            const uint32_t w = u.word;
+            if (w >= image_words) continue;  // run() refuses (uniform words) before reading
+            uint32_t value = 0;
+            if (w < 1024u) {
+                value = regs[w];
+            } else if (w < 1024u + ref_words) {
+                const uint32_t r = (w - 1024u) / 4u;
+                if (!refs.empty()) {
+                    if (loaded_ref != r) {
+                        vec = load_uniform_vector(state.vertex_uniform_blocks, refs[r], upload);
+                        loaded_ref = r;
+                    }
+                    value = vec[(w - 1024u) % 4u];
+                }
+            } else {
+                const size_t f = w - 1024u - ref_words;
+                const size_t j = f / (size_t{fv} * 4u), o = f % (size_t{fv} * 4u);
+                const uint32_t block = fbs[j];
+                if (block < state.vertex_uniform_blocks.size() && state.vertex_uniform_blocks[block].valid &&
+                    o < std::min<size_t>(state.vertex_uniform_blocks[block].size / 4u, size_t{fv} * 4u)) {
+                    uint32_t one = 0;
+                    upload(state.vertex_uniform_blocks[block].address + static_cast<uint32_t>(o * 4u),
+                           std::span<uint32_t>(&one, 1));
+                    value = one;
+                }
+            }
+            uni[w] = value;
+        }
+        return image_words;
+    }
+    struct SoPlanes {
+        std::vector<std::vector<uint32_t>> planes;
+        std::vector<const uint32_t*> ptr;
+        std::vector<uint32_t> words;
+        std::vector<uint8_t> bulk;
+    };
+    // The live input slots of p, decoded exactly like the legacy soIn rows
+    // (drawprep::decode_vertices), one bulk copy per attribute buffer range,
+    // into planes. False = a slot names a buffer past the table (legacy: skip).
+    template <class Mem>
+    bool so_fill_planes(const Mem& mem, const Gx2State& state, const std::vector<LatteVertexInput>& inputs,
+                        const socpu::Program& p, uint32_t first, uint32_t vertices, SoPlanes& sp) const {
+        const uint32_t slots = static_cast<uint32_t>(inputs.size());
+        sp.planes.resize(slots);
+        sp.ptr.assign(slots, nullptr);
+        sp.words.assign(slots, 0);
+        for (uint32_t slot = 0; slot < slots; ++slot)
+            if (inputs[slot].buffer >= state.attribute_buffers.size()) return false;
+        std::vector<bool> done(slots, false);
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            if (!p.slot_live(slot) || done[slot]) continue;
+            const auto& in0 = inputs[slot];
+            const auto& source = state.attribute_buffers[in0.buffer];
+            if (!source.valid) continue;  // zero, like an unbound input
+            const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+            const uint32_t limit = source.stride == 0 ? first + vertices : std::min(first + vertices, available);
+            uint64_t lo = ~uint64_t{0}, hi = 0;
+            bool bulk = limit > first;
+            for (uint32_t s2 = slot; s2 < slots && bulk; ++s2) {
+                const auto& in = inputs[s2];
+                if (!p.slot_live(s2) || in.buffer != in0.buffer) continue;
+                const uint32_t eb = drawprep::element_bytes(in.data_format);
+                if (eb == 0) { bulk = false; break; }
+                const uint64_t a = uint64_t{source.address} + in.offset +
+                                   (source.stride == 0 ? 0 : uint64_t{first} * source.stride);
+                const uint64_t z = source.stride == 0
+                                       ? a + eb
+                                       : uint64_t{source.address} + in.offset + uint64_t{limit - 1} * source.stride + eb;
+                lo = std::min(lo, a);
+                hi = std::max(hi, z);
+            }
+            bulk = bulk && hi > lo && drawprep::bulk_read(mem, lo, hi - lo, sp.bulk);
+            for (uint32_t s2 = slot; s2 < slots; ++s2) {
+                const auto& in = inputs[s2];
+                if (!p.slot_live(s2) || in.buffer != in0.buffer) continue;
+                done[s2] = true;
+                const uint32_t pitch = drawprep::stream_pitch(in.data_format);
+                const drawprep::InputFmt fmt{in.data_format, in.offset, in.endian, in.num_format, in.is_signed,
+                                             vtx_int_on_ && vertex_attr_is_int(true, in.num_format)};
+                auto& plane = sp.planes[s2];
+                plane.assign(size_t{vertices} * (pitch / 4u), 0u);
+                auto* dst = reinterpret_cast<uint8_t*>(plane.data());
+                if (bulk)
+                    drawprep::decode_vertices_impl(drawprep::BulkView{sp.bulk.data(), static_cast<uint32_t>(lo)}, fmt,
+                                                   source.address, source.stride, available, first, vertices, dst);
+                else
+                    drawprep::decode_vertices(mem, fmt, source.address, source.stride, available, first, vertices,
+                                              dst);
+                sp.ptr[s2] = plane.data();
+                sp.words[s2] = std::min<uint32_t>(pitch / 4u, 4u);
+            }
+        }
+        return true;
+    }
+    // One CPU job the fast way. 1 = ran (out holds the records), 0 = refused
+    // (caller takes the legacy path), -1 = the uniform read failed (caller skips,
+    // like the legacy path).
+    int so_cpu_fast(const StreamOutKernel& k, const Gx2State& state, uint32_t slots, uint32_t first,
+                    uint32_t vertices, const std::array<uint32_t, 12>& params, uint32_t out_dwords,
+                    std::vector<uint32_t>& out) {
+        const uint64_t ph_uni0 = cpprof::now_ns();
+        size_t image_words = 0;
+        try {
+            image_words = so_fill_uniforms(mem_, state, k.program, k.cpu, so_uni_);
+        } catch (const std::exception&) {
+            return -1;
+        }
+        so_yarn_.ph_uni_ns += cpprof::now_ns() - ph_uni0;
+        socpu::Job job;
+        job.slots = slots;
+        job.uniforms = so_uni_.data();
+        job.uniform_words = image_words;
+        job.vertices = vertices;
+        job.first = first;
+        const socpu::Program* p = so_spec_mode_ == 1 ? so_spec_pick(k, job) : &k.cpu;
+        const uint64_t ph_in0 = cpprof::now_ns();
+        if (!so_fill_planes(mem_, state, k.inputs, *p, first, vertices, so_planes_)) return 0;
+        so_yarn_.ph_in_ns += cpprof::now_ns() - ph_in0;
+        job.planes = so_planes_.ptr.data();
+        job.plane_words = so_planes_.words.data();
+        // the planes hold only the program's live slots: a variant must not read others
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, out)) return 0;
+        if (so_spec_mode_ == 2) so_spec_verify(k, state, job, params, vertices, out_dwords, out);
+        return 1;
+    }
+    // NWIIU_SO_CPU=2: the GPU result landed; compare the CPU result on the
+    // words the kernel writes, per kernel key (SO-CPU-VERIFY lines).
+    void so_cpu_verify(const StreamOutKernel& k, const Gx2State& state, const std::vector<uint8_t>& input,
+                       uint32_t slots, const std::vector<uint32_t>& uniforms, const std::array<uint32_t, 12>& params,
+                       uint32_t vertices, uint32_t first, uint32_t out_dwords, const std::vector<uint32_t>& gpu_out) {
+        std::vector<uint32_t> cpu_out;
+        if (!so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, cpu_out)) return;
+        auto& v = so_cpu_verify_[k.key];
+        v.vs = state.vertex_shader_address;
+        ++v.jobs;
+        const auto& so = state.stream_out;
+        for (const auto& st : k.cpu.stores) {
+            const uint32_t b = st.buffer;
+            if ((so.draw_mask & (1u << b)) == 0) continue;
+            for (uint32_t vtx = 0; vtx < vertices; ++vtx) {
+                const size_t rel = size_t{vtx} * params[8 + b] + st.offset;
+                if (rel * 4u >= so.draw_bytes[b]) break;
+                const size_t w = params[4 + b] + rel;
+                if (w >= gpu_out.size() || w >= cpu_out.size()) break;
+                ++v.words;
+                if (gpu_out[w] == cpu_out[w]) continue;
+                const uint32_t ulp = socpu::ulp_distance(gpu_out[w], cpu_out[w]);
+                if (ulp == 0) {
+                    ++v.zero_sign;  // +0 vs -0
+                    continue;
+                }
+                ++v.diff;
+                if (ulp > v.max_ulp) {
+                    v.max_ulp = ulp;
+                    v.first_vertex = vtx;
+                    v.first_offset = st.offset | (b << 16);
+                    v.gpu = gpu_out[w];
+                    v.cpu = cpu_out[w];
+                }
+            }
+        }
+    }
+    void so_cpu_report(unsigned long long swap) {
+        auto& s = so_cpu_stats_;
+        framelog::print("SO-CPU swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f us_per_job=%.2f job_total_us=%.0f gpu_jobs=%llu "
+                        "refused=%llu partial=%llu kernels_ok=%llu kernels_rejected=%llu\n",
+                        swap, so_cpu_mode_, static_cast<unsigned long long>(s.jobs),
+                        static_cast<unsigned long long>(s.vertices), s.ns / 1e3,
+                        s.jobs ? s.ns / 1e3 / static_cast<double>(s.jobs) : 0.0, s.total_ns / 1e3,
+                        static_cast<unsigned long long>(s.gpu_jobs), static_cast<unsigned long long>(s.refused_jobs),
+                        static_cast<unsigned long long>(s.partial_jobs), static_cast<unsigned long long>(s.kernels_ok),
+                        static_cast<unsigned long long>(s.kernels_rejected));
+        for (const auto& [key, v] : so_cpu_verify_) {
+            framelog::print("SO-CPU-VERIFY swap=%llu key=%016llx vs=%08X jobs=%llu words=%llu diff=%llu zero_sign=%llu "
+                            "max_ulp=%u first=v%u/b%u+%u gpu=%08X cpu=%08X\n",
+                            swap, static_cast<unsigned long long>(key), v.vs, static_cast<unsigned long long>(v.jobs),
+                            static_cast<unsigned long long>(v.words), static_cast<unsigned long long>(v.diff),
+                            static_cast<unsigned long long>(v.zero_sign), v.max_ulp, v.first_vertex,
+                            v.first_offset >> 16, v.first_offset & 0xFFFFu, v.gpu, v.cpu);
+        }
+        so_cpu_verify_.clear();
+        if (so_fast_mode_ != 0 || so_spec_mode_ != 0 || so_cpu_mode_ != 0) {
+            const auto& y = so_yarn_;
+            framelog::print("SO-YARN swap=%llu fast=%d spec=%d ph_key_us=%.0f ph_in_us=%.0f ph_uni_us=%.0f ph_land_us=%.0f "
+                            "key_hits=%llu key_misses=%llu key_mismatch=%llu fast_jobs=%llu fast_words=%llu fast_diff=%llu "
+                            "spec_jobs=%llu built=%llu generic=%llu ops=%llu/%llu slots=%llu/%llu verify_words=%llu "
+                            "verify_diff=%llu verify_refused=%llu inline_seen=%llu inline_checked=%llu inline_words=%llu "
+                            "inline_diff=%llu\n",
+                            swap, so_fast_mode_, so_spec_mode_, y.ph_key_ns / 1e3, y.ph_in_ns / 1e3, y.ph_uni_ns / 1e3,
+                            y.ph_land_ns / 1e3, (unsigned long long)y.key_hits, (unsigned long long)y.key_misses,
+                            (unsigned long long)y.key_mismatch, (unsigned long long)y.fast_jobs,
+                            (unsigned long long)y.fast_words, (unsigned long long)y.fast_diff,
+                            (unsigned long long)y.spec_jobs, (unsigned long long)y.spec_built,
+                            (unsigned long long)y.spec_generic, (unsigned long long)y.ops_run,
+                            (unsigned long long)y.ops_generic, (unsigned long long)y.slots_run,
+                            (unsigned long long)y.slots_generic, (unsigned long long)y.verify_words,
+                            (unsigned long long)y.verify_diff, (unsigned long long)y.verify_refused,
+                            (unsigned long long)y.inline_seen, (unsigned long long)y.inline_checked,
+                            (unsigned long long)y.inline_words, (unsigned long long)y.inline_diff);
+            so_yarn_ = {};
+        }
+        const uint64_t ok = s.kernels_ok, rejected = s.kernels_rejected;
+        s = {};
+        s.kernels_ok = ok;
+        s.kernels_rejected = rejected;
+    }
+
+    // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
+    // batches; synchronous mode keeps one round trip per stream-out draw.
+    bool so_batching() const { return so_batch_mode_ != 0 && current_live_ != nullptr && gpu_; }
+    bool so_gpu_active() const {
+        return so_gpu_on_ && so_batch_mode_ == 1 && so_hoist_depth_ == 0 && so_batching() &&
+               gpu_->so_gpu_supported();
+    }
+    static uint32_t so_out_dwords(const Gx2StreamOutState& so, uint32_t vertices) {
+        uint32_t out = 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+            if ((so.draw_mask & (1u << b)) != 0) out += vertices * (so.draw_stride[b] / 4u);
+        return out;
+    }
+    // yoshidraw2 NWIIU_SO_GPU chain: every input slot that reads pending
+    // records must be one gather (sobatch::plan_gather Ok) into its slot of
+    // the job's input (vertices x slots vec4); false = flush as before.
+    bool so_chain_plan(const Gx2State& state, const StreamOutKernel& k, uint32_t first, uint32_t vertices,
+                       uint32_t slots, std::vector<sobatch::Gather>& chain) {
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in = k.inputs[slot];
+            if (in.buffer >= state.attribute_buffers.size()) return false;
+            const auto& source = state.attribute_buffers[in.buffer];
+            if (!source.valid || !so_batch_.overlaps(source.address, source.size)) continue;
+            const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+            sobatch::Gather g;
+            const auto serve = sobatch::plan_gather(
+                so_batch_.jobs(), source.address, source.stride, in.offset,
+                drawprep::wide_components(in.data_format), drawprep::element_bytes(in.data_format),
+                in.endian, first, vertices, available, g);
+            ++so_stats_.chain_serves[serve];
+            if (serve == sobatch::ServeNotPending) continue;
+            if (serve != sobatch::ServeOk) return false;
+            g.dst_dword = slot * 4u;
+            g.dst_stride_dw = slots * 4u;
+            chain.push_back(g);
+        }
+        return true;
+    }
+    void so_batch_reset() {
+        so_batch_.clear();
+        so_pending_min_.store(0, std::memory_order_seq_cst);
+        if (so_batch_gpu_ && gpu_) gpu_->so_gpu_drop();
+        so_gpu_draw_ = false;
+    }
+    void so_flush(sobatch::Reason why) {
+        if (so_batch_.empty()) return;
+        cpprof::EventScope cp_so(cpprof::EvSo);
+        cpprof::count(cpprof::SoWaits);
+        const uint64_t t0 = cpprof::now_ns();
+        std::vector<uint32_t> out;
+        bool ok = true;
+        try {
+            out = so_batch_gpu_ ? gpu_->so_gpu_collect(so_batch_.out_dwords())
+                                : gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords(), so_batch_mode_ == 2);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "STREAM-OUT batch of %zu failed: %s\n", so_batch_.size(), e.what());
+            ok = false;
+            if (so_batch_gpu_) gpu_->so_gpu_drop();
+        }
+        if (ok) {
+            for (const auto& job : so_batch_.jobs()) {
+                for (uint32_t i = 0; i < job.write_count; ++i) {
+                    const auto& w = job.writes[i];
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + w.out_dword);
+                    image_.memory.write_bytes(w.address, std::span<const uint8_t>(bytes, w.bytes), 0);
+                    stream_cache_.invalidate_range(w.address, w.address + w.bytes);
+                    if (so_audit_) so_audit_land(job.vs, job.ticket, job.uni_fnv, w.address, bytes, w.bytes);
+                }
+                ++so_draws_;
+                cpprof::count(cpprof::SoDraws);
+            }
+        }
+        so_stats_.jobs += so_batch_.size();
+        ++so_stats_.flushes;
+        ++so_stats_.reasons[why];
+        so_stats_.wait_ns += cpprof::now_ns() - t0;
+        so_spike_ns_ += cpprof::now_ns() - t0;
+        so_batch_.clear();
+        so_pending_min_.store(0, std::memory_order_seq_cst);  // sogpu: records are in guest memory
+        so_gpu_draw_ = false;
+    }
+    // sogpu NWIIU_SO_AUDIT: landed records, in landing (= job) order.
+    void so_audit_land(uint32_t vs, uint64_t ticket, uint64_t uni, uint32_t address, const uint8_t* bytes,
+                       uint32_t size) {
+        const uint64_t out = so_fnv(bytes, size, 0xcbf29ce484222325ull);
+        so_audit_hash_ = so_fnv(&address, 4, so_audit_hash_);
+        so_audit_hash_ = so_fnv(&out, 8, so_audit_hash_);
+        ++so_audit_jobs_;
+        so_audit_bytes_ += size;
+        if (swap_count_ >= so_audit_jobs_window_.first && swap_count_ <= so_audit_jobs_window_.second)
+            std::fprintf(stderr, "SO-AJ swap=%llu t=%llu vs=%08X at=%08X+%u uni=%016llx out=%016llx\n",
+                         static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(ticket), vs,
+                         address, size, static_cast<unsigned long long>(uni), static_cast<unsigned long long>(out));
+    }
+    void so_audit_swap() {
+        std::fprintf(stderr, "SO-AUDIT swap=%llu landed=%llu bytes=%llu out=%016llx\n",
+                     static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(so_audit_jobs_),
+                     static_cast<unsigned long long>(so_audit_bytes_), static_cast<unsigned long long>(so_audit_hash_));
+        so_audit_hash_ = 0xcbf29ce484222325ull;
+        so_audit_jobs_ = so_audit_bytes_ = 0;
+    }
+    // yoshidraw NWIIU_SO_HOIST=<depth> (needs NWIIU_SO_BATCH): after queueing a
+    // stream-out draw, queue the stream-out of the following queued draw
+    // commands too (in order, each under its own snapshot view), so the yarn
+    // draws in between find all their records in ONE flush. Stops at the first
+    // non-draw command (clears, copies, surface ops, swaps may move memory),
+    // at a stream-out draw that reads a pending record, or after `depth`.
+    void so_hoist() {
+        if (current_view_ == nullptr || live_shadow_ || movie_active()) return;
+        uint64_t next = so_hoisted_.empty() ? current_ticket_ : so_hoisted_.back();
+        const uint8_t* base = live_snap_ ? live_snap_->base() : nullptr;
+        so_hoist_reads_.clear();
+        for (size_t i = 1; i <= so_hoist_depth_; ++i) {
+            auto* c = live_ring_->peek_ahead(i);
+            if (c == nullptr || c->surface || c->event != Gx2Event::draw) break;
+            const uint64_t ticket = current_ticket_ + i;
+            const auto& st = c->state;
+            if (ticket <= next) continue;  // queued by an earlier hoist (no draw reads)
+            if (st.stream_out.draw_mask == 0) {
+                // a draw the hoisted records must not overtake (write-after-read)
+                sobatch::add_draw_reads(st, so_hoist_reads_);
+                continue;
+            }
+            if (!st.color_buffers[0].valid) break;
+            if (sobatch::writes_overlap(st.stream_out, so_hoist_reads_)) break;
+            const rthread::SnapView v(c->snaps.data(), c->snaps.size(), base, &so_hoist_sorted_);
+            const auto* saved_live = current_live_;
+            current_live_ = c;
+            mem_.overlay(&v);
+            bool queued = false;
+            try {
+                queued = run_stream_out(st, true);
+            } catch (...) {
+                mem_.overlay(current_view_);
+                current_live_ = saved_live;
+                throw;
+            }
+            mem_.overlay(current_view_);
+            current_live_ = saved_live;
+            if (!queued) break;
+            so_hoisted_.push_back(ticket);
+            next = ticket;
+            ++so_stats_.hoisted;
+        }
+    }
+    void so_report(unsigned long long swap) {
+        if (so_batch_mode_ == 0 || so_stats_.flushes == 0) return;
+        std::string reasons;
+        for (uint32_t i = 0; i < sobatch::kReasons; ++i) {
+            char text[48];
+            std::snprintf(text, sizeof text, " %s=%llu", sobatch::kReasonNames[i],
+                          static_cast<unsigned long long>(so_stats_.reasons[i]));
+            reasons += text;
+        }
+        if (so_gpu_on_) {
+            reasons += " gpu_draws=" + std::to_string(so_stats_.served_draws);
+            static const char* const kCls[8] = {"attr", "index", "vuni", "puni", "vtex", "ptex", "inst", "sodraw"};
+            reasons += " flushed_by";
+            for (uint32_t i = 0; i < 8; ++i)
+                reasons += std::string(" ") + kCls[i] + "=" + std::to_string(so_stats_.read_classes[i]);
+            static const char* const kSite[8] = {"kdep", "draw", "fallback", "norange", "plan", "soft", "kdep_attr", "kdep_block"};
+            reasons += " chained=" + std::to_string(so_stats_.chained_jobs) + " chain_in";
+            for (uint32_t i = 0; i < sobatch::kServes; ++i)
+                reasons += std::string(" ") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.chain_serves[i]);
+            reasons += " read_at";
+            for (uint32_t i = 0; i < 8; ++i)
+                reasons += std::string(" ") + kSite[i] + "=" + std::to_string(so_stats_.read_sites[i]);
+            for (uint32_t i = 0; i < sobatch::kServes; ++i)
+                reasons += std::string(" in_") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.serves[i]);
+            if (gpu_) {
+                const auto g = gpu_->so_gpu_stats();
+                reasons += " segs=" + std::to_string(g.segments) + " gathers=" + std::to_string(g.gathers) +
+                           " chain_jobs=" + std::to_string(g.chained) + " chain_gathers=" + std::to_string(g.chain_gathers) +
+                           " pool=" + std::to_string(g.pool) + "/" + std::to_string(g.pool_bytes >> 10) + "k";
+            }
+        }
+        framelog::print("SO-BATCH swap=%llu jobs=%llu hoisted=%llu flushes=%llu jobs_per_flush=%.2f ms_per_flush=%.3f%s\n",
+                        swap, static_cast<unsigned long long>(so_stats_.jobs),
+                        static_cast<unsigned long long>(so_stats_.hoisted),
+                        static_cast<unsigned long long>(so_stats_.flushes),
+                        static_cast<double>(so_stats_.jobs) / static_cast<double>(so_stats_.flushes),
+                        so_stats_.wait_ns / 1e6 / static_cast<double>(so_stats_.flushes), reasons.c_str());
+        so_stats_ = {};
     }
 
     // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
@@ -7959,8 +9111,39 @@ private:
         framecost::Scope draw_cost(framecost::Draw);
         // yoshidraw NWIIU_SO_BATCH: pending stream-out records this draw (or
         // this stream-out draw's own inputs) read must be in memory first.
-        if (!so_batch_.empty() && so_batch_.reads_pending(state)) so_flush(sobatch::Read);
-        if (state.stream_out.draw_mask != 0) run_stream_out(state);
+        bool so_hoisted = false;
+        while (!so_hoisted_.empty() && so_hoisted_.front() < current_ticket_) so_hoisted_.pop_front();
+        if (current_live_ != nullptr && !so_hoisted_.empty() && so_hoisted_.front() == current_ticket_) {
+            so_hoisted_.pop_front();
+            so_hoisted = true;  // yoshidraw NWIIU_SO_HOIST: its stream-out already queued
+        }
+        // A primitive the GPU path skips (stream-out point lists) reads nothing
+        // here; a stream-out draw's own inputs are checked in run_stream_out.
+        const bool reads = drawprep::triangle_expandable(state.last_draw.mode) ||
+                           draws_lines(state.last_draw.mode);
+        so_gpu_draw_ = false;
+        if (reads && !so_batch_.empty() && so_batch_.reads_pending(state)) {
+            // yoshidraw2 NWIIU_SO_GPU: attribute reads may be served by gathers
+            // (decided per input in gpu_draw); anything else still flushes.
+            if (so_gpu_draws_ && so_batch_gpu_ && so_gpu_active() && state.last_draw.instances <= 1 &&
+                state.stream_out.draw_mask == 0 &&
+                !so_batch_.reads_pending_nonattr(state)) {
+                so_gpu_draw_ = true;
+            } else {
+                if (so_gpu_on_) {
+                    const uint32_t m = so_batch_.pending_classes(state);
+                    for (uint32_t i = 0; i < 6; ++i) so_stats_.read_classes[i] += (m >> i) & 1u;
+                    so_stats_.read_classes[6] += state.last_draw.instances > 1;
+                    so_stats_.read_classes[7] += state.stream_out.draw_mask != 0;
+                }
+                ++so_stats_.read_sites[1];
+                so_flush(sobatch::Read);
+            }
+        }
+        if (state.stream_out.draw_mask != 0 && !so_hoisted) {
+            run_stream_out(state);
+            if (so_hoist_depth_ != 0 && so_batching()) so_hoist();
+        }
         if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
@@ -8003,8 +9186,11 @@ private:
         auto& output = target(state.color_buffers[0].args[0]);
         if (gpu_draw(state, output.texture) ||
             !gx2_color_writes_enabled(state.cb_color_control)) {
+            so_gpu_draw_ = false;
             return;
         }
+        // yoshidraw2: the software path reads guest memory
+        if (so_gpu_draw_) { so_gpu_draw_ = false; ++so_stats_.read_sites[5]; so_flush(sobatch::Read); }
         const auto& attribute = state.attribute_buffers[0];
         if (!drawprep::software_triangle_candidate(
                 attribute.valid, attribute.stride, state.last_draw.mode,
@@ -9041,6 +10227,7 @@ private:
         }
         ++swap_count_;
         event_pump_.presented();
+        spike_step();  // yoshismooth NWIIU_SPIKE_LOG
         swap_base_draw_ = state.draw_count;
         if (swap_count_ % progress::kLiveCountSwaps == 0) {  // csshaderlist S0
             framelog::print("%s\n",
@@ -9214,16 +10401,31 @@ private:
         }
         // yoshiseam NWIIU_PRESENT_HOLD: a swap whose draws were skipped for pending shader builds
         // keeps the last complete frame on screen (the load card, when on, takes precedence).
-        load_block_.step(progress::now_ms(), load_view.show);
-        if (load_block_.config().enabled &&
-            (load_block_.active() != load_block_logged_active_)) {
-            load_block_logged_active_ = load_block_.active();
-            std::fprintf(stderr, "LOAD-BLOCK %s swap=%llu episodes=%llu expired=%llu inline_builds=%llu\n",
-                         load_block_logged_active_ ? "open" : "closed",
-                         static_cast<unsigned long long>(swap_count_),
-                         static_cast<unsigned long long>(load_block_.episodes()),
-                         static_cast<unsigned long long>(load_block_.expired()),
-                         static_cast<unsigned long long>(load_block_inline_));
+        // yoshiload: the window follows the game's content opens (FS HLE) and the card.
+        if (load_block_.config().enabled) {
+            const uint64_t opens = loadblock::open_feed().distinct();
+            loadblock::Evidence ev;
+            ev.now_ms = progress::now_ms();
+            ev.opens = opens - load_block_opens_base_;
+            ev.card = load_view.show;
+            load_block_opens_base_ = opens;
+            load_block_.step(ev);
+            if (load_block_.active() != load_block_logged_active_) {
+                load_block_logged_active_ = load_block_.active();
+                std::fprintf(stderr,
+                             "LOAD-BLOCK %s reason=%s swap=%llu episodes=%llu expired=%llu "
+                             "episode_opens=%llu opens_total=%llu inline_builds=%llu\n",
+                             load_block_logged_active_ ? "open" : "closed",
+                             loadblock::reason_name(load_block_logged_active_
+                                                        ? load_block_.open_reason()
+                                                        : load_block_.close_reason()),
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(load_block_.episodes()),
+                             static_cast<unsigned long long>(load_block_.expired()),
+                             static_cast<unsigned long long>(load_block_.episode_opens()),
+                             static_cast<unsigned long long>(opens),
+                             static_cast<unsigned long long>(load_block_inline_));
+            }
         }
         if (present_hold_step(load_view.show)) {
             return;
@@ -9363,6 +10565,40 @@ private:
     }
 
     // yoshiseam NWIIU_PRESENT_HOLD: true = skip this swap's present (window keeps the previous frame).
+    // yoshismooth: per-flip spike log (NWIIU_SPIKE_LOG=1, threshold NWIIU_SPIKE_MS, default 20).
+    void spike_step() {
+        static const bool on = framespike::parse_enabled(NWII_CACHED_GETENV("NWIIU_SPIKE_LOG"));
+        if (!on) return;
+        if (!spike_log_.on()) {
+            // yoshislow: vblank of the flip cap (NWIIU_FPS_CAP, default 60) for the vsync-quantisation rule.
+            const uint64_t cap = framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_FPS_CAP"), 60);
+            spike_log_ = framespike::Log(true, framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_SPIKE_MS"), 20),
+                                         1000.0 / static_cast<double>(cap));
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - spike_last_).count();
+        spike_last_ = now;
+        framespike::Sample c;
+        if (shader_async::enabled()) c.async_skipped = shader_async::queue().stats().skipped_draws;
+        const auto pc = progress::read();
+        c.async_built = pc.live_async;
+        c.live_pipeline = pc.live_pipeline;
+        c.live_translate = pc.live_translate;
+        if (gpu_) c.pipelines = gpu_->pipeline_count();
+        c.tex_late = tex_preload_stats_.miss_announced + tex_preload_stats_.miss_unknown;
+        c.tex_adopt_ns = tex_preload_stats_.ns_adopt;
+        c.holds = spike_holds_;
+        c.rt_busy_ns = live_busy_total_ns_.load(std::memory_order_relaxed);
+        c.guest_wait_ns = live_fence_total_ns_.load(std::memory_order_relaxed);
+        c.cmds = live_cmds_total_.load(std::memory_order_relaxed);
+        c.pace_ns = framespike::g_pace_sleep_ns.load(std::memory_order_relaxed);
+        c.idle_ns = framespike::g_idle_sleep_ns.load(std::memory_order_relaxed);
+        c.swap_ns = last_swap_ns_;
+        c.so_wait_ns = so_spike_ns_;  // yoshislow + socpu: monotonic SO ns (batch flush waits, unbatched round trips, CPU jobs)
+        const std::string line = spike_log_.step(swap_count_, ms, c);
+        if (!line.empty()) framelog::print("%s\n", line.c_str());
+    }
+
     bool present_hold_step(bool card_showing) {
         static const bool swap_log = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_SWAP_SKIP_LOG");
@@ -9387,6 +10623,7 @@ private:
         const bool was = hold_gate_.holding();
         const bool hold = hold_gate_.step(progress::now_ms(), delta,
                                           present_hold_shown_ && !card_showing);
+        if (hold) ++spike_holds_;
         const uint64_t built = shader_async::queue().stats().built;
         const uint64_t now = progress::now_ms();
         if (swap_log && (delta != 0 || hold)) {
@@ -9590,6 +10827,7 @@ private:
         bool recheck_all = false) {
         if (!snapshot_async()) {
             invalidate_signatures(gpu_texture_sigs_, ranges, recheck_all);
+            invalidate_signatures(gpu_layered_sigs_, ranges, recheck_all);
         }
         if (ranges.empty()) {
             return;
@@ -9739,6 +10977,7 @@ private:
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
         // yoshidraw NWIIU_SO_BATCH: clears, copies and swaps see every record.
         if (!so_batch_.empty() && event != Gx2Event::draw) so_flush(sobatch::NonDraw);
+        if (so_audit_ && event == Gx2Event::swap_scan_buffers) so_audit_swap();  // sogpu
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
@@ -9759,6 +10998,13 @@ private:
                     break;
                 }
                 dump_draw(state);
+                if (special_state_on_) {  // yoshicolour NWIIU_SPECIAL_STATE
+                    if (special_state_draw(state)) break;
+                    if (const Gx2State* unaliased = special_state_unalias(state)) {
+                        draw(*unaliased);
+                        break;
+                    }
+                }
                 draw(state);
                 break;
             case Gx2Event::copy_scan_buffer:
@@ -9804,6 +11050,7 @@ private:
                         framelog::print("%s\n", line.c_str());
                 }
                 if (so_batch_mode_ != 0 && state.swap_count % 300 == 0) so_report(state.swap_count);
+                if (so_cpu_mode_ != 0 && state.swap_count % 300 == 0) so_cpu_report(state.swap_count);
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
                     report_live_caches();
@@ -9978,6 +11225,7 @@ private:
             if (first.valid && (first.stride == 8 || first.stride == 32))
                 ranges.emplace_back(first.address, first.size);
             for (const auto& [begin, bytes] : ranges) {
+                if (so_live_range(begin, bytes)) continue;  // NWIIU_STREAM_OUT_LIVE
                 snapshot.add(begin, bytes);
                 if (traffic) traffic->add(SnapshotTraffic::vertices, begin, bytes,
                                           snapshot.page_shift);
@@ -9989,6 +11237,36 @@ private:
     }
 
     SharedShaderCaptures shared_shader_captures_; // guest thread only
+
+    // yoshiroll2 NWIIU_STREAM_OUT_LIVE (runtime/gpu_written.h): stream-out targets of queued
+    // draws are read live at execute time, never copied at queue time. Guest thread only.
+    gpuwritten::GpuWrittenRanges so_written_;
+    const bool so_live_{envparse::flag(NWII_CACHED_GETENV("NWIIU_STREAM_OUT_LIVE"))};
+    uint64_t so_live_skipped_{};
+    uint64_t so_guest_swaps_{};
+    void note_stream_out_targets(Gx2Event event, const Gx2State& state) {
+        if (!so_live_) return;
+        if (event == Gx2Event::swap_scan_buffers) {
+            if (++so_guest_swaps_ % 600 == 0)
+                std::fprintf(stderr, "STREAM-OUT-LIVE swap=%llu ranges=%zu noted=%llu skipped=%llu\n",
+                             static_cast<unsigned long long>(so_guest_swaps_), so_written_.size(),
+                             static_cast<unsigned long long>(so_written_.noted()),
+                             static_cast<unsigned long long>(so_live_skipped_));
+            return;
+        }
+        if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
+        if (so_in_now_) return;  // yarn2 SO_INLINE: records already in memory, copy them by value
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((state.stream_out.draw_mask & (1u << b)) != 0 && state.stream_out.draw_bytes[b] != 0)
+                so_written_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b],
+                                 so_guest_swaps_);
+        }
+    }
+    bool so_live_range(uint32_t address, uint64_t size) {
+        if (!so_live_ || !so_written_.overlaps(address, size)) return false;
+        ++so_live_skipped_;
+        return true;
+    }
 
     SharedBufferCaptures shared_vertex_captures_{512, 64u << 20, 4u << 20};
 
@@ -10060,8 +11338,10 @@ private:
                        CaptureProfile* profile = nullptr,
                        SnapshotTraffic* traffic = nullptr) {
         auto& memory = image_.memory;
+        note_stream_out_targets(event, state);
         const auto capture_range = [&](SnapshotTraffic::Kind kind,
                                        uint32_t address, uint64_t bytes) {
+            if (so_live_range(address, bytes)) return;  // read live (NWIIU_STREAM_OUT_LIVE)
             snap.add(address, bytes);
             if (traffic) traffic->add(kind, address, bytes, snap.page_shift);
         };
@@ -10527,6 +11807,10 @@ private:
         bool cube_valid{};
         std::vector<rthread::SnapRange> shadow;
         std::vector<uint8_t> shadow_kind;
+        // yarn2 NWIIU_SO_INLINE: the guest thread already wrote this stream-out
+        // draw's records (=1), or its records to compare with (=2, so_check)
+        bool so_inline{};
+        std::shared_ptr<std::vector<uint32_t>> so_check;
     };
 
     // NWIIU_RENDER_THREAD_VERIFY=1: content hash of the by-reference ranges
@@ -10616,6 +11900,107 @@ private:
         }
     }
 
+    // ---- sogpu (so_guest.h): guest CPU access to stream-out targets ----
+    // Guest thread. Installs the page watch once (live render thread only).
+    void so_guest_setup() {
+        so_watch_on_ = true;
+        so_guest_tid_ = std::this_thread::get_id();
+        set_guest_access_watch(&WiiURenderer::so_guest_watch, this);
+        std::fprintf(stderr, "SO-GUEST on sync=%d audit=%d\n", so_guest_sync_ ? 1 : 0, so_audit_ ? 1 : 0);
+    }
+    // Guest thread, after commit: the targets this draw writes; summary per 300 swaps.
+    void so_guest_note(Gx2Event event, const Gx2State& state, uint64_t ticket) {
+        if (event == Gx2Event::swap_scan_buffers) {
+            so_guest_swap_ = state.swap_count;
+            if (state.swap_count % 300 == 0) {
+                const auto& st = so_guest_stats_;
+                std::fprintf(stderr,
+                             "SO-GUEST-SUM swap=%llu reads=%llu writes=%llu pending_reads=%llu pending_writes=%llu "
+                             "host=%llu waits=%llu wait_ms=%.3f rounds=%llu stuck=%llu targets=%zu\n",
+                             static_cast<unsigned long long>(state.swap_count),
+                             static_cast<unsigned long long>(st.reads), static_cast<unsigned long long>(st.writes),
+                             static_cast<unsigned long long>(st.pending_reads),
+                             static_cast<unsigned long long>(st.pending_writes),
+                             static_cast<unsigned long long>(st.host), static_cast<unsigned long long>(st.waits),
+                             st.wait_ns / 1e6, static_cast<unsigned long long>(st.rounds),
+                             static_cast<unsigned long long>(st.stuck), so_targets_.size());
+                std::string pcs;
+                for (const auto& [pc, n] : so_guest_pcs_) {
+                    if (pcs.size() > 600) break;
+                    char t[64];
+                    std::snprintf(t, sizeof t, " %08X=%llu/%llu", pc, static_cast<unsigned long long>(n[0]),
+                                  static_cast<unsigned long long>(n[1]));
+                    pcs += t;
+                }
+                if (!pcs.empty()) std::fprintf(stderr, "SO-GUEST-PCS swap=%llu (accesses/pending)%s\n",
+                                               static_cast<unsigned long long>(state.swap_count), pcs.c_str());
+                so_guest_pcs_.clear();
+                so_guest_stats_ = {};
+            }
+            return;
+        }
+        if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
+        if (so_in_now_) return;  // yarn2 SO_INLINE: nothing pending
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((state.stream_out.draw_mask & (1u << b)) == 0 || state.stream_out.draw_bytes[b] == 0) continue;
+            so_targets_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b], ticket,
+                             state.swap_count);
+            watch_guest_pages(image_.memory, state.stream_out.draw_address[b], state.stream_out.draw_bytes[b]);
+        }
+    }
+    static void so_guest_watch(void* ctx, uint32_t address, uint32_t size, uint32_t pc, bool write) {
+        auto* self = static_cast<WiiURenderer*>(ctx);
+        if (self->so_in_record_ || std::this_thread::get_id() != self->so_guest_tid_) return;
+        self->so_guest_access(address, size, pc, write);
+    }
+    void so_guest_access(uint32_t address, uint32_t size, uint32_t pc, bool write) {
+        const uint64_t t = so_targets_.newest(address, size);
+        if (t == 0) return;
+        auto& st = so_guest_stats_;
+        ++(write ? st.writes : st.reads);
+        if (pc == 0) ++st.host;
+        const uint64_t c = live_ring_->completed();
+        const uint64_t pm = so_pending_min_.load(std::memory_order_seq_cst);
+        const bool pending = !soguest::landed(t, c, pm);
+        if (pending) ++(write ? st.pending_writes : st.pending_reads);
+        if (so_guest_pcs_.size() < 64 || so_guest_pcs_.count(pc)) {
+            auto& n = so_guest_pcs_[pc];
+            ++n[0];
+            n[1] += pending;
+        }
+        if (so_guest_logged_ < 400 && (pending || so_guest_logged_ < 40)) {
+            ++so_guest_logged_;
+            const auto* r = so_targets_.find(address, size);
+            std::fprintf(stderr,
+                         "SO-GUEST %s pc=%08X at=%08X+%u range=%08llX+%llu t=%llu completed=%llu pmin=%llu "
+                         "submitted=%llu swap=%llu pending=%d\n",
+                         write ? "write" : "read", pc, address, size,
+                         static_cast<unsigned long long>(r ? r->begin : 0),
+                         static_cast<unsigned long long>(r ? r->end - r->begin : 0),
+                         static_cast<unsigned long long>(t), static_cast<unsigned long long>(c),
+                         static_cast<unsigned long long>(pm),
+                         static_cast<unsigned long long>(live_ring_->submitted()),
+                         static_cast<unsigned long long>(so_guest_swap_), pending ? 1 : 0);
+        }
+        if (!pending || !so_guest_sync_) return;
+        struct Ops {
+            WiiURenderer* r;
+            uint64_t completed() { return r->live_ring_->completed(); }
+            uint64_t submitted() { return r->live_ring_->submitted(); }
+            uint64_t pending_min() { return r->so_pending_min_.load(std::memory_order_seq_cst); }
+            void request() { r->so_flush_req_.store(true, std::memory_order_seq_cst); }
+            bool wait(uint64_t ticket) { r->live_wait(ticket, rthread::kFenceDrawDone); return true; }
+        } ops{this};
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t rounds = 0;
+        const bool ok = soguest::sync_until_landed(t, ops, &rounds);
+        ++st.waits;
+        st.rounds += rounds;
+        st.wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        if (!ok) ++st.stuck;
+    }
+
     // Guest thread: block until `ticket` commands are executed.
     void live_wait(uint64_t ticket, int kind) {
         if (live_ring_->completed() >= ticket) return;
@@ -10632,17 +12017,340 @@ private:
                 std::chrono::steady_clock::now() - start).count());
         live_fence_ns_[static_cast<size_t>(kind)].fetch_add(waited, std::memory_order_relaxed);
         live_fence_total_ns_.fetch_add(waited, std::memory_order_relaxed);  // csgpu FTR
+        live_fence_cum_ns_[static_cast<size_t>(kind)].fetch_add(waited, std::memory_order_relaxed);  // ddfast
         if (!ok) live_rethrow();
+    }
+
+    // ---- yarn2 NWIIU_SO_INLINE (guest thread) ---------------------------------
+    // A stream-out draw whose kernel has a CPU program runs here, at the GX2
+    // draw call, on guest memory as it is now: exactly the bytes the queued
+    // draw's by-value copies would carry. The records are in memory when the
+    // call returns; the queued command is marked so_inline, its targets are not
+    // "GPU-written" (later draws copy the records by value at queue time) and
+    // the render thread only invalidates its stream cache, in order.
+    // Stays on the render thread (as before): no by-value copies
+    // (NWIIU_RENDER_THREAD_SNAP off), NWIIU_SO_CPU != 1, indexed / instanced,
+    // no CPU program, a refused job, or inputs / targets that a render-thread
+    // stream-out job wrote in the last 600 swaps (a chain stays together).
+    // =2 verify: the queue is drained first (every earlier landing is in
+    // memory), the records ride on the command and the render thread compares
+    // them with its own CPU result (SO-YARN inline_*); nothing is inlined.
+    struct SoInlineKernel {
+        std::vector<LatteVertexInput> inputs;
+        LatteStreamOutProgram program;
+        socpu::Program cpu;
+        socpu::SpecCache spec;
+        bool ok{};
+    };
+    int so_in_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_INLINE"))};
+    bool so_in_now_{};  // live_record of an inlined stream-out draw in progress
+    std::unordered_map<uint64_t, SoInlineKernel> so_in_kernels_;
+    struct SoInMemo { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
+    std::map<std::pair<uint32_t, uint32_t>, SoInMemo> so_in_memo_;
+    uint64_t so_in_seen_inv_{}, so_in_swaps_{};
+    gpuwritten::GpuWrittenRanges so_in_render_{4096, 600};
+    struct SoInlineStats {
+        uint64_t jobs{}, verts{}, ns{}, key_ns{}, uni_ns{}, in_ns{}, exec_ns{}, land_ns{}, waits{}, wait_ns{};
+        uint64_t fb_mode{}, fb_shape{}, fb_kernel{}, fb_render{}, fb_refused{}, fb_uni{}, spec_jobs{}, ops_run{},
+            ops_generic{};
+    } so_in_stats_;
+    SoPlanes so_in_planes_;
+    std::vector<uint32_t> so_in_uni_, so_in_scalars_;
+    void so_inline_swap() {
+        ++so_in_swaps_;
+        if (so_in_swaps_ % 300 != 0) return;
+        const auto& t = so_in_stats_;
+        std::fprintf(stderr,
+                     "SO-INLINE swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f key_us=%.0f uni_us=%.0f in_us=%.0f "
+                     "exec_us=%.0f land_us=%.0f drain_waits=%llu drain_ms=%.2f fb_mode=%llu fb_shape=%llu "
+                     "fb_kernel=%llu fb_render=%llu fb_refused=%llu fb_uni=%llu spec_jobs=%llu ops=%llu/%llu "
+                     "kernels=%zu render_ranges=%zu\n",
+                     static_cast<unsigned long long>(so_in_swaps_), so_in_mode_,
+                     static_cast<unsigned long long>(t.jobs), static_cast<unsigned long long>(t.verts), t.ns / 1e3,
+                     t.key_ns / 1e3, t.uni_ns / 1e3, t.in_ns / 1e3, t.exec_ns / 1e3, t.land_ns / 1e3,
+                     static_cast<unsigned long long>(t.waits), t.wait_ns / 1e6,
+                     static_cast<unsigned long long>(t.fb_mode), static_cast<unsigned long long>(t.fb_shape),
+                     static_cast<unsigned long long>(t.fb_kernel), static_cast<unsigned long long>(t.fb_render),
+                     static_cast<unsigned long long>(t.fb_refused), static_cast<unsigned long long>(t.fb_uni),
+                     static_cast<unsigned long long>(t.spec_jobs), static_cast<unsigned long long>(t.ops_run),
+                     static_cast<unsigned long long>(t.ops_generic), so_in_kernels_.size(), so_in_render_.size());
+        so_in_stats_ = {};
+    }
+    // true = the records are in guest memory (the queued command is marked so_inline).
+    bool so_inline_job(const Gx2State& state, std::shared_ptr<std::vector<uint32_t>>& check) {
+        const auto& so = state.stream_out;
+        auto& memory = image_.memory;
+        const auto to_render = [&](uint64_t& reason) {
+            ++reason;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+                if ((so.draw_mask & (1u << b)) != 0 && so.draw_bytes[b] != 0)
+                    so_in_render_.note(so.draw_address[b], so.draw_bytes[b], so_in_swaps_);
+            return false;
+        };
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (!on || so_cpu_mode_ != 1 || !live_snap_ || !gpu_ || state.fetch_shader_address == 0)
+            return to_render(so_in_stats_.fb_mode);
+        if (state.last_draw.indexed || state.last_draw.instances > 1 || so.draw_vertices == 0)
+            return to_render(so_in_stats_.fb_shape);
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+            if ((so.draw_mask & (1u << b)) != 0 && so.draw_bytes[b] != 0 &&
+                so_in_render_.overlaps(so.draw_address[b], so.draw_bytes[b]))
+                return to_render(so_in_stats_.fb_render);
+        if (so_in_mode_ == 2) {  // verify: every earlier queued landing first
+            const uint64_t w0 = cpprof::now_ns();
+            live_wait(live_ring_->submitted(), rthread::kFenceSerial);
+            ++so_in_stats_.waits;
+            so_in_stats_.wait_ns += cpprof::now_ns() - w0;
+        }
+        const uint64_t t0 = cpprof::now_ns();
+        // kernel: key memo per (vs, fs) like NWIIU_SO_FAST, full key once per swap
+        drawprep::drain_invalidates(
+            so_in_seen_inv_, state.invalidate_seq, state.invalidate_ring,
+            [&](uint32_t mode, uint32_t, uint32_t) { if ((mode & 0x8u) != 0) so_in_memo_.clear(); },
+            [&](uint32_t) { so_in_memo_.clear(); },
+            [&](uint32_t mode) { if ((mode & 0x8u) != 0) so_in_memo_.clear(); });
+        const std::pair<uint32_t, uint32_t> mkey{state.vertex_shader_address, state.fetch_shader_address};
+        const uint64_t fp_vs = drawprep::shader_fingerprint(memory, mkey.first, drawprep::vs_layout);
+        const uint64_t fp_fs = drawprep::shader_fingerprint(memory, mkey.second, drawprep::fs_layout);
+        uint64_t key = 0;
+        auto memo = so_in_memo_.find(mkey);
+        const bool hit = memo != so_in_memo_.end() && memo->second.swap == so_in_swaps_ &&
+                         memo->second.fp_vs == fp_vs && memo->second.fp_fs == fp_fs;
+        std::optional<OwnedShaderInput> owned;
+        const auto read_owned = [&] {
+            OwnedShaderInput in;
+            const auto words = [&](uint32_t address, uint32_t count) {
+                std::vector<uint32_t> v(count);
+                for (uint32_t i = 0; i < count; ++i) v[i] = memory.read32(address + i * 4, 0);
+                return v;
+            };
+            const auto bytes = [&](uint32_t descriptor, uint32_t size_offset, uint32_t data_offset) {
+                std::vector<uint8_t> v(memory.read32(descriptor + size_offset, 0));
+                memory.read_bytes(memory.read32(descriptor + data_offset, 0), v, 0);
+                return v;
+            };
+            in.vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
+            in.vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
+            in.fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
+            return in;
+        };
+        try {
+            if (hit) {
+                key = memo->second.key;
+            } else {
+                owned.emplace(read_owned());
+                key = so_fnv(owned->vs.data(), owned->vs.size(), 0xcbf29ce484222325ull);
+                key = so_fnv(owned->fs.data(), owned->fs.size(), key);
+                key = so_fnv(owned->vs_regs.data(), owned->vs_regs.size() * 4, key);
+                so_in_memo_[mkey] = {fp_vs, fp_fs, so_in_swaps_, key};
+            }
+        } catch (const std::exception&) {
+            return to_render(so_in_stats_.fb_kernel);
+        }
+        auto it = so_in_kernels_.find(key);
+        if (it == so_in_kernels_.end()) {
+            SoInlineKernel nk;
+            try {
+                if (!owned) owned.emplace(read_owned());
+                nk.inputs = latte_vertex_inputs(owned->fs, owned->vs_regs);
+                nk.program = translate_streamout_compute(owned->vs, owned->vs_regs, nk.inputs);
+                bool formats = true;
+                for (const auto& in : nk.inputs) formats = formats && drawprep::supported_format(in.data_format);
+                if (formats) {
+                    nk.cpu = socpu::compile(nk.program.glsl);
+                    nk.ok = nk.cpu.ok();
+                }
+            } catch (const std::exception&) {
+                nk.ok = false;
+            }
+            nk.program.spirv.clear();  // the guest side only needs the text's program
+            it = so_in_kernels_.emplace(key, std::move(nk)).first;
+        }
+        SoInlineKernel& k = it->second;
+        so_in_stats_.key_ns += cpprof::now_ns() - t0;
+        if (!k.ok) return to_render(so_in_stats_.fb_kernel);
+        const uint32_t vertices = so.draw_vertices;
+        const uint32_t first = state.last_draw.offset;
+        const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
+        // inputs / uniform blocks a render-thread stream-out job may still write
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in = k.inputs[slot];
+            if (in.buffer >= state.attribute_buffers.size()) return to_render(so_in_stats_.fb_shape);
+            const auto& src = state.attribute_buffers[in.buffer];
+            if (src.valid && so_in_render_.overlaps(src.address, src.size)) return to_render(so_in_stats_.fb_render);
+        }
+        const auto block_pending = [&](uint32_t block) {
+            if (block >= state.vertex_uniform_blocks.size()) return false;
+            const auto& ub = state.vertex_uniform_blocks[block];
+            return ub.valid && so_in_render_.overlaps(ub.address, ub.size);
+        };
+        for (const auto& ref : k.program.uniform_blocks)
+            if (block_pending(ref.block)) return to_render(so_in_stats_.fb_render);
+        for (const uint32_t fb : k.program.fetch_blocks)
+            if (block_pending(fb)) return to_render(so_in_stats_.fb_render);
+        std::array<uint32_t, 12> params{vertices, slots, first, 0};
+        uint32_t out_dwords = 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0) continue;
+            params[4 + b] = out_dwords;
+            params[8 + b] = so.draw_stride[b] / 4u;
+            out_dwords += vertices * (so.draw_stride[b] / 4u);
+        }
+        const uint64_t t1 = cpprof::now_ns();
+        size_t image_words = 0;
+        try {
+            image_words = so_fill_uniforms(memory, state, k.program, k.cpu, so_in_uni_);
+        } catch (const std::exception&) {
+            return to_render(so_in_stats_.fb_uni);
+        }
+        socpu::Job job;
+        job.slots = slots;
+        job.uniforms = so_in_uni_.data();
+        job.uniform_words = image_words;
+        job.vertices = vertices;
+        job.first = first;
+        const socpu::Program* p = &k.cpu;
+        if (so_spec_mode_ == 1 && !k.cpu.spec_slots.empty() &&
+            socpu::eval_scalars(k.cpu, so_in_uni_.data(), image_words, so_in_scalars_)) {
+            p = k.spec.get(k.cpu, socpu::spec_key(k.cpu, so_in_scalars_.data()));
+            ++so_in_stats_.spec_jobs;
+        }
+        so_in_stats_.ops_generic += k.cpu.code.size();
+        so_in_stats_.ops_run += p->code.size();
+        const uint64_t t2 = cpprof::now_ns();
+        so_in_stats_.uni_ns += t2 - t1;
+        if (!so_fill_planes(memory, state, k.inputs, *p, first, vertices, so_in_planes_))
+            return to_render(so_in_stats_.fb_shape);
+        const uint64_t t3 = cpprof::now_ns();
+        so_in_stats_.in_ns += t3 - t2;
+        job.planes = so_in_planes_.ptr.data();
+        job.plane_words = so_in_planes_.words.data();
+        auto out = std::make_shared<std::vector<uint32_t>>(out_dwords, 0u);
+        for (uint32_t b = 0; b < 4; ++b) {
+            job.base[b] = params[4 + b];
+            job.stride[b] = params[8 + b];
+        }
+        job.out = out->data();
+        job.out_words = out->size();
+        if (!socpu::run(*p, job)) return to_render(so_in_stats_.fb_refused);
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            if (socpu::covers(*p, b, params[8 + b])) continue;
+            // words the kernel does not export keep the target's bytes (as so_cpu_land)
+            std::vector<uint32_t> keep(out->begin() + params[4 + b], out->begin() + params[4 + b] + so.draw_bytes[b] / 4u);
+            memory.read_bytes(so.draw_address[b],
+                              std::span<uint8_t>(reinterpret_cast<uint8_t*>(out->data() + params[4 + b]),
+                                                 so.draw_bytes[b]), 0);
+            for (const auto& st : p->stores) {
+                if (st.buffer != b) continue;
+                for (uint32_t v = 0; v < vertices; ++v) {
+                    const size_t w = size_t{v} * params[8 + b] + st.offset;
+                    if (w < keep.size()) (*out)[params[4 + b] + w] = keep[w];
+                }
+            }
+        }
+        const uint64_t t4 = cpprof::now_ns();
+        so_in_stats_.exec_ns += t4 - t3;
+        if (so_in_mode_ == 2) {
+            check = std::move(out);
+            return false;  // the render thread lands its own result and compares
+        }
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(out->data() + params[4 + b]);
+            memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+        }
+        const uint64_t t5 = cpprof::now_ns();
+        so_in_stats_.land_ns += t5 - t4;
+        so_in_stats_.ns += t5 - t0;
+        ++so_in_stats_.jobs;
+        so_in_stats_.verts += vertices;
+        return true;
+    }
+
+    // Guest thread (GX2DrawDone / GX2Flush with a callback): wait for the
+    // newest queued command the guest could observe (dd_mode_ 0: everything
+    // queued, as before). Counters print per 300 swaps (DD-FAST line).
+    void dd_fence() {
+        const uint64_t now = live_ring_->submitted();
+        const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now, dd_so_sync_);
+        const ddfast::Outcome outcome = ddfast::classify(plan, live_ring_->completed(), now,
+                                                         plan.take != 0 ? live_ring_->taken() : 0);
+        uint64_t waited = 0, take_waited = 0;
+        if (outcome != ddfast::Outcome::fast) {
+            const auto start = std::chrono::steady_clock::now();
+            if (live_ring_->completed() < plan.ticket) live_wait(plan.ticket, rthread::kFenceDrawDone);
+            // ddcemu =3: then only until the render thread has dequeued the rest
+            if (plan.take != 0 && live_ring_->taken() < plan.take) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = live_ring_->wait_taken(plan.take);
+                const auto t1 = std::chrono::steady_clock::now();
+                take_waited = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+                live_fence_n_[rthread::kFenceDrawDone].fetch_add(1, std::memory_order_relaxed);
+                live_fence_ns_[rthread::kFenceDrawDone].fetch_add(take_waited, std::memory_order_relaxed);
+                live_fence_total_ns_.fetch_add(take_waited, std::memory_order_relaxed);
+                live_fence_cum_ns_[rthread::kFenceDrawDone].fetch_add(take_waited, std::memory_order_relaxed);
+                if (!ok) live_rethrow();
+            }
+            waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
+        }
+        const uint64_t done = live_ring_->completed();
+        dd_stats_.record(plan, outcome, waited, now > done ? now - done : 0, take_waited);
+    }
+    void dd_note(int reason, uint64_t ticket) { dd_tracker_.note(reason, ticket); }
+    void dd_swap_line() {
+        const uint64_t total = live_fence_total_ns_.load(std::memory_order_relaxed);
+        const uint64_t swap_ns = live_fence_cum_ns_[rthread::kFenceSwap].load(std::memory_order_relaxed);
+        const auto& st = dd_stats_;
+        char text[640];
+        int n = std::snprintf(text, sizeof text,
+            "DD-FAST mode=%d swaps=%llu calls=%.2f/f fast=%.2f partial=%.2f full=%.2f take=%.2f,%.2fms dd_wait=%.2fms/f "
+            "swap_wait=%.2fms/f guest_wait_total=%.2fms/f inflight_avg=%.1f inflight_max=%llu blockers(n/f,ms/f):",
+            dd_mode_, static_cast<unsigned long long>(dd_swaps_), st.calls / 300.0, st.fast / 300.0,
+            st.partial / 300.0, st.full / 300.0, st.take / 300.0, st.take_ns / 300.0 / 1e6,
+            st.wait_ns / 300.0 / 1e6,
+            (swap_ns - dd_swap_ns_prev_) / 300.0 / 1e6, (total - dd_total_ns_prev_) / 300.0 / 1e6,
+            st.calls ? static_cast<double>(st.inflight_sum) / st.calls : 0.0,
+            static_cast<unsigned long long>(st.inflight_max));
+        for (int r = 0; r < ddfast::kReasons && n > 0 && static_cast<size_t>(n) < sizeof text; ++r)
+            n += std::snprintf(text + n, sizeof text - n, " %s=%.2f,%.2f", ddfast::reason_name(r),
+                               st.block_n[r] / 300.0, st.block_ns[r] / 300.0 / 1e6);
+        if (n > 0 && static_cast<size_t>(n) < sizeof text)
+            std::snprintf(text + n, sizeof text - n, " all=%.2f,%.2f", st.full_n / 300.0, st.full_ns / 300.0 / 1e6);
+        std::fprintf(stderr, "%s\n", text);
+        dd_swap_ns_prev_ = swap_ns;
+        dd_total_ns_prev_ = total;
+        dd_stats_ = {};
     }
 
     // Guest thread: queue one GX2 event. The state is by value (what the
     // console's command buffer carries); memory it points at is read live.
     void live_record(Gx2Event event, const Gx2State& state) {
         if (live_ring_->failed()) live_rethrow();
+        if ((so_guest_sync_ || so_audit_) && !so_watch_on_) so_guest_setup();  // sogpu
+        so_in_record_ = true;
+        struct InRecord { bool& b; ~InRecord() { b = false; } } in_record{so_in_record_};
+        // yarn2 NWIIU_SO_INLINE: stream-out on the guest thread at the draw call
+        bool so_inline = false;
+        std::shared_ptr<std::vector<uint32_t>> so_check;
+        if (so_in_mode_ != 0) {
+            if (event == Gx2Event::swap_scan_buffers) so_inline_swap();
+            else if (event == Gx2Event::draw && state.stream_out.draw_mask != 0)
+                so_inline = so_inline_job(state, so_check);
+        }
         LiveCommand& command = live_ring_->begin();
         command.surface = false;
         command.event = event;
         command.state = state;
+        command.so_inline = so_inline;
+        command.so_check = std::move(so_check);
+        so_in_now_ = so_inline;
+        struct InlineNow { bool& b; ~InlineNow() { b = false; } } inline_now{so_in_now_};
         command.recheck = false;
         command.invalidates.clear();
         command.audio.clear();
@@ -10652,6 +12360,7 @@ private:
         command.use_content = 0;
         command.shadow.clear();
         command.shadow_kind.clear();
+        dd_hit_so_ = dd_hit_other_ = false;  // ddfast: live reads noted by the snapshot capture
         if (live_snap_ && event != Gx2Event::swap_scan_buffers) {
             if (snap_clock_off_) {
                 live_snap_capture(command, event, state);
@@ -10674,6 +12383,7 @@ private:
             if (live_shadow_ && command.verified) live_shadow_capture(command, state);
         }
         if (event == Gx2Event::swap_scan_buffers) {
+            note_stream_out_targets(event, state);  // swap count + periodic log
 #if defined(__APPLE__)
             if (live_snap_ticks_) {
                 const auto ticks = std::exchange(snap_elapsed_ticks_, 0);
@@ -10692,6 +12402,21 @@ private:
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();
+        if (event != Gx2Event::swap_scan_buffers) {  // ddfast: what could the guest observe of this command
+            if (event == Gx2Event::draw && state.stream_out.draw_mask != 0) {
+                for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                    if ((state.stream_out.draw_mask & (1u << b)) != 0 && state.stream_out.draw_bytes[b] != 0) {
+                        dd_note(ddfast::kSo, ticket);
+                        break;
+                    }
+                }
+            }
+            if (!live_snap_ || dd_hit_other_) dd_note(ddfast::kLiveRead, ticket);
+            else if (dd_hit_so_) dd_note(ddfast::kSoRead, ticket);
+        } else if (++dd_swaps_ % 300 == 0) {
+            dd_swap_line();
+        }
+        if (so_watch_on_) so_guest_note(event, state, ticket);  // sogpu
         if (timeline::enabled() && ((ticket & 127) == 0 || event == Gx2Event::swap_scan_buffers)) {
             const bool swap = event == Gx2Event::swap_scan_buffers;
             timeline::log(swap ? "publish" : "produce", {state.swap_count + !swap, ticket});
@@ -10767,8 +12492,13 @@ private:
         const size_t desc_first = command.snaps.size();
         uint64_t planned_bytes = 0;
         // plan a range (copied at the next flush)
+        note_stream_out_targets(event, state);
         const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
             if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
+            if (so_live_range(address, size)) {  // read live (NWIIU_STREAM_OUT_LIVE)
+                dd_hit_so_ = true;
+                return;
+            }
             if (live_desc_ && kind <= rthread::kSnapSampler &&
                 size <= rthread::DescCache::kStride &&
                 live_desc_add(command, desc_first, address, static_cast<uint32_t>(size),
@@ -10796,6 +12526,7 @@ private:
                 },
                 &offset);
             if (to == nullptr) {  // read live, as without the copy
+                dd_hit_other_ = true;
                 live_snap_overflow_.fetch_add(plan.size(), std::memory_order_relaxed);
                 plan.clear();
                 return nullptr;
@@ -10820,6 +12551,7 @@ private:
                     else std::memcpy(dest, src, size);
                 } catch (...) {
                     last = nullptr;  // unmapped: the renderer meets the fault live, as before
+                    dd_hit_other_ = true;
                     continue;
                 }
                 last = to + at;
@@ -10935,6 +12667,7 @@ private:
         for (const auto& b : state.attribute_buffers) {
             if (!b.valid || b.size == 0) continue;
             if (b.size > vtx_max) {
+                dd_hit_other_ = true;
                 ++snap_batch_.skipped;
                 snap_batch_.skipped_bytes += b.size;
                 continue;  // too large to copy per draw: read live
@@ -10970,6 +12703,7 @@ private:
                 command.cube_valid = true;
             } catch (...) {
                 command.cube_valid = false;  // the renderer reads it live, as before
+                dd_hit_other_ = true;
             }
         }
         if (unique_textures_) rthread::plan_unique_textures(state, use, options, add);
@@ -10992,6 +12726,7 @@ private:
             } else if (draw.count != 0) {
                 // not copied (too large / overflow): the range from live bytes,
                 // as the renderer will read them
+                dd_hit_other_ = true;
                 try {
                     range = drawprep::read_indices(image_.memory, desc, live_snap_index_scratch_);
                 } catch (...) {
@@ -11013,6 +12748,7 @@ private:
         rthread::plan_vertices(state, use, options, range,
             [&](uint32_t kind, uint32_t address, uint64_t size) {
                 if (size > live_snap_vtx_max_) {
+                    dd_hit_other_ = true;
                     ++snap_batch_.skipped;
                     snap_batch_.skipped_bytes += size;
                     return;
@@ -11133,6 +12869,8 @@ private:
                                  (kind_async && key != 0 && live_predictor_.predict_handled(key));
         LiveCommand& command = live_ring_->begin();
         command.surface = true;
+        command.so_inline = false;  // yarn2
+        command.so_check.reset();
         command.surface_async = queue_async;
         command.surface_key = key;
         command.descriptors = descriptors;
@@ -11140,6 +12878,8 @@ private:
         command.op = op;
         const uint64_t ticket = live_ring_->commit();
         if (queue_async) {
+            // ddfast: a queued surface op may write guest RAM on the render thread (fallback / query result)
+            dd_note(op.kind == Gx2SurfaceOp::Kind::query ? ddfast::kQuery : ddfast::kSurface, ticket);
             live_surface_async_n_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -11204,6 +12944,7 @@ private:
                 }
                 continue;
             }
+            live_ring_->take();  // ddcemu NWIIU_DD_FAST=3: dequeued (a DrawDone may return now)
             const auto start = std::chrono::steady_clock::now();
             const timeline::Tag tag = timeline::enabled() ?
                 timeline::Tag{swap_count_ + 1, live_ring_->completed() + 1} : timeline::Tag{};
@@ -11249,6 +12990,8 @@ private:
                         }
                         swap = command->event == Gx2Event::swap_scan_buffers;
                         current_live_ = command;
+                        current_view_ = &view;
+                        current_ticket_ = live_ring_->completed() + 1;
                         mem_.overlay(&view);
                         if (cpprof::on()) {
                             cpprof::prof().event(cpprof::EvIntake, static_cast<uint64_t>(
@@ -11258,6 +13001,7 @@ private:
                         execute(command->event, command->state, nullptr);
                         mem_.overlay(nullptr);
                         current_live_ = nullptr;
+                        current_view_ = nullptr;
                         if (checked) {
                             mem_.check(nullptr);
                             live_check_.end();
@@ -11265,7 +13009,9 @@ private:
                     }
                 } catch (...) {
                     current_live_ = nullptr;
-                    so_batch_.clear();
+                    current_view_ = nullptr;
+                    so_batch_reset();
+                    so_hoisted_.clear();
                     mem_.overlay(nullptr);
                     mem_.check(nullptr);
                     if (live_check_.active()) live_check_.end();
@@ -11303,12 +13049,15 @@ private:
                 timeline::log(swap ? "presentReturn" : "complete", tag, live_busy_ns_);
             // yoshidraw NWIIU_SO_BATCH: the guest never sees a completed command
             // whose stream-out records are still pending (Idle rule).
+            // sogpu NWIIU_SO_GUEST_SYNC: a guest access to a pending target asked for a flush.
             if (sobatch::flush_before_complete(!so_batch_.empty(), live_ring_->submitted(),
-                                               live_ring_->completed(), live_ring_->waiting_ticket())) {
+                                               live_ring_->completed(), live_ring_->waiting_ticket()) ||
+                (!so_batch_.empty() && so_flush_req_.load(std::memory_order_seq_cst) &&
+                 so_flush_req_.exchange(false, std::memory_order_seq_cst))) {
                 try {
                     so_flush(sobatch::Idle);
                 } catch (...) {
-                    so_batch_.clear();
+                    so_batch_reset();
                 }
             }
             live_ring_->complete();
@@ -11494,6 +13243,14 @@ private:
     bool live_{};
     bool live_serial_{};
     bool live_verify_{};
+    // ddfast (dd_fast.h): guest-thread state
+    int dd_mode_{};
+    bool dd_so_sync_{};  // ddcemu NWIIU_DD_SO_SYNC
+    ddfast::Tracker dd_tracker_;
+    ddfast::Stats dd_stats_;
+    bool dd_hit_so_{}, dd_hit_other_{};
+    uint64_t dd_swaps_{}, dd_swap_ns_prev_{}, dd_total_ns_prev_{};
+    std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_cum_ns_{};
     bool live_yield_{};  // wwhd5 NWIIU_RENDER_THREAD_YIELD
     std::unique_ptr<rthread::Ring<LiveCommand>> live_ring_;
     const LiveCommand* current_live_{};        // render thread only
@@ -11655,10 +13412,17 @@ private:
         }
         const double seconds = (now - fps_last_) / 1000.0;
         const double fps = fps_frames_ / seconds;
-        char line[160];
+        char line[288];
         std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
                       base_env != nullptr ? base_env : "nWiiURecomp", fps,
                       fps > 0 ? 1000.0 / fps : 0.0, swap);
+        if (savestate::enabled()) {  // nustate: "SAVED <file>" etc. for 4 s
+            const std::string status = savestate::status_text();
+            if (!status.empty()) {
+                const size_t used = std::strlen(line);
+                std::snprintf(line + used, sizeof line - used, " | %s", status.c_str());
+            }
+        }
         if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
             SDL_SetWindowTitle(window_, line);
         }
@@ -11707,7 +13471,7 @@ private:
     std::string audio_experiment_mode_;
     std::unique_ptr<WiiUGpu> gpu_;
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
-    progress::Overlay progress_overlay_;
+    progress::Overlay progress_overlay_{progress::async_overlay_enabled()};
     WiiUGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
     std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
@@ -11720,6 +13484,8 @@ private:
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    // textfix2: content signatures of the layered (cube / 2D array) uploads
+    std::map<TextureKey, TextureSignatureState> gpu_layered_sigs_;
     std::unique_ptr<TextureSampleMemo> live_tex_memo_{
         tex_sig_fast_sample() && prep_gate("NWIIU_TEX_LIVE_MEMO")
             ? std::make_unique<TextureSampleMemo>() : nullptr};
@@ -11799,12 +13565,73 @@ private:
     bool census_on_{drawcensus::Census::env_enabled(std::getenv("NWIIU_DRAW_RUN_CENSUS"))};
     drawprep::StreamCache stream_cache_;
     std::unordered_map<uint64_t, StreamOutKernel> so_kernels_;
+    // socpu NWIIU_SO_CPU=1 (CPU result lands) / =2 (verify against the GPU path)
+    int so_cpu_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_CPU"))};
+    struct SoCpuStats {
+        uint64_t jobs{}, vertices{}, ns{}, total_ns{}, gpu_jobs{}, refused_jobs{}, partial_jobs{};
+        uint64_t kernels_ok{}, kernels_rejected{};  // cumulative
+    } so_cpu_stats_;
+    struct SoCpuVerify {
+        uint32_t vs{};
+        uint64_t jobs{}, words{}, diff{}, zero_sign{};
+        uint32_t max_ulp{}, first_vertex{}, first_offset{}, gpu{}, cpu{};
+    };
+    std::map<uint64_t, SoCpuVerify> so_cpu_verify_;
+    // yarn2 NWIIU_SO_FAST (=1 on, =2 verify against the legacy CPU job) + NWIIU_SO_SPEC (=1 on, =2 verify)
+    int so_fast_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_FAST"))};
+    int so_spec_mode_{socpu::parse_spec_mode(std::getenv("NWIIU_SO_SPEC"))};
+    struct SoFastEntry { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
+    std::map<std::pair<uint32_t, uint32_t>, SoFastEntry> so_fast_memo_;
+    uint64_t so_fast_seen_inv_{};
+    struct SoYarnStats {
+        uint64_t key_hits{}, key_misses{}, key_mismatch{}, fast_jobs{}, fast_words{}, fast_diff{};
+        uint64_t ph_key_ns{}, ph_in_ns{}, ph_uni_ns{}, ph_land_ns{};
+        uint64_t spec_jobs{}, spec_built{}, spec_generic{}, ops_generic{}, ops_run{}, slots_generic{}, slots_run{};
+        uint64_t verify_words{}, verify_diff{}, verify_refused{};
+        uint64_t inline_seen{}, inline_words{}, inline_diff{}, inline_checked{};
+    } so_yarn_;
+    SoPlanes so_planes_;
+    std::vector<uint32_t> so_uni_, so_scalars_, so_fast_out_;
+    uint64_t so_spike_ns_{};  // monotonic stream-out ns on the render thread (SPIKE so=)
     std::set<std::string> so_notes_;
     uint64_t so_draws_{};
     uint32_t so_traced_{};
     int so_batch_mode_{sobatch::parse_mode(std::getenv("NWIIU_SO_BATCH"))};
     sobatch::Batch so_batch_;
     sobatch::Stats so_stats_;
+    size_t so_hoist_depth_{sobatch::parse_hoist(std::getenv("NWIIU_SO_HOIST"))};
+    // yoshidraw2 NWIIU_SO_GPU=1: GPU-resident stream-out (so_batch.h plan_gather).
+    bool so_gpu_on_{sobatch::parse_gpu(std::getenv("NWIIU_SO_GPU"))};
+    bool so_gpu_draws_{sobatch::parse_gpu_draws(std::getenv("NWIIU_SO_GPU"))};
+    bool so_batch_gpu_{};  // the pending batch's jobs went to the GPU side
+    bool so_gpu_draw_{};   // this draw may read pending records through gathers
+    std::deque<uint64_t> so_hoisted_;  // tickets whose stream-out is already queued
+    std::vector<rthread::SnapView::Sorted> so_hoist_sorted_;
+    std::vector<sobatch::Range> so_hoist_reads_;
+    const rthread::SnapView* current_view_{};  // render thread only
+    uint64_t current_ticket_{};
+    // sogpu (so_guest.h): guest CPU access to stream-out targets.
+    // NWIIU_SO_GUEST_SYNC=1 waits for pending records; NWIIU_SO_AUDIT=1 counts/logs.
+    const bool so_guest_sync_{soguest::parse_sync(std::getenv("NWIIU_SO_GUEST_SYNC"))};
+    const bool so_audit_{soguest::parse_sync(std::getenv("NWIIU_SO_AUDIT"))};
+    bool so_watch_on_{};                       // guest watch installed
+    soguest::Targets so_targets_;              // guest thread only
+    soguest::Stats so_guest_stats_;            // guest thread only
+    uint32_t so_guest_logged_{};
+    uint64_t so_guest_swap_{};                 // guest thread
+    std::map<uint32_t, std::array<uint64_t, 2>> so_guest_pcs_;  // guest thread: pc -> {accesses, pending}
+    std::thread::id so_guest_tid_{};
+    bool so_in_record_{};                      // guest thread: inside live_record
+    std::atomic<uint64_t> so_pending_min_{0};  // render: ticket of the oldest pending job
+    std::atomic<bool> so_flush_req_{false};    // guest -> render: flush before the next completion
+    uint64_t so_audit_hash_{0xcbf29ce484222325ull}, so_audit_jobs_{}, so_audit_bytes_{};  // render thread
+    std::pair<uint64_t, uint64_t> so_audit_jobs_window_{
+        [] {
+            const char* v = std::getenv("NWIIU_SO_AUDIT_JOBS");
+            if (v == nullptr || std::strchr(v, '-') == nullptr) return std::pair<uint64_t, uint64_t>{1, 0};
+            return std::pair<uint64_t, uint64_t>{std::strtoull(v, nullptr, 10),
+                                                 std::strtoull(std::strchr(v, '-') + 1, nullptr, 10)};
+        }()};
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
         ? std::make_unique<Gx2StreamPool>() : nullptr};
     uint64_t prep_seen_invalidates_{};
@@ -12121,10 +13948,14 @@ private:
         [](const char* name) { return std::getenv(name); })};
     uint64_t hold_skipped_base_{};
     bool present_hold_shown_{};
+    framespike::Log spike_log_;
+    std::chrono::steady_clock::time_point spike_last_{};
+    uint64_t spike_holds_{};
     // yoshitrans NWIIU_LOAD_BLOCK
     loadblock::Window load_block_{loadblock::config_from_env(
         [](const char* k) { return std::getenv(k); })};
     uint64_t load_block_inline_{};
+    uint64_t load_block_opens_base_{};
     bool load_block_logged_active_{};
     uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
     // pmload NWIIU_LOAD_OVERLAY
@@ -12226,6 +14057,12 @@ private:
     std::map<SDL_Texture*, std::array<float, 4>> pending_clears_;
     // pmrender: NWIIU_RASTER_STATE=1 (default off) - depth + raster state.
     bool raster_on_{raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"))};
+    // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h); off = legacy.
+    bool special_state_on_{envparse::flag(NWII_CACHED_GETENV("NWIIU_SPECIAL_STATE"))};
+    specialstate::Census special_census_;
+    uint64_t special_clears_{}, special_unaliased_{}, special_targets_cleared_{}, special_created_{};
+    unsigned special_logged_{}, special_noop_logged_{};
+    std::unique_ptr<Gx2State> special_unalias_;
     std::map<DepthMapKey, DepthEntry> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;
     struct RasterTrace {

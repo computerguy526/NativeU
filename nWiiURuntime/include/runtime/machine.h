@@ -9,6 +9,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/native_hooks.h"
+#include "runtime/state_archive.h"
 
 #include <array>
 #include <cstdint>
@@ -157,6 +158,15 @@ public:
     // NWIIU_STARVE_GUARD_MS: quanta handed to a starved lower-priority thread.
     uint64_t starve_guard_grants() const { return starve_guard_grants_; }
 
+    // nustate (savestate.h): the whole guest machine (memory, threads,
+    // scheduler, every HLE object) at a run boundary. state_refusal() names
+    // what blocks a save right now (empty = safe); state_io() then writes or
+    // reads; loading ends with the host-side fix-ups (thread index, clocks).
+    std::optional<std::string> state_refusal() const;
+    void state_io(state::Archive& ar);
+    // Hash of the executable guest mappings + entry point (savestate.h layout key).
+    std::string guest_layout() const;
+
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };
 
@@ -175,6 +185,9 @@ private:
         // ready (set by enqueue).
         uint64_t ready_tick{};
         bool detached_at_exit{};
+        NWII_STATE_FIELDS(cpu, address, priority, state, affinity, wait_object,
+                          enqueue_sequence, wake_tick, sleeping, pinned_core,
+                          ready_tick, detached_at_exit)
     };
     void finish_thread(Thread& target);
     struct PendingCallback {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/executor.h"
 #include "runtime/cafe_proc_ui.h"
 #include "runtime/cafe_padscore.h"
@@ -69,6 +71,9 @@ public:
     void queue_vpad_touch(uint16_t x, uint16_t y, bool down, bool motion,
                           uint64_t arrival_us = 0);
     void cancel_vpad_touch();
+    // nustate (savestate.h): AX voices + callbacks, pad edge state, proc_ui,
+    // padscore, act, GX2. The host audio ring restarts empty.
+    void state_io(state::Archive& ar);
     Gx2Runtime& gx2() { return gx2_; }
     const Gx2Runtime& gx2() const { return gx2_; }
     CafeProcUi& proc_ui() { return proc_ui_; }

@@ -4,6 +4,7 @@
 #include "runtime/frame_cost.h"
 #include "runtime/fs_read_bulk.h"
 #include "runtime/fs_read_ahead.h"
+#include "runtime/load_block.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/cafe_title_locale.h"
 #include "runtime/env_cache.h"
@@ -1475,6 +1476,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
         pad_script_marker("file", path->c_str());  // nxspeed2 progress markers (no-op without @ lines)
+        loadblock::note_fs_open(*path, *mode, result);  // yoshiload load signal
         if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FSOPEN result=%d path=%s caller=%08X\n", result,
@@ -2313,5 +2315,84 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         return clients_.contains(cpu.gpr[3]) ? kErrorOk : kErrorInvalidClient;
     });
+}
+// nustate (savestate.h). Open files are stored by kind + root-relative path
+// (0 content, 1 save, 2 absolute, 3 the system language file) and re-opened on
+// load against this process's roots (a state taken on one Mac loads on another).
+void CafeFilesystem::state_io(state::Archive& ar) {
+    ar.fields(fs_initialized_, save_initialized_, next_handle_, clients_,
+              current_directories_, commands_, command_priorities_, last_errors_,
+              notifications_, directories_);
+    const auto under = [](const std::filesystem::path& root,
+                          const std::filesystem::path& path) -> std::optional<std::string> {
+        if (root.empty()) return std::nullopt;
+        const auto rel = path.lexically_relative(root);
+        if (rel.empty() || *rel.begin() == "..") return std::nullopt;
+        return rel.generic_string();
+    };
+    uint64_t n = ar.count(files_.size());
+    if (ar.saving()) {
+        for (auto& [handle, file] : files_) {
+            if (file.write) file.stream.flush();
+            uint32_t h = handle;
+            uint8_t kind = 2;
+            std::string where = file.path.generic_string();
+            if (file.system_language) {
+                kind = 3;
+            } else if (auto c = under(content_root_, file.path)) {
+                kind = 0;
+                where = *c;
+            } else if (auto sv = save_root_ ? under(*save_root_, file.path) : std::nullopt) {
+                kind = 1;
+                where = *sv;
+            }
+            ar.fields(h, kind, where, file.client, file.decoded_contents, file.position, file.read,
+                      file.write, file.append, file.namespace_writable, file.system_language,
+                      file.save_quota);
+        }
+        return;
+    }
+    files_.clear();
+    for (uint64_t i = 0; i < n; ++i) {
+        uint32_t h{};
+        uint8_t kind{};
+        std::string where;
+        File file;
+        ar.fields(h, kind, where, file.client, file.decoded_contents, file.position, file.read,
+                  file.write, file.append, file.namespace_writable, file.system_language,
+                  file.save_quota);
+        if (kind == 3) {
+            file.path = where;
+            files_.emplace(h, std::move(file));
+            continue;
+        }
+        if (kind == 0) file.path = content_root_ / where;
+        else if (kind == 1 && save_root_) file.path = *save_root_ / where;
+        else file.path = where;
+        if (kind == 0 && !file.write) {
+            if (const auto relative = wua_relative(file.path)) {
+                file.wua_buf = wua_->open_file(*relative);
+                if (!file.wua_buf)
+                    throw state::StateError("save state: cannot re-open " + *relative +
+                                            " in the title archive (another title?)");
+                auto stored = files_.emplace(h, std::move(file)).first;
+                static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
+                continue;
+            }
+        }
+        auto flags = std::ios::binary;
+        if (file.read) flags |= std::ios::in;
+        if (file.write) flags |= std::ios::out;
+        if (file.append) flags |= std::ios::app;
+        file.stream.open(file.path, flags);
+        if (!file.stream.is_open() && file.write) {
+            // A save file the state's machine had created: create it here.
+            file.stream.open(file.path, (flags & ~std::ios::in) | std::ios::out);
+        }
+        if (!file.stream.is_open() && file.decoded_contents.empty()) {
+            throw state::StateError("save state: cannot re-open " + file.path.string());
+        }
+        files_.emplace(h, std::move(file));
+    }
 }
 } // namespace nwii::runtime

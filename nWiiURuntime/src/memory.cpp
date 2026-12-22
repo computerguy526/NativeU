@@ -1,4 +1,5 @@
 #include "runtime/memory.h"
+#include "runtime/memory_watch.h"
 #include "runtime/env_cache.h"
 
 #include <algorithm>
@@ -22,6 +23,22 @@ namespace {
 // Separate from the read/write flags. A touched, wholly executable page
 // allows an aligned instruction fetch without a second mapping lookup.
 constexpr uint8_t kFastExecute = 8;
+// sogpu memory_watch.h: watched page (never gets the fast read/write bits).
+constexpr uint8_t kWatchPage = 0x10;
+GuestAccessWatchFn g_watch_fn = nullptr;
+void* g_watch_ctx = nullptr;
+// attr = the arena's attribute table (one byte per 4 KiB page).
+thread_local bool t_watch_quiet = false;
+inline void watch_hit(const uint8_t* attr, uint32_t address, uint64_t size, uint32_t pc, MemoryAccess access) {
+    if (attr == nullptr || size == 0 || access == MemoryAccess::execute || t_watch_quiet) return;
+    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        if (__atomic_load_n(&attr[pg], __ATOMIC_RELAXED) & kWatchPage) {
+            g_watch_fn(g_watch_ctx, address, static_cast<uint32_t>(size), pc, access == MemoryAccess::write);
+            return;
+        }
+    }
+}
 void fill_pattern(uint8_t* destination, size_t size,
                   std::span<const uint8_t> pattern, size_t phase = 0) {
     if (pattern.size() == 1) {
@@ -300,6 +317,7 @@ void GuestMemory::check(uint32_t address, uint32_t width, uint32_t pc,
     if (external()) {
         return;
     }
+    if (g_watch_fn != nullptr) watch_hit(arena_, address, width, pc, access);  // sogpu
     if (check_permissions && page_perm_ != nullptr) {
         const uint8_t perm =
             page_perm_[address >> 12].load(std::memory_order_relaxed);
@@ -375,6 +393,8 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
     if (size == 0) {
         return;
     }
+    if (g_watch_fn != nullptr && uint64_t{address} + size <= (uint64_t{1} << 32))
+        watch_hit(arena_, address, size, pc, access);  // sogpu
 
     const uint64_t end = static_cast<uint64_t>(address) + size;
     if (end > uint64_t{1} << std::numeric_limits<uint32_t>::digits) {
@@ -433,9 +453,35 @@ const uint8_t* GuestMemory::page(uint32_t address) const {
     return base + (address & (kPageSize - 1));
 }
 
+void set_guest_watch_quiet(bool quiet) { t_watch_quiet = quiet; }
+
+void set_guest_access_watch(GuestAccessWatchFn fn, void* ctx) {
+    g_watch_ctx = ctx;
+    g_watch_fn = fn;
+}
+
+template <>
+bool GuestMemory::visit_bytes<WatchPages>(uint32_t address, uint64_t size, uint32_t, WatchPages&&) const {
+    if (arena_ == nullptr || flat_base_ != nullptr || external() || size == 0 ||
+        uint64_t{address} + size > (uint64_t{1} << 32)) {
+        return false;
+    }
+    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        __atomic_fetch_or(&arena_[pg], kWatchPage, __ATOMIC_RELAXED);
+        __atomic_fetch_and(&arena_[pg], static_cast<uint8_t>(~(kFastRead | kFastWrite)), __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+template <>
+bool GuestMemory::visit_bytes<PageWatched>(uint32_t address, uint64_t, uint32_t, PageWatched&&) const {
+    return arena_ != nullptr && (__atomic_load_n(&arena_[address >> 12], __ATOMIC_RELAXED) & kWatchPage) != 0;
+}
+
 void GuestMemory::touch_page(uint32_t page_index) {
     uint8_t bits = kTouched;
-    if (fast_bits_) {
+    if (fast_bits_ && (arena_[page_index] & kWatchPage) == 0) {
         const uint8_t perm = page_perm_[page_index].load(std::memory_order_relaxed);
         if ((perm & 0x80u) == 0) {
             bits |= ((perm & 1u) ? kFastRead : 0) | ((perm & 2u) ? kFastWrite : 0) |

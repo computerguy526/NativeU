@@ -1,3 +1,4 @@
+#include "runtime/savestate.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
 #include "runtime/cafe_turn_budget.h"
@@ -1191,6 +1192,10 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
     if (quantum == 0) {
         throw std::invalid_argument("scheduler quantum must be positive");
     }
+    // nustate: the run boundary is the save-state safe point (savestate.h).
+    if (!coop_guest_thread_ && savestate::enabled()) {
+        savestate::at_run_boundary(*this);
+    }
     if (host_thread_count_ != 0) {
         return run_host_threads(global_instruction_budget, quantum);
     }
@@ -1420,6 +1425,12 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             }
         }
         current_ = nullptr;
+        // nustate: a save waits for the next completed swap; end this run()
+        // there so the state is taken at the following run boundary.
+        if (savestate::armed() &&
+            savestate::should_stop(cafe_runtime_.gx2().state().swap_count)) {
+            break;
+        }
     }
 
     return scheduler_stop(StopCategory::instruction_budget,

@@ -1,7 +1,9 @@
 #pragma once
+#include "runtime/state_archive.h"
 #include <algorithm>
 #include <array>
 #include "runtime/gx2_stream_out.h"
+#include "runtime/special_state.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_visibility.h"
@@ -157,6 +159,8 @@ public:
         else if (table_.use_count() > 1) table_ = std::make_shared<Table>(*table_);
         table_->at(slot) = value;
     }
+    // nustate (savestate.h).
+    NWII_STATE_FIELDS(table_)
     bool operator==(const Gx2TextureBindings& other) const {
         return table_ == other.table_ ||
                (table_ && other.table_ && *table_ == *other.table_);
@@ -193,6 +197,8 @@ public:
         pixel_end_ = src.pixel_end_;
         return *this;
     }
+    // nustate (savestate.h).
+    NWII_STATE_FIELDS(vertex_end_, pixel_end_, vertex_, pixel_)
     bool operator==(const Gx2UniformBanks& b) const {
         return vertex_valid() == b.vertex_valid() && pixel_valid() == b.pixel_valid() &&
                vertex_ == b.vertex_ && pixel_ == b.pixel_;
@@ -283,6 +289,8 @@ struct Gx2State {
     Gx2ScalarState<2> drc_scale;
     Gx2ScalarState<2> default_allocator;
     Gx2ScalarState<2> special_state;
+    // yoshicolour: on/off flag per GX2 special state id 0..8 (runtime/special_state.h).
+    uint16_t special_flags{};
     uint32_t swap_interval{1};
     uint64_t vsync_wait_count{};
     uint32_t swap_count{};
@@ -315,6 +323,31 @@ struct Gx2State {
     uint64_t invalidate_seq{};
     std::array<Gx2InvalidateRecord, 128> invalidate_ring{};
 
+    // nustate (savestate.h): every member, in declaration order.
+    NWII_STATE_FIELDS(initialized, main_core_id, command_buffer_base, command_buffer_size,
+                      app_io_stack_base, app_io_stack_size, argc, argv, profile_mode, toss_stage,
+                      events_initialized, flip_callback_installed,
+                      command_buffer_pool_initialized, default_state_initialized, flush_count,
+                      depth_stencil, stencil_mask, polygon_control, shader_mode, uniforms,
+                      vertex_uniform_blocks, pixel_uniform_blocks, color_control, blend_controls,
+                      color_buffers, depth_buffer_address, primitive_restart_index,
+                      stream_out_enable, tessellation, tessellation_limits, depth_only_control,
+                      cull_only_control, polygon_offset, point_limits, stencil_mask_reg,
+                      stream_out_buffer, stream_out_context, stream_out_save, stream_out,
+                      last_color_clear, color_clear_count, last_depth_stencil_clear,
+                      depth_stencil_clear_count, blend_constant, alpha_test, clip_half_z,
+                      cb_blend0_control, cb_blend_words, cb_blend_set, cb_color_control,
+                      cb_target_mask, target_channel_masks, alpha_to_mask, context_setup,
+                      viewport, scissor, context_state_address, tv_scan_buffer, drc_scan_buffer,
+                      tv_enabled, drc_enabled, last_scan_copy, scan_copy_count, tv_scale,
+                      drc_scale, default_allocator, special_state, swap_interval,
+                      vsync_wait_count, swap_count, flip_count, last_flip, last_vsync,
+                      display_lists, vertex_shader_address, pixel_shader_address,
+                      fetch_shader_address, compute_shader_address, drc_gamma, tv_gamma, aa_mode,
+                      misc_params, gx2r_allocator, vertex_bindings, pixel_bindings,
+                      vertex_texture_addresses, pixel_texture_addresses, attribute_buffers,
+                      draw_count, last_draw, pixel_sampler_addresses, last_invalidate,
+                      invalidate_seq, invalidate_ring)
     bool operator==(const Gx2State&) const = default;
 };
 
@@ -431,6 +464,14 @@ public:
                        static_cast<bool>(live_wait_);
     }
     bool render_live() const { return render_live_; }
+    // ddfast NWIIU_DD_FAST: the renderer's DrawDone fence (waits for what the
+    // guest could observe, counts). Only used with RENDER_THREAD_FRAMES=0;
+    // the swap fence never goes through it.
+    void set_render_live_dd(std::function<void()> fence, bool log_callback = false) {
+        live_dd_fence_ = std::move(fence);
+        live_dd_cb_logged_ = !log_callback;
+    }
+    bool render_live_dd() const { return static_cast<bool>(live_dd_fence_); }
     // csrender stage 2b: the guest-RAM path of a surface request that was
     // queued without a wait and that the renderer did not handle (a
     // misprediction). Reads the descriptors from `descriptors` (by-value
@@ -472,6 +513,10 @@ public:
     void on_guest_copy(uint32_t destination, uint32_t source, uint32_t count);
     bool copy_scan_buffer(uint32_t target, std::span<uint8_t> output) const;
     const Gx2State& state() const { return state_; }
+    // nustate (savestate.h): GX2 HLE state (registers, contexts, recorded
+    // display lists, replay arena, apertures, PM4 synthesis allocator). The
+    // renderer is not saved: it rebuilds from guest memory + this state.
+    void state_io(state::Archive& ar);
     // pmgmem NWIIU_SCAN_GUEST_LAZY=1: deferred guest scan-buffer writes are
     // applied before any host write/read that could observe them.
     void flush_lazy_scan_all();
@@ -519,6 +564,7 @@ private:
         std::array<uint64_t, 8> fpr{};
         std::array<uint32_t, 5> stack{};
         std::vector<uint8_t> data;
+        NWII_STATE_FIELDS(command, gpr, fpr, stack, data)
     };
     struct RecordedDisplayList {
         uint32_t size{};
@@ -534,6 +580,10 @@ private:
         // csrender: commands submitted before this list was re-recorded over
         // its replay block; the first replay waits for them (0 = none).
         uint64_t live_barrier{};
+        NWII_STATE_FIELDS(size, capacity, replay_address, replay_capacity, commands, last_used,
+                          payload_size, indexless_payload_size, max_index_size, recorded_swap)
+        // live_barrier is not saved: it is a render-ring ticket of the saving process (the
+        // new renderer's ring starts at 0; a stale barrier parks the guest on its first replay).
     };
     Gx2DisplayListContext& current_display_list();
     friend struct Gx2RuntimeTestAccess;
@@ -596,6 +646,8 @@ private:
     bool render_live_{};
     std::function<uint64_t()> live_ticket_;
     std::function<void(uint64_t, int)> live_wait_;
+    std::function<void()> live_dd_fence_;  // ddfast
+    bool live_dd_cb_logged_{true};
     Gx2SurfaceHook live_surface_;
     std::function<uint64_t()> live_completed_;
     // csrender F5: released replay blocks not yet safe to reuse (ticket order).
@@ -630,6 +682,11 @@ private:
     // DrawDone. frames 0: everything queued. frames 1: the previous frame.
     void live_frame_fence(int kind, bool is_swap) {
         if (!render_live_) return;
+        if (!is_swap && live_frames_ == 0 && live_dd_fence_) {
+            live_dd_fence_();
+            live_frame_fenced_ = true;
+            return;
+        }
         const uint64_t now = live_ticket_();
         if (live_frames_ == 0) {
             live_wait_(now, kind);
@@ -708,6 +765,8 @@ private:
         uint32_t image_size{};
         uint32_t pitch{}, width{}, height{}, mode{}, swizzle{}, bytes_per_element{};
         std::vector<uint8_t> handed_out;  // linear bytes as allocated
+        NWII_STATE_FIELDS(used, address, size, image, image_size, pitch, width, height, mode,
+                          swizzle, bytes_per_element, handed_out)
     };
     std::array<TilingAperture, 32> apertures_{};
     // tphd-perf NWIIU_APERTURE_FAST=1: plan + last-result de-tile

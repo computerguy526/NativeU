@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/cafe_abi.h"
 #include "runtime/dynamic_rpl.h"
 #include "runtime/execution_image.h"
@@ -175,6 +177,10 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
 
     friend struct CafeCoreinitTestAccess;
 
+    // nustate (savestate.h): every coreinit object (heaps, sync objects,
+    // alarms, OSTime base, dynload, exception callbacks).
+    void state_io(state::Archive& ar);
+
 private:
     struct FrameHeap {
         uint32_t handle;
@@ -216,6 +222,7 @@ private:
     struct FastLists {
         FastFree free;
         FastUsed used;
+        NWII_STATE_FIELDS(free, used)
     };
 
     struct ExpandedHeap {
@@ -260,6 +267,10 @@ private:
         mutable uint32_t defer_run{};
         mutable std::array<uint32_t, 4> lists_written{};
         mutable bool lists_valid{false};
+        NWII_STATE_FIELDS(handle, start, end, free, allocated, flags, mirror_blocks,
+                          mirror_shadow, mirror_generation, mirror_dirty, mirror_primed,
+                          fast, defer_pending, defer_dead, defer_walk, defer_swap,
+                          defer_run, lists_written, lists_valid)
     };
     struct UnitHeap {
         uint32_t handle;
@@ -269,6 +280,7 @@ private:
         uint32_t free_head;
         uint32_t flags;
         std::map<uint32_t, bool> allocated;
+        NWII_STATE_FIELDS(handle, start, end, block_size, free_head, flags, allocated)
     };
     struct BlockHeap {
         uint32_t handle;
@@ -291,24 +303,28 @@ struct DynloadNotifyCallback {
         uint32_t recursion{};
         uint32_t granted{};
         std::vector<MutexWaiter> waiters;
+        NWII_STATE_FIELDS(owner, recursion, granted, waiters)
     };
 struct FastMutexState {
     uint32_t owner{};
     uint32_t recursion{};
     uint32_t granted{};
     std::vector<MutexWaiter> waiters;
+    NWII_STATE_FIELDS(owner, recursion, granted, waiters)
 };
     struct MessageQueueState {
         // ponytail: ring first/used/size live only in the guest-mirrored
         // OSMessageQueue fields; host state is the waiter bookkeeping.
         std::vector<MutexWaiter> send_waiters;
         std::vector<MutexWaiter> recv_waiters;
+        NWII_STATE_FIELDS(send_waiters, recv_waiters)
     };
 
     struct EventState {
         std::vector<MutexWaiter> waiters;
         std::vector<uint32_t> granted;
         std::map<uint32_t, uint64_t> timed_wait_deadlines;
+        NWII_STATE_FIELDS(waiters, granted, timed_wait_deadlines)
     };
 
     // heapscan: the public expanded-heap entry points wrap these with the
@@ -422,6 +438,7 @@ std::map<uint32_t, FastMutexState> fast_mutexes_;
         RplExports exports;
         uint32_t references{};
         bool calling_entry{};
+        NWII_STATE_FIELDS(name, entry, exports, references, calling_entry)
     };
     std::map<uint32_t, CafeLibrary> cafe_libraries_;
     std::optional<HleAction> acquire_cafe_library(CPUContext& cpu);
@@ -442,6 +459,7 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     // thread sleep queues, locked cache, calendar time and thread control.
     struct SemaphoreState {
         std::vector<MutexWaiter> waiters;
+        NWII_STATE_FIELDS(waiters)
     };
     struct CondRelock {
         uint32_t mutex{};
@@ -451,10 +469,12 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     struct CondState {
         std::vector<MutexWaiter> waiters;
         std::map<uint32_t, CondRelock> relock;  // by waiting thread
+        NWII_STATE_FIELDS(waiters, relock)
     };
     struct SleepQueueState {
         std::vector<uint32_t> sleepers;
         std::vector<uint32_t> woken;
+        NWII_STATE_FIELDS(sleepers, woken)
     };
     void register_extra_handlers(CafeRuntime& runtime);
     // cafe_coreinit_mp.cpp: MP task queues (MPInitTaskQ, MPRunTasksFromTaskQ...).

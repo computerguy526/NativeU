@@ -29,8 +29,8 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
-                                  src/machine.cpp src/machine_host_threads.cpp
-                                  src/native_hooks.cpp
+                                  src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
+                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
@@ -38,7 +38,10 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
-                                  src/gpu_time_metal.cpp)
+                                  src/gpu_time_metal.cpp src/so_cpu.cpp src/latte_so_gather.cpp)
+# socpu: stream-out kernels on the CPU must round like the kernel text says, on
+# every host (Mac and Switch): no FMA contraction, no fast-math.
+set_source_files_properties(src/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_executable(dynamic_rpl_test tests/dynamic_rpl_test.cpp)
@@ -196,6 +199,12 @@ foreach(gmem_mode arena 1)
     set_tests_properties(memory_test_gmem_${gmem_mode} PROPERTIES ENVIRONMENT "NWIIU_GMEM_FAST=${gmem_mode}")
 endforeach()
 
+# yoshicheat: NWIIU_CHEATS code (CheatReg) and data ([cheats]) cheats.
+add_executable(cheats_test tests/cheats_test.cpp)
+target_link_libraries(cheats_test PRIVATE nwiiu_runtime)
+target_include_directories(cheats_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cheats_test COMMAND cheats_test)
+
 add_executable(patch_guard_test tests/patch_guard_test.cpp)
 target_link_libraries(patch_guard_test PRIVATE nwiiu_runtime)
 target_include_directories(patch_guard_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -308,9 +317,24 @@ add_executable(idle_census_test tests/idle_census_test.cpp)
 target_include_directories(idle_census_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME idle_census_test COMMAND idle_census_test)
 
+add_executable(special_state_test tests/special_state_test.cpp)
+target_include_directories(special_state_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME special_state_test COMMAND special_state_test)
+
+add_executable(draw_input_extra_test tests/draw_input_extra_test.cpp)
+target_include_directories(draw_input_extra_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME draw_input_extra_test COMMAND draw_input_extra_test)
+
+add_executable(gpu_written_test tests/gpu_written_test.cpp)
+target_include_directories(gpu_written_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME gpu_written_test COMMAND gpu_written_test)
+
 add_executable(idle_skip_test tests/idle_skip_test.cpp)
 target_include_directories(idle_skip_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME idle_skip_test COMMAND idle_skip_test)
+add_executable(frame_spike_test tests/frame_spike_test.cpp)
+target_include_directories(frame_spike_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME frame_spike_test COMMAND frame_spike_test)
 
 add_executable(swap_pacer_test tests/swap_pacer_test.cpp)
 target_link_libraries(swap_pacer_test PRIVATE nwiiu_runtime)
@@ -495,6 +519,12 @@ target_link_libraries(cafe_core_launch_test PRIVATE nwiiu_runtime)
 add_test(NAME cafe_core_launch_test COMMAND cafe_core_launch_test)
 set_tests_properties(cafe_core_launch_test PROPERTIES TIMEOUT 10
     ENVIRONMENT "NWIIU_HOST_THREADS=3")
+
+# nustate: save states (archive, file format, memory, FS re-open, park/resume).
+add_executable(savestate_test tests/savestate_test.cpp)
+target_link_libraries(savestate_test PRIVATE nwiiu_runtime)
+target_include_directories(savestate_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME savestate_test COMMAND savestate_test)
 
 add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
@@ -748,6 +778,10 @@ add_executable(lz_test tests/lz_test.cpp)
 target_link_libraries(lz_test PRIVATE nwiiu_runtime)
 target_include_directories(lz_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME lz_test COMMAND lz_test)
+add_executable(leaf_hooks_test tests/leaf_hooks_test.cpp)
+target_link_libraries(leaf_hooks_test PRIVATE nwiiu_runtime)
+target_include_directories(leaf_hooks_test PRIVATE ../nWiiUAnalyzer/tests tests)
+add_test(NAME leaf_hooks_test COMMAND leaf_hooks_test)
 
 add_executable(pm4_shader_test tests/pm4_shader_test.cpp)
 target_link_libraries(pm4_shader_test PRIVATE nwiiu_runtime)
@@ -945,6 +979,9 @@ add_test(NAME present_hold_test COMMAND present_hold_test)
 add_executable(load_block_test tests/load_block_test.cpp)
 target_include_directories(load_block_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME load_block_test COMMAND load_block_test)
+add_executable(compile_overlay_test tests/compile_overlay_test.cpp)
+target_include_directories(compile_overlay_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME compile_overlay_test COMMAND compile_overlay_test)
 add_executable(res_scale_test tests/res_scale_test.cpp)
 target_link_libraries(res_scale_test PRIVATE nwiiu_runtime)
 target_include_directories(res_scale_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -998,3 +1035,25 @@ add_executable(so_batch_test tests/so_batch_test.cpp)
 target_link_libraries(so_batch_test PRIVATE nwiiu_runtime)
 target_include_directories(so_batch_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME so_batch_test COMMAND so_batch_test)
+add_executable(so_cpu_test tests/so_cpu_test.cpp)
+target_link_libraries(so_cpu_test PRIVATE nwiiu_runtime)
+target_include_directories(so_cpu_test PRIVATE ../nWiiUAnalyzer/tests)
+set_source_files_properties(tests/so_cpu_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+add_test(NAME so_cpu_test COMMAND so_cpu_test)
+add_executable(so_spec_test tests/so_spec_test.cpp)
+target_link_libraries(so_spec_test PRIVATE nwiiu_runtime)
+target_include_directories(so_spec_test PRIVATE ../nWiiUAnalyzer/tests)
+set_source_files_properties(tests/so_spec_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+add_test(NAME so_spec_test COMMAND so_spec_test)
+add_executable(so_gpu_test tests/so_gpu_test.cpp)
+target_link_libraries(so_gpu_test PRIVATE nwiiu_runtime)
+target_include_directories(so_gpu_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME so_gpu_test COMMAND so_gpu_test)
+add_executable(so_guest_test tests/so_guest_test.cpp)
+target_link_libraries(so_guest_test PRIVATE nwiiu_runtime)
+target_include_directories(so_guest_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME so_guest_test COMMAND so_guest_test)
+add_executable(dd_fast_test tests/dd_fast_test.cpp)
+target_link_libraries(dd_fast_test PRIVATE nwiiu_runtime)
+target_include_directories(dd_fast_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME dd_fast_test COMMAND dd_fast_test)
