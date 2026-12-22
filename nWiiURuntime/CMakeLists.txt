@@ -32,7 +32,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
                                   src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
-                                  src/shader_cache.cpp src/zcache.cpp src/pipeline_list.cpp src/lz.cpp
+                                  src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp src/sharc.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
@@ -554,6 +554,12 @@ add_executable(native_movie_test tests/native_movie_test.cpp)
 target_link_libraries(native_movie_test PRIVATE nwiiu_runtime)
 target_include_directories(native_movie_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME native_movie_test COMMAND native_movie_test)
+add_executable(nxpak_test tests/nxpak_test.cpp)
+target_link_libraries(nxpak_test PRIVATE nwiiu_runtime)
+target_include_directories(nxpak_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME nxpak_test COMMAND nxpak_test)
+add_executable(nxpak tools/nxpak_tool.cpp)
+target_link_libraries(nxpak PRIVATE nwiiu_runtime)
 add_executable(zcache_test tests/zcache_test.cpp)
 target_link_libraries(zcache_test PRIVATE nwiiu_runtime)
 target_include_directories(zcache_test PRIVATE ../nWiiUAnalyzer/tests)

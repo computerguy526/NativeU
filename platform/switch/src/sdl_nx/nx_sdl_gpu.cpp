@@ -20,6 +20,7 @@
 #include "nx/submit_ring.h"
 #include "nx/tile_pick.h"
 #include "nx/uniform_bind.h"
+#include "runtime/nxpak.h"
 
 #include <SDL3/SDL.h>
 #include <deko3d.h>
@@ -544,6 +545,7 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
     d->dksh_dir = dir && dir[0] ? dir : "/switch/nxport-yoshi/dksh";
     mkdir("sdmc:/nxport/spv", 0777);
+    nwii::runtime::nxpak::init_for(d->dksh_dir);  // shaders.nxpak next to the DKSH folder (NWIIU_NX_PAK=0 disables)
     g_device = d;
     nwii::nx::log("nxgpu: deko3d SDL_GPU device up; DKSH dir %s", d->dksh_dir.c_str());
     return d;
@@ -807,38 +809,76 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     dkmap::hex16(hash, hex);
     const char* stage = kind == 0 ? "vert" : kind == 1 ? "frag" : "comp";
     const std::string path = d->dksh_dir + "/" + hex + "." + stage + ".dksh";
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) {
-        ++d->stats.shader_misses;
-        if (d->missing_dumped.insert(key).second) {
-            char spv[96];
-            std::snprintf(spv, sizeof spv, "sdmc:/nxport/spv/%s.%s.spv", hex, stage);
-            if (FILE* o = std::fopen(spv, "wb")) {
-                std::fwrite(code, 1, code_size, o);
-                std::fclose(o);
-            }
-            if (d->stats.shader_misses <= 20 || d->stats.shader_misses % 100 == 0)
-                nwii::nx::log("nxgpu: no DKSH %s (miss %llu), SPIR-V dumped", path.c_str(),
-                              static_cast<unsigned long long>(d->stats.shader_misses));
-        }
-        set_error("nx: no DKSH for %s.%s", hex, stage);
-        return nullptr;
+    // nxpak: shaders.nxpak next to the DKSH folder (nxpak.h). Raw entries are read by range straight into the deko3d
+    // code block; zstd entries are decoded into `file`. A missing pack / key falls back to the loose file below.
+    namespace pk = nwii::runtime::nxpak;
+    const pk::Reader* pak = pk::global();
+    const pk::Entry* pe = nullptr;
+    if (pak) {
+        const std::string k = pak->key_for(path);
+        if (!k.empty()) pe = pak->find(k);
+        if (!pe) pak->note_miss();
     }
-    std::vector<uint8_t> file;
-    std::fseek(f, 0, SEEK_END);
-    file.resize(size_t(std::ftell(f)));
-    std::fseek(f, 0, SEEK_SET);
-    const size_t got = std::fread(file.data(), 1, file.size(), f);
-    std::fclose(f);
+    std::vector<uint8_t> file;       // whole DKSH (loose / zstd) or just header+control (raw pack entry)
+    size_t total = 0;                // full DKSH size
+    bool raw_pack = false;
+    if (pe) {
+        raw_pack = pk::Reader::is_raw(*pe);
+        total = pe->raw_len;
+        if (raw_pack) {
+            uint32_t h[6] = {};
+            if (total < sizeof h || !pak->read_range(*pe, 0, sizeof h, reinterpret_cast<uint8_t*>(h)) ||
+                h[2] > total) {
+                set_error("nx: bad packed DKSH %s", path.c_str());
+                return nullptr;
+            }
+            file.resize(h[2]);  // control section
+            if (!pak->read_range(*pe, 0, file.size(), file.data())) {
+                set_error("nx: short packed DKSH %s", path.c_str());
+                return nullptr;
+            }
+        } else if (!pak->read(*pe, file)) {
+            set_error("nx: damaged packed DKSH %s", path.c_str());
+            return nullptr;
+        }
+    } else {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) {
+            ++d->stats.shader_misses;
+            if (d->missing_dumped.insert(key).second) {
+                char spv[96];
+                std::snprintf(spv, sizeof spv, "sdmc:/nxport/spv/%s.%s.spv", hex, stage);
+                if (FILE* o = std::fopen(spv, "wb")) {
+                    std::fwrite(code, 1, code_size, o);
+                    std::fclose(o);
+                }
+                if (d->stats.shader_misses <= 20 || d->stats.shader_misses % 100 == 0)
+                    nwii::nx::log("nxgpu: no DKSH %s (miss %llu), SPIR-V dumped", path.c_str(),
+                                  static_cast<unsigned long long>(d->stats.shader_misses));
+            }
+            set_error("nx: no DKSH for %s.%s", hex, stage);
+            return nullptr;
+        }
+        std::fseek(f, 0, SEEK_END);
+        file.resize(size_t(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        const size_t got = std::fread(file.data(), 1, file.size(), f);
+        std::fclose(f);
+        if (got != file.size()) {
+            set_error("nx: short DKSH %s", path.c_str());
+            return nullptr;
+        }
+        total = file.size();
+    }
     struct DkshHeader {
         uint32_t magic, header_sz, control_sz, code_sz, programs_off, num_programs;
     } hdr{};
-    if (got != file.size() || file.size() < sizeof hdr) {
+    if (file.size() < sizeof hdr) {
         set_error("nx: short DKSH %s", path.c_str());
         return nullptr;
     }
     std::memcpy(&hdr, file.data(), sizeof hdr);
-    if (hdr.control_sz + uint64_t(hdr.code_sz) > file.size()) {
+    if (hdr.control_sz + uint64_t(hdr.code_sz) > total) {
         set_error("nx: bad DKSH %s", path.c_str());
         return nullptr;
     }
@@ -851,7 +891,17 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
         set_error("nx: out of code memory");
         return nullptr;
     }
-    std::memcpy(s->code.cpu(), file.data() + hdr.control_sz, hdr.code_sz);
+    if (raw_pack) {
+        // no extra copy, no decode: the code section goes from the pack file into the GPU-visible block
+        if (!pak->read_range(*pe, hdr.control_sz, hdr.code_sz, static_cast<uint8_t*>(s->code.cpu()))) {
+            d->code.release(s->code);
+            delete s;
+            set_error("nx: short packed DKSH code %s", path.c_str());
+            return nullptr;
+        }
+    } else {
+        std::memcpy(s->code.cpu(), file.data() + hdr.control_sz, hdr.code_sz);
+    }
     DkShaderMaker maker;
     dkShaderMakerDefaults(&maker, s->code.block->mem, uint32_t(s->code.offset));
     maker.control = file.data();

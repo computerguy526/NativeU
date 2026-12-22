@@ -2,6 +2,7 @@
 #include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
 #include "runtime/zcache.h"
+#include "runtime/nxpak.h"
 #include "runtime/pipeline_list.h"
 
 #include "runtime/compile_progress.h"
@@ -1062,7 +1063,14 @@ void ShaderDiskCache::record_hit(const char* sub, const ShaderKey& key, const ch
 }
 
 ShaderDiskCache::ShaderDiskCache(std::filesystem::path dir)
-    : dir_(std::move(dir)) {}
+    : dir_(std::move(dir)) {
+    nxpak::init_for(dir_);
+}
+
+// A shipped entry in shaders.nxpak counts as present (nxpak.h); otherwise the loose file.
+static bool entry_exists(const std::filesystem::path& file) {
+    return nxpak::has_path(file) || std::filesystem::exists(file);
+}
 
 // Entry files may be NWZ1 containers (zcache.h); reads decode both forms, writes
 // compress when NWIIU_SHADER_CACHE_ZSTD=1. An undecodable container reads as a
@@ -1086,7 +1094,7 @@ ShaderDiskCache::Load ShaderDiskCache::load(const ShaderKey& key,
     const auto file = path("tr", key, ".nwtr");
     std::vector<uint8_t> bytes;
     Load result = Load::miss;
-    if (std::filesystem::exists(file)) {
+    if (entry_exists(file)) {
         std::span<const uint8_t> payload;
         if (read_entry(file, bytes) && unwrap(kTrMagic, key, bytes, payload) &&
             deserialize_translation(payload, out)) {
@@ -1122,7 +1130,7 @@ ShaderDiskCache::Load ShaderDiskCache::load_stage(const ShaderKey& key,
     const auto file = path("st", key, ".nwst");
     std::vector<uint8_t> bytes;
     Load result = Load::miss;
-    if (std::filesystem::exists(file)) {
+    if (entry_exists(file)) {
         std::span<const uint8_t> payload;
         if (read_entry(file, bytes) && unwrap(kStMagic, key, bytes, payload) &&
             deserialize_stage(payload, out)) {
@@ -1152,11 +1160,11 @@ bool ShaderDiskCache::store_stage(const ShaderKey& key, const LatteStage& s) {
 }
 
 bool ShaderDiskCache::has_translation(const ShaderKey& key) const {
-    return std::filesystem::exists(path("tr", key, ".nwtr"));
+    return entry_exists(path("tr", key, ".nwtr"));
 }
 
 bool ShaderDiskCache::has_stage(const ShaderKey& key) const {
-    return std::filesystem::exists(path("st", key, ".nwst"));
+    return entry_exists(path("st", key, ".nwst"));
 }
 
 CacheStats ShaderDiskCache::stage_stats() const {
@@ -1165,7 +1173,7 @@ CacheStats ShaderDiskCache::stage_stats() const {
 }
 
 bool ShaderDiskCache::has_source(const ShaderKey& key) const {
-    return std::filesystem::exists(path("src", key, ".nwsrc"));
+    return entry_exists(path("src", key, ".nwsrc"));
 }
 
 bool ShaderDiskCache::store_source(const ShaderKey& key, const ShaderSource& s) {
@@ -1179,7 +1187,7 @@ bool ShaderDiskCache::store_source(const ShaderKey& key, const ShaderSource& s) 
 }
 
 bool ShaderDiskCache::has_source_cube(const ShaderKey& key) const {
-    return std::filesystem::exists(path("src", key, ".nwcm"));
+    return entry_exists(path("src", key, ".nwcm"));
 }
 
 bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {

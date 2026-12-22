@@ -1,5 +1,6 @@
 #include "runtime/thread_role.h"
 #include "runtime/zcache.h"
+#include "runtime/nxpak.h"
 
 #include <zdict.h>
 #include <zstd.h>
@@ -227,7 +228,8 @@ bool write_atomic(const std::filesystem::path& p, const std::vector<uint8_t>& by
 bool read_entry(const std::filesystem::path& cache_dir, const std::filesystem::path& file,
                 std::vector<uint8_t>& out) {
     std::vector<uint8_t> bytes;
-    if (!read_all(file, bytes)) return false;
+    // nxpak (shaders.nxpak next to the cache dir): shipped read-only set first, loose files are the fallback.
+    if (!nxpak::read_path(file, bytes) && !read_all(file, bytes)) return false;
     if (!is_packed(bytes)) {
         out = std::move(bytes);
         return true;
