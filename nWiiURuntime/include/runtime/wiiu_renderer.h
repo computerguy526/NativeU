@@ -7969,7 +7969,7 @@ private:
                              state.vertex_shader_address, why);
         };
         const uint64_t so_t0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;  // socpu: whole-job cost
-        if (so.inline_done && so.draw_mask != 0) {
+        if (current_live_ != nullptr && current_live_->so_inline && so.draw_mask != 0) {
             // yarn2 NWIIU_SO_INLINE: the guest thread wrote the records at the
             // draw call; here, in program order, only the caches learn of it.
             if (hoisting) return false;
@@ -11083,7 +11083,7 @@ private:
             return;
         }
         if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
-        if (state.stream_out.inline_done) return;  // yarn2: records already in memory, copy them by value
+        if (so_in_now_) return;  // yarn2 SO_INLINE: records already in memory, copy them by value
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((state.stream_out.draw_mask & (1u << b)) != 0 && state.stream_out.draw_bytes[b] != 0)
                 so_written_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b],
@@ -11635,7 +11635,9 @@ private:
         bool cube_valid{};
         std::vector<rthread::SnapRange> shadow;
         std::vector<uint8_t> shadow_kind;
-        // yarn2 NWIIU_SO_INLINE=2: guest-thread records of this stream-out draw
+        // yarn2 NWIIU_SO_INLINE: the guest thread already wrote this stream-out
+        // draw's records (=1), or its records to compare with (=2, so_check)
+        bool so_inline{};
         std::shared_ptr<std::vector<uint32_t>> so_check;
     };
 
@@ -11766,7 +11768,7 @@ private:
             return;
         }
         if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
-        if (state.stream_out.inline_done) return;  // yarn2: nothing pending
+        if (so_in_now_) return;  // yarn2 SO_INLINE: nothing pending
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((state.stream_out.draw_mask & (1u << b)) == 0 || state.stream_out.draw_bytes[b] == 0) continue;
             so_targets_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b], ticket,
@@ -11850,7 +11852,7 @@ private:
     // A stream-out draw whose kernel has a CPU program runs here, at the GX2
     // draw call, on guest memory as it is now: exactly the bytes the queued
     // draw's by-value copies would carry. The records are in memory when the
-    // call returns; the queued copy is marked inline_done, its targets are not
+    // call returns; the queued command is marked so_inline, its targets are not
     // "GPU-written" (later draws copy the records by value at queue time) and
     // the render thread only invalidates its stream cache, in order.
     // Stays on the render thread (as before): no by-value copies
@@ -11868,6 +11870,7 @@ private:
         bool ok{};
     };
     int so_in_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_INLINE"))};
+    bool so_in_now_{};  // live_record of an inlined stream-out draw in progress
     std::unordered_map<uint64_t, SoInlineKernel> so_in_kernels_;
     struct SoInMemo { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
     std::map<std::pair<uint32_t, uint32_t>, SoInMemo> so_in_memo_;
@@ -11900,7 +11903,7 @@ private:
                      static_cast<unsigned long long>(t.ops_generic), so_in_kernels_.size(), so_in_render_.size());
         so_in_stats_ = {};
     }
-    // true = the records are in guest memory (queue the draw inline_done).
+    // true = the records are in guest memory (the queued command is marked so_inline).
     bool so_inline_job(const Gx2State& state, std::shared_ptr<std::vector<uint32_t>>& check) {
         const auto& so = state.stream_out;
         auto& memory = image_.memory;
@@ -12114,9 +12117,10 @@ private:
         command.surface = false;
         command.event = event;
         command.state = state;
-        command.state.stream_out.inline_done = so_inline;
+        command.so_inline = so_inline;
         command.so_check = std::move(so_check);
-        const Gx2State& qstate = command.state;  // = state, plus the inline flag
+        so_in_now_ = so_inline;
+        struct InlineNow { bool& b; ~InlineNow() { b = false; } } inline_now{so_in_now_};
         command.recheck = false;
         command.invalidates.clear();
         command.audio.clear();
@@ -12128,20 +12132,20 @@ private:
         command.shadow_kind.clear();
         if (live_snap_ && event != Gx2Event::swap_scan_buffers) {
             if (snap_clock_off_) {
-                live_snap_capture(command, event, qstate);
+                live_snap_capture(command, event, state);
             } else
 #if defined(__APPLE__)
             // Snapshot diagnostics only. Keep ticks on the producer and convert
             // once on swap. Never mix them with wait or presentation clocks.
             if (live_snap_ticks_) {
                 const auto start = mach_absolute_time();
-                live_snap_capture(command, event, qstate);
+                live_snap_capture(command, event, state);
                 snap_elapsed_ticks_ += mach_absolute_time() - start;
             } else
 #endif
             {
                 const auto start = std::chrono::steady_clock::now();
-                live_snap_capture(command, event, qstate);
+                live_snap_capture(command, event, state);
                 snap_batch_.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - start).count();
             }
@@ -12167,7 +12171,7 @@ private:
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();
-        if (so_watch_on_) so_guest_note(event, qstate, ticket);  // sogpu
+        if (so_watch_on_) so_guest_note(event, state, ticket);  // sogpu
         if (timeline::enabled() && ((ticket & 127) == 0 || event == Gx2Event::swap_scan_buffers)) {
             const bool swap = event == Gx2Event::swap_scan_buffers;
             timeline::log(swap ? "publish" : "produce", {state.swap_count + !swap, ticket});
@@ -12611,6 +12615,8 @@ private:
                                  (kind_async && key != 0 && live_predictor_.predict_handled(key));
         LiveCommand& command = live_ring_->begin();
         command.surface = true;
+        command.so_inline = false;  // yarn2
+        command.so_check.reset();
         command.surface_async = queue_async;
         command.surface_key = key;
         command.descriptors = descriptors;

@@ -43,9 +43,6 @@ struct Gx2StreamOutState {
     std::array<uint32_t, kGx2StreamOutBuffers> draw_stride{};  // bytes per vertex
     std::array<uint32_t, kGx2StreamOutBuffers> draw_address{};
     std::array<uint32_t, kGx2StreamOutBuffers> draw_bytes{};   // bounded by size
-    // yarn2 NWIIU_SO_INLINE: set only on the queued copy of a draw whose records the
-    // guest thread already wrote (the render thread then only invalidates its caches).
-    bool inline_done{};
     bool operator==(const Gx2StreamOutState&) const = default;
 };
 
