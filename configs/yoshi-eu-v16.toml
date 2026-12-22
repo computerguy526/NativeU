@@ -68,6 +68,14 @@ lean_guard       = true
 # The generic rendering gates validated on the other titles (Wind Waker HD set,
 # configs/wwhd-eu-v0.toml), no title-specific rows yet.
 [env_profile.yoshi]
+# map60 2026-12-22: the title screen and world map ask for 30 fps (mode switch 0x02B38D54: r3=1 ->
+# setFrameMode(1) = GX2SetSwapInterval(2) + game step 60/30); levels use mode 0 (60). Same site and
+# word as Cemu's community "60fpsMap" pack (USA v32 0x02B38D7C `b .+0x20`; EUR v16 has the identical
+# code at the same address): blt -> b, so every request takes the mode-0 path (60 fps, step 1.0,
+# the 60-fps timer constants). The game scales its own per-frame step from the mode, so speed stays
+# right. Only a definition: installed with NWIIU_MAP60=1 (runtime/code_patch.h), and only when the
+# word at the address is the expected blt (other versions install nothing).
+NWIIU_CODE_PATCH_MAP60 = "02B38D7C:41800020>48000020"
 NWIIU_IDLE_SKIP = "1"
 # yoshistall 2026-12-21: with the wall-clock tie IDLE_SKIP slept the host until the next 8-16 ms
 # poller (NFP tagDetect / ErrorViewer) while game threads were still runnable: ~80 ms per frame in
