@@ -1,0 +1,348 @@
+// multicore (2026-12-22): NWIIU_GUEST_CORES. Pure parsing / core-map checks, a host-thread lwarx/stwcx. stress, and
+// synthetic guest programs on all three Cafe cores that use the real coreinit mutex / message queue / event handlers.
+// Run as `guest_cores_test <mode>` with mode 1 (cooperative), 2 or 3 (parallel host threads): every program must
+// give the exact same counts in each mode; the parallel modes must also have used more than one host thread.
+#undef NDEBUG
+#include "runtime/cafe_abi.h"
+#include "runtime/guest_cores.h"
+#include "runtime/machine.h"
+#include "runtime/ppc_semantics.h"
+#include "test_support.h"
+
+#include <array>
+#include <atomic>
+#include <memory>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+using nwii::runtime::CPUContext;
+using nwii::runtime::ExecutionImage;
+using nwii::runtime::GuestMemory;
+using nwii::runtime::HleAction;
+using nwii::runtime::ImportTarget;
+using nwii::runtime::Machine;
+using nwii::runtime::StopCategory;
+namespace abi = nwii::runtime::abi;
+namespace gc = nwii::runtime::guestcores;
+
+// ---- pure parts ----
+void test_parse() {
+    test::require(gc::host_threads_from(nullptr, nullptr) == 0, "default: cooperative");
+    test::require(gc::host_threads_from("1", nullptr) == 0, "GUEST_CORES=1: cooperative");
+    test::require(gc::host_threads_from("0", nullptr) == 0, "GUEST_CORES=0: cooperative");
+    test::require(gc::host_threads_from("2", nullptr) == 2, "GUEST_CORES=2");
+    test::require(gc::host_threads_from("3", nullptr) == 3, "GUEST_CORES=3");
+    test::require(gc::host_threads_from("8", nullptr) == 3, "more than 3 -> 3");
+    test::require(gc::host_threads_from("3", "0") == 3, "GUEST_CORES wins over a profile's HOST_THREADS=0");
+    test::require(gc::host_threads_from("1", "3") == 0, "GUEST_CORES=1 wins over HOST_THREADS=3");
+    test::require(gc::host_threads_from(nullptr, "1") == 3, "legacy HOST_THREADS=1 -> 3");
+    test::require(gc::host_threads_from(nullptr, "2") == 2, "legacy HOST_THREADS=2");
+    test::require(gc::host_threads_from(nullptr, "0") == 0, "legacy HOST_THREADS=0");
+    test::require(gc::host_threads_from("x", "2") == 2, "malformed GUEST_CORES falls back to the legacy word");
+    test::require(gc::host_threads_from("", nullptr) == 0, "empty GUEST_CORES: default");
+    test::require(gc::from_guest_cores_word("3") && !gc::from_guest_cores_word(nullptr) &&
+                      !gc::from_guest_cores_word("x"),
+                  "render-thread rule follows the new word only");
+}
+
+void test_core_map() {
+    // default: Cafe core 1 (main) -> guest core, 0 and 2 -> worker core
+    test::require(gc::host_core_for(1, nullptr, 0, 2, 2) == 0 && gc::host_core_for(0, nullptr, 0, 2, 2) == 2 &&
+                      gc::host_core_for(2, "", 0, 2, 2) == 2,
+                  "default map keeps the render core free");
+    test::require(gc::host_core_for(0, "0,1,2", 0, 2, 2) == 0 && gc::host_core_for(1, "0,1,2", 0, 2, 2) == 1 &&
+                      gc::host_core_for(2, "0,1,2", 0, 2, 2) == 2,
+                  "explicit core n -> core n");
+    test::require(gc::host_core_for(1, "2,0,1", 0, 2, 2) == 0, "explicit permutation");
+    for (const char* bad : {"0,1", "0,1,2,", "0,1,3", "a,b,c", "0;1;2", "0,1,2x"})
+        test::require(gc::host_core_for(0, bad, 0, 2, 2) == -1, std::string("malformed map refused: ") + bad);
+    test::require(gc::host_core_for(3, nullptr, 0, 2, 2) == -1, "Cafe core > 2 refused");
+}
+
+// ---- lwarx / stwcx. from several host threads: every increment lands exactly once ----
+void test_reservation_stress() {
+    constexpr uint32_t kWord = 0x02001000;
+    constexpr uint32_t kPerThread = 200000;
+    GuestMemory memory;
+    memory.map(0x02000000, 0x2000, {true, true, false});
+    memory.write32(kWord, 0, 0);
+    std::atomic<uint64_t> retries{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 3; ++t) {
+        threads.emplace_back([&] {
+            CPUContext cpu;
+            cpu.gpr[3] = kWord;
+            uint64_t local_retries = 0;
+            while (!go.load(std::memory_order_acquire)) {}
+            for (uint32_t i = 0; i < kPerThread; ++i) {
+                for (;;) {
+                    nwii::runtime::ppc::lwarx(cpu, memory, 4, 0, 3);
+                    cpu.gpr[5] = cpu.gpr[4] + 1;
+                    nwii::runtime::ppc::stwcx(cpu, memory, 5, 0, 3);
+                    if ((cpu.cr[0] & 2) != 0) break;
+                    ++local_retries;
+                }
+            }
+            retries += local_retries;
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads) t.join();
+    test::require(memory.read32(kWord, 0) == 3 * kPerThread, "3 host threads x lwarx/stwcx. increments are exact");
+    std::printf("reservation stress: %u increments, %llu stwcx. retries\n", 3 * kPerThread,
+                static_cast<unsigned long long>(retries.load()));
+}
+
+// ---- synthetic guest programs on three Cafe cores ----
+constexpr uint32_t kProg = 0x02000000;     // per-core programs at kProg + core * 0x100
+constexpr uint32_t kImports = 0x02100000;  // unmapped import stubs (within bl range)
+constexpr uint32_t kLock = kImports + 0x00, kUnlock = kImports + 0x04, kDone = kImports + 0x08;
+constexpr uint32_t kSend = kImports + 0x0C, kRecv = kImports + 0x10, kWait = kImports + 0x14,
+                   kSignal = kImports + 0x18;
+constexpr uint32_t kData = 0x10000000;
+constexpr uint32_t kMutex = kData + 0x000, kCounter = kData + 0x100, kQueue = kData + 0x200,
+                   kQueueBuf = kData + 0x300, kMsgOut = kData + 0x400, kMsgIn = kData + 0x480,
+                   kEventA = kData + 0x500, kEventB = kData + 0x540, kBlock = kData + 0x800;
+
+constexpr uint32_t d_form(uint32_t op, uint32_t rt, uint32_t ra, int32_t d) {
+    return op << 26 | rt << 21 | ra << 16 | (static_cast<uint32_t>(d) & 0xFFFF);
+}
+constexpr uint32_t lwz(uint32_t rt, int32_t d, uint32_t ra) { return d_form(32, rt, ra, d); }
+constexpr uint32_t stw(uint32_t rs, int32_t d, uint32_t ra) { return d_form(36, rs, ra, d); }
+constexpr uint32_t addi(uint32_t rt, uint32_t ra, int32_t v) { return d_form(14, rt, ra, v); }
+constexpr uint32_t addic_dot(uint32_t rt, uint32_t ra, int32_t v) { return d_form(13, rt, ra, v); }
+constexpr uint32_t mr(uint32_t ra, uint32_t rs) { return 31u << 26 | rs << 21 | ra << 16 | rs << 11 | 444u << 1; }
+constexpr uint32_t add(uint32_t rt, uint32_t ra, uint32_t rb) {
+    return 31u << 26 | rt << 21 | ra << 16 | rb << 11 | 266u << 1;
+}
+
+struct Asm {
+    uint32_t base;
+    std::vector<uint32_t> words;
+    uint32_t here() const { return base + static_cast<uint32_t>(words.size()) * 4; }
+    void op(uint32_t w) { words.push_back(w); }
+    void bl(uint32_t to) { op(18u << 26 | ((to - here()) & 0x03FFFFFC) | 1); }
+    void b(uint32_t to) { op(18u << 26 | ((to - here()) & 0x03FFFFFC)); }
+    void bne(uint32_t to) { op(16u << 26 | 4u << 21 | 2u << 16 | ((to - here()) & 0xFFFC)); }
+    void map(ExecutionImage& image) const {
+        std::vector<uint8_t> bytes;
+        for (uint32_t w : words)
+            for (int s = 24; s >= 0; s -= 8) bytes.push_back(static_cast<uint8_t>(w >> s));
+        bytes.resize(0x100, 0);
+        image.memory.map(base, 0x100, {true, false, true}, bytes);
+    }
+};
+
+ExecutionImage make_image() {
+    ExecutionImage image;
+    image.stack_base = 0x4FF00000;
+    image.stack_top = 0x50000000;
+    image.memory.map(kData, 0x10000, {true, true, false});
+    image.imports.emplace(kLock, ImportTarget{"coreinit", "OSLockMutex"});
+    image.imports.emplace(kUnlock, ImportTarget{"coreinit", "OSUnlockMutex"});
+    image.imports.emplace(kSend, ImportTarget{"coreinit", "OSSendMessage"});
+    image.imports.emplace(kRecv, ImportTarget{"coreinit", "OSReceiveMessage"});
+    image.imports.emplace(kWait, ImportTarget{"coreinit", "OSWaitEvent"});
+    image.imports.emplace(kSignal, ImportTarget{"coreinit", "OSSignalEvent"});
+    image.imports.emplace(kDone, ImportTarget{"test", "Done"});
+    return image;
+}
+
+constexpr uint32_t kThreadOfCore[3] = {abi::kDefaultThreadCore0, 0 /* main */, abi::kDefaultThreadCore2};
+
+// Sets up a machine whose three default threads (core 0, main on core 1, core 2) start at their program; "Done"
+// parks the calling thread for good, so the run ends with a scheduler deadlock stop once all three finished.
+struct Rig {
+    ExecutionImage image = make_image();
+    std::unique_ptr<Machine> machine;
+    std::mutex m;
+    std::set<std::thread::id> host_ids;  // host threads that ran guest HLE calls
+    std::atomic<uint32_t> done{0};
+
+    void start(const std::array<Asm, 3>& programs, const std::array<std::array<uint32_t, 32>, 3>& regs) {
+        for (const auto& p : programs) p.map(image);
+        machine = std::make_unique<Machine>(image);
+        machine->executor().register_hle(kDone, [this](CPUContext&, GuestMemory&) {
+            note();
+            machine->block_current(kBlock + 4 * done.fetch_add(1));
+            return HleAction::reschedule;
+        });
+        for (uint32_t core = 0; core < 3; ++core) {
+            const uint32_t thread = core == 1 ? machine->main_thread_address() : kThreadOfCore[core];
+            auto& cpu = machine->context(thread);
+            cpu.pc = programs[core].base;
+            for (uint32_t r = 3; r < 32; ++r)
+                if (regs[core][r] != 0) cpu.gpr[r] = regs[core][r];
+            machine->set_thread_affinity(thread, static_cast<uint8_t>(1u << core));
+            if (core != 1) machine->resume_thread(thread);
+        }
+    }
+    void note() {
+        std::lock_guard<std::mutex> lock(m);
+        host_ids.insert(std::this_thread::get_id());
+    }
+    void run(const char* what) {
+        const auto stop = machine->run(400'000'000, 64);
+        test::require(stop.category == StopCategory::deadlock && done.load() == 3,
+                      std::string(what) + ": all three cores finish (stop: " + stop.reason + ")");
+    }
+};
+
+uint32_t g_mode = 1;
+
+void check_hosts(Rig& rig, const char* what) {
+    const size_t n = rig.host_ids.size();
+    std::printf("%s: %zu host thread(s) ran the guest\n", what, n);
+    if (g_mode == 1) test::require(n == 1, std::string(what) + ": cooperative mode uses one host thread");
+    else test::require(n >= 2, std::string(what) + ": parallel mode spreads the cores over host threads");
+}
+
+// Mutex: each core does N locked read-modify-writes of one counter (non-atomic lwz/addi/stw inside the lock).
+void test_mutex_counter() {
+    constexpr uint32_t kIters = 4000;
+    Rig rig;
+    std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
+    std::array<std::array<uint32_t, 32>, 3> regs{};
+    for (uint32_t c = 0; c < 3; ++c) {
+        auto& a = progs[c];
+        const uint32_t loop = a.here();
+        a.op(mr(3, 30));
+        a.bl(kLock);
+        a.op(lwz(5, 0, 29));
+        a.op(addi(5, 5, 1));
+        a.op(stw(5, 0, 29));
+        a.op(mr(3, 30));
+        a.bl(kUnlock);
+        a.op(addic_dot(31, 31, -1));
+        a.bne(loop);
+        a.b(kDone);
+        regs[c][29] = kCounter;
+        regs[c][30] = kMutex;
+        regs[c][31] = kIters;
+    }
+    rig.start(progs, regs);
+    rig.machine->coreinit().init_mutex(kMutex, 0);
+    rig.image.memory.write32(kCounter, 0, 0);
+    // count host threads inside the lock handler too
+    rig.run("mutex");
+    test::require(rig.image.memory.read32(kCounter, 0) == 3 * kIters, "mutex: 3 cores x N locked increments exact");
+    check_hosts(rig, "mutex");
+}
+
+// Message queue: core 0 sends N..1 (blocking, 4-slot queue), core 2 receives and sums, core 1 also sends N..1.
+void test_message_queue() {
+    constexpr uint32_t kIters = 3000;
+    Rig rig;
+    std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
+    std::array<std::array<uint32_t, 32>, 3> regs{};
+    for (uint32_t c : {0u, 1u}) {  // producers
+        auto& a = progs[c];
+        const uint32_t loop = a.here();
+        a.op(stw(31, 0, 28));   // message word 0 = counter
+        a.op(mr(3, 30));
+        a.op(mr(4, 28));
+        a.op(addi(5, 0, 1));    // OS_MESSAGE_FLAGS_BLOCKING
+        a.bl(kSend);
+        a.op(addic_dot(31, 31, -1));
+        a.bne(loop);
+        a.b(kDone);
+        regs[c][28] = kMsgOut + c * 0x20;
+        regs[c][30] = kQueue;
+        regs[c][31] = kIters;
+    }
+    {
+        auto& a = progs[2];  // consumer: 2N messages
+        const uint32_t loop = a.here();
+        a.op(mr(3, 30));
+        a.op(mr(4, 28));
+        a.op(addi(5, 0, 1));
+        a.bl(kRecv);
+        a.op(lwz(6, 0, 28));
+        a.op(add(27, 27, 6));
+        a.op(stw(27, 0, 29));
+        a.op(addic_dot(31, 31, -1));
+        a.bne(loop);
+        a.b(kDone);
+        regs[2][28] = kMsgIn;
+        regs[2][29] = kCounter;
+        regs[2][30] = kQueue;
+        regs[2][31] = 2 * kIters;
+    }
+    rig.start(progs, regs);
+    rig.machine->coreinit().init_message_queue(kQueue, kQueueBuf, 4, 0, 0);
+    rig.image.memory.write32(kCounter, 0, 0);
+    rig.run("message queue");
+    const uint32_t expect = 2 * (kIters * (kIters + 1) / 2);
+    test::require(rig.image.memory.read32(kCounter, 0) == expect, "message queue: every message received once");
+    check_hosts(rig, "message queue");
+}
+
+// Events: core 0 waits A / counts / signals B; core 2 signals A / waits B (auto-reset ping-pong); core 1 idles.
+void test_event_ping_pong() {
+    constexpr uint32_t kIters = 3000;
+    Rig rig;
+    std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
+    std::array<std::array<uint32_t, 32>, 3> regs{};
+    {
+        auto& a = progs[0];
+        const uint32_t loop = a.here();
+        a.op(mr(3, 26));
+        a.bl(kWait);
+        a.op(lwz(5, 0, 29));
+        a.op(addi(5, 5, 1));
+        a.op(stw(5, 0, 29));
+        a.op(mr(3, 27));
+        a.bl(kSignal);
+        a.op(addic_dot(31, 31, -1));
+        a.bne(loop);
+        a.b(kDone);
+    }
+    progs[1].b(kDone);
+    {
+        auto& a = progs[2];
+        const uint32_t loop = a.here();
+        a.op(mr(3, 26));
+        a.bl(kSignal);
+        a.op(mr(3, 27));
+        a.bl(kWait);
+        a.op(addic_dot(31, 31, -1));
+        a.bne(loop);
+        a.b(kDone);
+    }
+    for (uint32_t c : {0u, 2u}) {
+        regs[c][26] = kEventA;
+        regs[c][27] = kEventB;
+        regs[c][29] = kCounter;
+        regs[c][31] = kIters;
+    }
+    rig.start(progs, regs);
+    rig.machine->coreinit().init_event(kEventA, 0, 1, 0);  // auto-reset
+    rig.machine->coreinit().init_event(kEventB, 0, 1, 0);
+    rig.image.memory.write32(kCounter, 0, 0);
+    rig.run("event");
+    test::require(rig.image.memory.read32(kCounter, 0) == kIters, "event ping-pong: N strict alternations");
+    check_hosts(rig, "event");
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    g_mode = argc >= 2 ? static_cast<uint32_t>(std::atoi(argv[1])) : 1;
+    setenv("NWIIU_GUEST_CORES", std::to_string(g_mode).c_str(), 1);
+    unsetenv("NWIIU_HOST_THREADS");
+    test_parse();
+    test_core_map();
+    test_reservation_stress();
+    test_mutex_counter();
+    test_message_queue();
+    test_event_ping_pong();
+    std::printf("guest_cores_test mode %u: ok\n", g_mode);
+    return 0;
+}

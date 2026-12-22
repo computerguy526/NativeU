@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/guest_cores.h"
 #include "runtime/thread_role.h"
 #include "runtime/pad_script.h"
 #include "runtime/savestate.h"
@@ -288,10 +289,12 @@ public:
         if (const auto mode = rthread::parse_mode(
                 NWII_CACHED_GETENV("NWIIU_RENDER_THREAD"));
             mode != rthread::Mode::off) {
-            const char* host = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
+            // multicore: the parallel scheduler from NWIIU_GUEST_CORES=2|3 keeps the live render thread (GX2
+            // handlers run under the HLE gate, so the ring still has one producer at a time); the legacy
+            // NWIIU_HOST_THREADS word keeps its old rule.
             if (async_) {
                 std::fprintf(stderr, "RENDER-THREAD ignored: NWIIU_ASYNC_RENDER is set\n");
-            } else if (host != nullptr && std::atoi(host) != 0) {
+            } else if (!guestcores::render_thread_allowed()) {
                 std::fprintf(stderr, "RENDER-THREAD ignored: needs NWIIU_HOST_THREADS=0\n");
             } else {
                 async_ = true;

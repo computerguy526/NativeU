@@ -1,6 +1,7 @@
 #include "runtime/savestate.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/guest_cores.h"
 #include "runtime/cafe_turn_budget.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/frame_cost.h"
@@ -63,13 +64,14 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     current_ = nullptr;
     slice_start_instruction_count_ = 0;
     current_core_ = 0;
-    if (const char* host_threads = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
-        host_threads != nullptr) {
-        // 1 = on with one host thread per Cafe core (3); 2/3 = that many host
-        // threads sharing the 3 cores; 0/unset = cooperative (reference).
-        const unsigned long value = std::strtoul(host_threads, nullptr, 10);
-        host_thread_count_ =
-            value == 0 ? 0 : (value == 1 || value > 3 ? 3 : static_cast<uint32_t>(value));
+    // multicore: NWIIU_GUEST_CORES=1 (default, cooperative reference) | 2 | 3 host threads for the Cafe cores;
+    // the legacy NWIIU_HOST_THREADS (1 = 3 threads, 2/3, 0) only when GUEST_CORES is unset (guest_cores.h).
+    host_thread_count_ = guestcores::host_threads_from(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"),
+                                                       NWII_CACHED_GETENV("NWIIU_HOST_THREADS"));
+    if (guestcores::from_guest_cores_word(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"))) {
+        // The serial-only fast paths in the shard headers (integer regions, counted copies) read the legacy word
+        // on their first use, which is after this point: give them the same answer (overrides a profile's =0).
+        setenv("NWIIU_HOST_THREADS", std::to_string(host_thread_count_).c_str(), 1);
     }
     // NWIIU_STARVE_GUARD_MS=<ms> (default off): see select_ready. Read per
     // Machine (not cached) so tests can construct machines with and without.
