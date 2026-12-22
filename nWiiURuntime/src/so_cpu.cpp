@@ -27,8 +27,27 @@ inline uint32_t op_mul0(uint32_t a, uint32_t b) {
 inline uint32_t op_neg(uint32_t a) { return a ^ 0x80000000u; }
 inline uint32_t op_abs(uint32_t a) { return a & 0x7FFFFFFFu; }
 
-uint32_t eval(Op op, uint32_t a, uint32_t b) {
+inline uint32_t op_cnd(Op op, uint32_t a, uint32_t b, uint32_t c) {
+    const float x = f32(a);
+    const int32_t i = static_cast<int32_t>(a);
     switch (op) {
+    case Op::CndE: return x == 0.0f ? b : c;
+    case Op::CndGt: return x > 0.0f ? b : c;
+    case Op::CndGe: return x >= 0.0f ? b : c;
+    case Op::CndEi: return i == 0 ? b : c;
+    case Op::CndGti: return i > 0 ? b : c;
+    default: return i >= 0 ? b : c;
+    }
+}
+inline bool is_cnd(Op op) { return op >= Op::CndE && op <= Op::CndGei; }
+
+uint32_t eval(Op op, uint32_t a, uint32_t b, uint32_t c = 0) {
+    if (is_cnd(op)) return op_cnd(op, a, b, c);
+    switch (op) {
+    case Op::IMul: return a * b;
+    case Op::Shl: return a << (b & 31u);
+    case Op::Shr: return a >> (b & 31u);
+    case Op::Sar: return static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u));
     case Op::Add: return op_add(a, b);
     case Op::Mul: return op_mul(a, b);
     case Op::Mul0: return op_mul0(a, b);
@@ -154,9 +173,23 @@ private:
         bits = prog_.scalar_init[v.id];
         return true;
     }
-    Val column_op(Op op, Operand a, Operand b) {
-        vcode_.push_back({op, static_cast<uint16_t>(vcols_), a, b});
+    Val column_op(Op op, Operand a, Operand b, Operand c = {0, true}) {
+        vcode_.push_back({op, static_cast<uint16_t>(vcols_), a, b, c});
         return {false, vcols_++};
+    }
+    static Operand opnd(Val v) { return {static_cast<uint16_t>(v.id), v.scalar}; }
+    // CND select: a constant condition picks b or c at compile time (exact)
+    Val select(Op op, Val a, Val b, Val c) {
+        uint32_t ka = 0;
+        if (is_const(a, ka)) return eval(op, ka, 1, 0) ? b : c;
+        if (a.scalar && b.scalar && c.scalar) {
+            const uint32_t slot = static_cast<uint32_t>(prog_.scalar_init.size());
+            prog_.scalar_init.push_back(0);
+            scalar_const_.push_back(false);
+            prog_.scalar_code.push_back({op, static_cast<uint16_t>(slot), opnd(a), opnd(b), opnd(c)});
+            return {true, slot};
+        }
+        return column_op(op, opnd(a), opnd(b), opnd(c));
     }
     Val apply(Op op, Val a, Val b = {}) {
         const bool unary = op == Op::Neg || op == Op::Abs;
@@ -198,6 +231,26 @@ std::optional<Val> Compiler::atom(Cursor& c) {
         auto v = atom(c);
         if (!v || !c.eat(")")) return std::nullopt;
         return apply(Op::Abs, *v);
+    }
+    if (c.eat("uintBitsToFloat(floatBitsToUint(")) {
+        auto a = atom(c);
+        if (!a || !c.eat(")")) return std::nullopt;
+        Op op;
+        if (c.eat(" * floatBitsToUint(")) op = Op::IMul;
+        else if (c.eat(" >> (floatBitsToUint(")) op = Op::Shr;
+        else if (c.eat(" << (floatBitsToUint(")) op = Op::Shl;
+        else return std::nullopt;
+        auto b = atom(c);
+        if (!b) return std::nullopt;
+        if (op == Op::IMul ? !c.eat("))") : !c.eat(") & 31u))")) return std::nullopt;
+        return apply(op, *a, *b);
+    }
+    if (c.eat("intBitsToFloat(floatBitsToInt(")) {
+        auto a = atom(c);
+        if (!a || !c.eat(") >> (floatBitsToUint(")) return std::nullopt;
+        auto b = atom(c);
+        if (!b || !c.eat(") & 31u))")) return std::nullopt;
+        return apply(Op::Sar, *a, *b);
     }
     if (c.eat("uintBitsToFloat(")) {
         uint32_t bits = 0;
@@ -275,12 +328,34 @@ std::optional<Val> Compiler::term(Cursor& c) {
         if (!b || !c.eat(")")) return std::nullopt;
         return apply(Op::Mul0, *a, *b);
     }
-    if (c.eat("(")) {  // DOT4 IEEE lane: (a * b)
-        auto a = atom(c);
-        if (!a || !c.eat(" * ")) return std::nullopt;
+    if (c.eat("(")) {  // DOT4 IEEE lane (a * b), or a CND select (a <cmp> 0 ? b : c)
+        Op op;
+        std::optional<Val> a;
+        if (c.eat("floatBitsToInt(")) {
+            a = atom(c);
+            if (!a || !c.eat(")")) return std::nullopt;
+            if (c.eat(" == 0 ? ")) op = Op::CndEi;
+            else if (c.eat(" > 0 ? ")) op = Op::CndGti;
+            else if (c.eat(" >= 0 ? ")) op = Op::CndGei;
+            else return std::nullopt;
+        } else {
+            a = atom(c);
+            if (!a) return std::nullopt;
+            if (c.eat(" * ")) {
+                auto b = atom(c);
+                if (!b || !c.eat(")")) return std::nullopt;
+                return apply(Op::Mul, *a, *b);
+            }
+            if (c.eat(" == 0.0 ? ")) op = Op::CndE;
+            else if (c.eat(" > 0.0 ? ")) op = Op::CndGt;
+            else if (c.eat(" >= 0.0 ? ")) op = Op::CndGe;
+            else return std::nullopt;
+        }
         auto b = atom(c);
-        if (!b || !c.eat(")")) return std::nullopt;
-        return apply(Op::Mul, *a, *b);
+        if (!b || !c.eat(" : ")) return std::nullopt;
+        auto d = atom(c);
+        if (!d || !c.eat(")")) return std::nullopt;
+        return select(op, *a, *b, *d);
     }
     auto a = atom(c);
     if (!a) return std::nullopt;
@@ -453,7 +528,7 @@ void Compiler::finish() {
         if (last[ins.dst] < 0) continue;
         keep[i] = true;
         const bool loadlike = ins.op == Op::Load || ins.op == Op::Vid;
-        for (const Operand* o : {&ins.a, &ins.b}) {
+        for (const Operand* o : {&ins.a, &ins.b, &ins.c}) {
             if (loadlike || o->scalar) continue;
             if (last[o->index] < static_cast<int64_t>(i)) last[o->index] = static_cast<int64_t>(i);
         }
@@ -466,14 +541,15 @@ void Compiler::finish() {
         if (!keep[i]) continue;
         Instr ins = vcode_[i];
         const bool loadlike = ins.op == Op::Load || ins.op == Op::Vid;
-        uint16_t dying[2]{};
+        uint16_t dying[3]{};
         int ndying = 0;
-        for (Operand* o : {&ins.a, &ins.b}) {
+        for (Operand* o : {&ins.a, &ins.b, &ins.c}) {
             if (loadlike || o->scalar) continue;
             const uint32_t id = o->index;
             o->index = phys[id];
-            if (last[id] == static_cast<int64_t>(i) && !(ndying == 1 && dying[0] == phys[id]))
-                dying[ndying++] = phys[id];
+            bool seen = false;
+            for (int k = 0; k < ndying; ++k) seen = seen || dying[k] == phys[id];
+            if (last[id] == static_cast<int64_t>(i) && !seen) dying[ndying++] = phys[id];
         }
         for (int k = 0; k < ndying; ++k) free_cols.push_back(dying[k]);
         uint16_t col;
@@ -599,6 +675,24 @@ void binary(uint32_t* d, const Instr& ins, uint32_t* cols, const uint32_t* scala
     if (out == tmp) std::memcpy(d, tmp, n * 4u);
 }
 
+// Integer ops and CND selects (rare): operands read through broadcast temps.
+void generic(uint32_t* d, const Instr& ins, const uint32_t* cols, const uint32_t* scalars, uint32_t n) {
+    alignas(16) uint32_t t[3][kChunk];
+    const uint32_t* src[3];
+    const Operand* ops[3] = {&ins.a, &ins.b, &ins.c};
+    for (int k = 0; k < 3; ++k) {
+        if (ops[k]->scalar) {
+            for (uint32_t i = 0; i < n; ++i) t[k][i] = scalars[ops[k]->index];
+            src[k] = t[k];
+        } else {
+            src[k] = cols + size_t{ops[k]->index} * kChunk;
+        }
+    }
+    alignas(16) uint32_t out[kChunk];
+    for (uint32_t i = 0; i < n; ++i) out[i] = eval(ins.op, src[0][i], src[1][i], src[2][i]);
+    std::memcpy(d, out, n * 4u);
+}
+
 }  // namespace
 
 Program compile(std::string_view glsl) { return Compiler{}.run(glsl); }
@@ -623,7 +717,7 @@ bool run(const Program& p, const Job& job, std::string* why) {
     scalars.assign(p.scalar_init.begin(), p.scalar_init.end());
     for (const auto& u : p.uniform_loads) scalars[u.scalar] = job.uniforms[u.word];
     for (const auto& ins : p.scalar_code)
-        scalars[ins.dst] = eval(ins.op, scalars[ins.a.index], scalars[ins.b.index]);
+        scalars[ins.dst] = eval(ins.op, scalars[ins.a.index], scalars[ins.b.index], scalars[ins.c.index]);
     cols.resize(std::max<size_t>(1, size_t{p.columns} * kChunk));
     uint32_t* const c = cols.data();
     const uint32_t* const s = scalars.data();
@@ -654,6 +748,7 @@ bool run(const Program& p, const Job& job, std::string* why) {
                 for (uint32_t i = 0; i < n; ++i) d[i] = op_abs(a[i]);
                 break;
             }
+            default: generic(d, ins, c, s, n); break;
             }
         }
         for (const auto& st : p.stores) {

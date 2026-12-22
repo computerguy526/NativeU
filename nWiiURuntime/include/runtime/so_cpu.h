@@ -5,7 +5,8 @@
 // is compiled into a tiny register program and run over the draw's vertices on
 // the CPU, structure-of-arrays, 64 vertices per chunk. The front end accepts
 // ONLY the statement forms our emitter writes for straight-line float kernels
-// (moves, adds, IEEE and Latte "zero wins" multiplies, -(x), abs(x)); any other
+// (moves, adds, IEEE and Latte "zero wins" multiplies, -(x), abs(x), CND selects,
+// MULLO_UINT and shifts on bit patterns); any other
 // line rejects the whole kernel (Program::ok() false, Program::error names the
 // first unmatched line) and the caller keeps the GPU path. Never guesses.
 //
@@ -28,7 +29,12 @@ inline int parse_mode(const char* v) {
     return v[0] == '2' ? 2 : 1;
 }
 
-enum class Op : uint8_t { Load, Vid, Add, Mul, Mul0, Neg, Abs };
+enum class Op : uint8_t {
+    Load, Vid, Add, Mul, Mul0, Neg, Abs,
+    IMul, Shl, Shr, Sar,             // MULLO_UINT, LSHL, LSHR, ASHR (bit patterns)
+    CndE, CndGt, CndGe,              // (a == / > / >= 0.0 ? b : c)
+    CndEi, CndGti, CndGei,           // (floatBitsToInt(a) == / > / >= 0 ? b : c)
+};
 
 struct Operand {
     uint16_t index{};
@@ -38,7 +44,7 @@ struct Operand {
 struct Instr {
     Op op{};
     uint16_t dst{};  // column (vertex code) or scalar slot (scalar code)
-    Operand a, b;    // Load: a.index = input slot, b.index = component
+    Operand a, b, c;  // Load: a.index = input slot, b.index = component; c only for Cnd*
 };
 
 struct Store {

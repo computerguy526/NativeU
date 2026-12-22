@@ -83,6 +83,25 @@ struct Ref {
     uint32_t atom(Env& e, const std::string& s) const {
         if (s.rfind("-(", 0) == 0) return atom(e, s.substr(2, s.size() - 3)) ^ 0x80000000u;
         if (s.rfind("abs(", 0) == 0) return atom(e, s.substr(4, s.size() - 5)) & 0x7FFFFFFFu;
+        if (s.rfind("uintBitsToFloat(floatBitsToUint(", 0) == 0 || s.rfind("intBitsToFloat(floatBitsToInt(", 0) == 0) {
+            const bool sar = s[0] == 'i';
+            const std::string inner = s.substr(sar ? 15 : 16, s.size() - (sar ? 16 : 17));
+            for (const char* sep : {" * ", " >> ", " << "}) {
+                const auto parts = split_top(inner, sep);
+                if (parts.size() != 2) continue;
+                const std::string l = parts[0], r = parts[1];
+                const uint32_t a = atom(e, l.substr(l.find('(') + 1, l.size() - l.find('(') - 2));
+                const size_t rb = r.find("floatBitsToUint(") + 16;
+                const std::string rr = r.substr(rb, r.find(')', rb) == std::string::npos ? 0 : std::string::npos);
+                uint32_t b = 0;
+                if (std::string(sep) == " * ") b = atom(e, r.substr(16, r.size() - 17));
+                else b = atom(e, r.substr(rb, r.size() - rb - 8)) & 31u;  // "(floatBitsToUint(X) & 31u)"
+                (void)rr;
+                if (std::string(sep) == " * ") return a * b;
+                if (std::string(sep) == " << ") return a << b;
+                return sar ? static_cast<uint32_t>(static_cast<int32_t>(a) >> b) : a >> b;
+            }
+        }
         if (s.rfind("uintBitsToFloat(", 0) == 0) {
             const std::string n = s.substr(16, s.size() - 18);
             return static_cast<uint32_t>(std::stoul(n, nullptr, n.rfind("0x", 0) == 0 ? 16 : 10));
@@ -113,6 +132,27 @@ struct Ref {
         }
         std::string body = s;
         if (body.front() == '(' && body.back() == ')') body = body.substr(1, body.size() - 2);
+        if (const auto q = split_top(body, " ? "); q.size() == 2) {
+            const auto bc = split_top(q[1], " : ");
+            std::string cond = q[0];
+            const bool isint = cond.rfind("floatBitsToInt(", 0) == 0;
+            for (const char* cmp : {" >= ", " == ", " > "}) {
+                const auto lr = split_top(cond, cmp);
+                if (lr.size() != 2) continue;
+                std::string l = lr[0];
+                if (isint) l = l.substr(15, l.size() - 16);
+                const uint32_t a = atom(e, l);
+                bool t;
+                if (isint) {
+                    const int32_t i = static_cast<int32_t>(a);
+                    t = std::string(cmp) == " == " ? i == 0 : std::string(cmp) == " > " ? i > 0 : i >= 0;
+                } else {
+                    const float x = f(a);
+                    t = std::string(cmp) == " == " ? x == 0.0f : std::string(cmp) == " > " ? x > 0.0f : x >= 0.0f;
+                }
+                return atom(e, t ? bc.at(0) : bc.at(1));
+            }
+        }
         const auto mul = split_top(body, " * ");
         if (mul.size() == 2) {
             volatile float r = f(atom(e, mul[0])) * f(atom(e, mul[1]));
@@ -391,6 +431,30 @@ void test_fetch_blocks_and_literals() {
     check(glsl, make(70, 1, 1024 + 8 + 128, {3, 0, 0, 0}, 5), "fetch blocks / literals");
 }
 
+void test_cnd_and_int() {
+    // CND float/int selects (incl. a constant condition, folded) + MULLO_UINT and shifts on bit patterns
+    const std::string body =
+        "  float k0 = (R[1].x == 0.0 ? R[1].y : R[1].z);\n"
+        "  float k1 = (R[1].x > 0.0 ? b[0].x : R[1].w);\n"
+        "  float k2 = (R[1].y >= 0.0 ? R[1].z : 0.5);\n"
+        "  float k3 = (floatBitsToInt(R[1].x) == 0 ? R[1].y : 1.0);\n"
+        "  float k4 = (floatBitsToInt(R[1].w) > 0 ? R[1].x : R[1].y);\n"
+        "  float k5 = (floatBitsToInt(0.0) == 0 ? R[1].z : 0.0);\n"
+        "  float k6 = (floatBitsToInt(R[1].z) >= 0 ? k0 : k1);\n"
+        "  float m0 = uintBitsToFloat(floatBitsToUint(R[1].x) * floatBitsToUint(uintBitsToFloat(3u)));\n"
+        "  float m1 = uintBitsToFloat(floatBitsToUint(R[1].y) >> (floatBitsToUint(uintBitsToFloat(4u)) & 31u));\n"
+        "  float m2 = uintBitsToFloat(floatBitsToUint(R[1].z) << (floatBitsToUint(R[1].w) & 31u));\n"
+        "  float m3 = intBitsToFloat(floatBitsToInt(R[1].w) >> (floatBitsToUint(uintBitsToFloat(35u)) & 31u));\n"
+        "  R[10].x = k0 + k1;\n  R[10].y = k2 + k3 + k4;\n  R[10].z = k5 + k6;\n"
+        "  R[11].x = m0;\n  R[11].y = m1;\n  R[11].z = m2;\n  R[11].w = m3;\n";
+    const auto glsl = with_stores(kernel(body, 1), kStoreXYZ +
+                                      "  soOut[soBase0 + 3u] = floatBitsToUint(R[11].x);\n"
+                                      "  soOut[soBase0 + 4u] = floatBitsToUint(R[11].y);\n"
+                                      "  soOut[soBase0 + 5u] = floatBitsToUint(R[11].z);\n"
+                                      "  soOut[soBase0 + 6u] = floatBitsToUint(R[11].w);\n");
+    for (uint32_t n : {7u, 64u, 130u}) check(glsl, make(n, 1, 1028, {7, 0, 0, 0}, 300 + n), "cnd / int ops");
+}
+
 void test_plain_mul_mode() {
     // NWIIU_MUL_NONIEEE off: no helper, IEEE multiplies; latte_mul0 then must reject
     const std::string body = "  float t0 = R[1].x * b[0].x + R[1].y;\n  R[10].x = t0;\n  R[10].y = t0;\n  R[10].z = t0;\n";
@@ -413,7 +477,8 @@ void test_rejects() {
     rej("  float t0 = c[3 + int(AR.x)].x;\n", "relative constant");
     rej("  float t0 = 2.0 * (R[1].x * R[2].x + R[1].y);\n", "output modifier");
     rej("  float t0 = clamp(R[1].x, 0.0, 1.0);\n", "clamp");
-    rej("  float t0 = (R[1].x == 0.0 ? R[2].x : R[2].y);\n", "conditional");
+    rej("  float t0 = (R[1].x < 0.0 ? R[2].x : R[2].y);\n", "unknown comparison");
+    rej("  float t0 = uintBitsToFloat(floatBitsToUint(R[1].x) + floatBitsToUint(R[2].x));\n", "integer add");
     rej("  float t0 = R[1].x - R[2].x;\n", "subtraction");
     rej("  float t0 = 1.0e5 + R[1].x;\n", "exponent literal");
     rej("  float t0 = 0.1 + R[1].x;\n", "inexact literal");
@@ -532,6 +597,7 @@ int main() {
     test_uninit_vid_two_buffers();
     test_fetch_blocks_and_literals();
     test_plain_mul_mode();
+    test_cnd_and_int();
     test_rejects();
     test_run_rejects();
     test_round_trip();
