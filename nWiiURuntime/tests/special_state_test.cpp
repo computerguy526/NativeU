@@ -4,6 +4,9 @@
 #include "runtime/special_state.h"
 #include "test_support.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 
 namespace ss = nwii::runtime::specialstate;
@@ -104,6 +107,79 @@ int main() {
     test::require(lines[0] == "SPECIAL-STATE census swap=600 id=0 draws=2", "id 0 line");
     test::require(lines[1] == "SPECIAL-STATE census swap=600 id=8 draws=1", "id 8 line");
     test::require(c.lines(1200).empty(), "counts reset after the report");
+    // seamfable: state-0 window-space rect -> clip-space perimeter quad.
+    test::require(ss::window_rect_draw(true, 1u << 0, 0x11, 4, false, 0, 0, 0), "clear rect handled");
+    test::require(!ss::window_rect_draw(false, 1u << 0, 0x11, 4, false, 0, 0, 0), "word off");
+    test::require(!ss::window_rect_draw(true, 0, 0x11, 4, false, 0, 0, 0), "state 0 off");
+    test::require(!ss::window_rect_draw(true, (1u << 0) | (1u << 8), 0x11, 4, false, 0, 0, 0), "state 8 wins");
+    test::require(!ss::window_rect_draw(true, 1u << 0, 0x13, 4, false, 0, 0, 0), "quads stay legacy");
+    test::require(!ss::window_rect_draw(true, 1u << 0, 0x11, 3, false, 0, 0, 0) &&
+                  !ss::window_rect_draw(true, 1u << 0, 0x11, 4, true, 0, 0, 0) &&
+                  !ss::window_rect_draw(true, 1u << 0, 0x11, 4, false, 4, 0, 0) &&
+                  !ss::window_rect_draw(true, 1u << 0, 0x11, 4, false, 0, 1, 0) &&
+                  !ss::window_rect_draw(true, 1u << 0, 0x11, 4, false, 0, 0, 1),
+                  "other draw shapes stay legacy");
+    const auto quad = [](const float (&v)[4][4], float w, float h, bool& ok) {
+        std::array<uint32_t, 20> words{};
+        std::memcpy(words.data(), v, sizeof v);
+        words[16] = 0xDEADBEEFu;
+        ok = ss::window_rect_to_clip(words.data(), 16, w, h) && words[16] == 0xDEADBEEFu;
+        std::array<float, 16> out{};
+        std::memcpy(out.data(), words.data(), sizeof(float) * 16);
+        return out;
+    };
+    const auto area = [](const std::array<float, 16>& q, unsigned a, unsigned b, unsigned c) {
+        return (q[b * 4] - q[a * 4]) * (q[c * 4 + 1] - q[a * 4 + 1]) -
+               (q[c * 4] - q[a * 4]) * (q[b * 4 + 1] - q[a * 4 + 1]);
+    };
+    bool ok = false;
+    // Full 1280x720 target, 4th vertex stale: the whole clip square, z kept, w 1.
+    const float full[4][4] = {{0, 0, 0.25f, 7}, {1280, 0, 0.25f, 7}, {1280, 720, 0.25f, 7}, {9e9f, -3, 5, 5}};
+    auto q = quad(full, 1280, 720, ok);
+    test::require(ok, "full rect converts");
+    float lo[2] = {9, 9}, hi[2] = {-9, -9};
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned k = 0; k < 2; ++k) {
+            lo[k] = std::min(lo[k], q[i * 4 + k]);
+            hi[k] = std::max(hi[k], q[i * 4 + k]);
+        }
+        test::require(q[i * 4 + 2] == 0.25f && q[i * 4 + 3] == 1.0f, "z kept, w one");
+    }
+    test::require(lo[0] == -1 && lo[1] == -1 && hi[0] == 1 && hi[1] == 1, "covers the whole target");
+    // Both triangles of the (0,1,2)(0,2,3) expansion keep the input winding.
+    const float raw = (full[1][0] - full[0][0]) * (full[2][1] - full[0][1]) -
+                      (full[2][0] - full[0][0]) * (full[1][1] - full[0][1]);
+    test::require(area(q, 0, 1, 2) * raw > 0 && area(q, 0, 2, 3) * raw > 0, "winding kept");
+    const float rev[4][4] = {{0, 0, 0, 1}, {0, 720, 0, 1}, {1280, 720, 0, 1}, {1280, 0, 0, 1}};
+    q = quad(rev, 1280, 720, ok);
+    test::require(ok && area(q, 0, 1, 2) < 0 && area(q, 0, 2, 3) < 0, "opposite winding kept");
+    // Partial rect: pixels from the top-left -> clip y up.
+    const float part[4][4] = {{320, 0, 1, 1}, {640, 0, 1, 1}, {320, 180, 1, 1}, {0, 0, 0, 0}};
+    q = quad(part, 1280, 720, ok);
+    lo[0] = lo[1] = 9; hi[0] = hi[1] = -9;
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned k = 0; k < 2; ++k) {
+            lo[k] = std::min(lo[k], q[i * 4 + k]);
+            hi[k] = std::max(hi[k], q[i * 4 + k]);
+        }
+    }
+    test::require(ok && lo[0] == -0.5f && hi[0] == 0.0f && lo[1] == 0.5f && hi[1] == 1.0f, "partial rect");
+    // Refused (words untouched): not axis aligned, degenerate, NaN, short buffer, no target.
+    const float tri[4][4] = {{0, 0, 0, 1}, {100, 10, 0, 1}, {0, 50, 0, 1}, {0, 0, 0, 1}};
+    const float flat[4][4] = {{0, 0, 0, 1}, {100, 0, 0, 1}, {50, 0, 0, 1}, {0, 0, 0, 1}};
+    const float dup[4][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}, {10, 10, 0, 1}, {0, 0, 0, 1}};
+    const float nan[4][4] = {{0, 0, 0, 1}, {std::nanf(""), 0, 0, 1}, {10, 10, 0, 1}, {0, 0, 0, 1}};
+    for (const auto* bad : {&tri, &flat, &dup, &nan}) {
+        std::array<uint32_t, 16> words{}, copy{};
+        std::memcpy(words.data(), *bad, sizeof *bad);
+        copy = words;
+        test::require(!ss::window_rect_to_clip(words.data(), 16, 1280, 720) && words == copy, "refused, untouched");
+    }
+    std::array<uint32_t, 16> words{};
+    std::memcpy(words.data(), full, sizeof full);
+    test::require(!ss::window_rect_to_clip(words.data(), 12, 1280, 720) &&
+                  !ss::window_rect_to_clip(words.data(), 16, 0, 720) &&
+                  !ss::window_rect_to_clip(nullptr, 16, 1280, 720), "bad arguments refused");
     std::puts("special_state_test OK");
     return 0;
 }

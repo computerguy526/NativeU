@@ -6871,16 +6871,46 @@ private:
         }
         // pmrender step 6 (NWIIU_RASTER_STATE=1): depth attachment, depth /
         // stencil / cull / colour-mask pipeline state, viewport, scissor.
+        // seamfable NWIIU_SPECIAL_WINDOW=1: a special-state-0 (fast clear) rect is in
+        // window coordinates; move the helper's corner registers to clip space
+        // (runtime/special_state.h). Full-target viewport, half-Z (DX clip space).
+        bool window_rect = false;
+        if (special_window_on_ &&
+            specialstate::window_rect_draw(true, state.special_flags, state.last_draw.mode,
+                                           state.last_draw.count, state.last_draw.indexed,
+                                           state.last_draw.offset, translated.vertex_inputs.size(),
+                                           translated.vs_sampler_slots.size())) {
+            float in[16]{};
+            if (vertex_uniforms.size() >= 16) std::memcpy(in, vertex_uniforms.data(), sizeof in);
+            window_rect = specialstate::window_rect_to_clip(
+                vertex_uniforms.data(), vertex_uniforms.size(),
+                static_cast<float>(pass_output.width), static_cast<float>(pass_output.height));
+            ++(window_rect ? special_window_done_ : special_window_refused_);
+            if (unsigned& logged = window_rect ? special_window_logged_[0] : special_window_logged_[1];
+                logged < 6) {
+                ++logged;
+                std::fprintf(stderr,
+                             "SPECIAL-STATE 0 window rect %s swap=%llu d=%llu vs=%08X target=%ux%u "
+                             "v0=%g,%g,%g,%g v1=%g,%g,%g,%g v2=%g,%g,%g,%g v3=%g,%g,%g,%g\n",
+                             window_rect ? "clip" : "refused",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.vertex_shader_address, pass_output.width, pass_output.height,
+                             in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], in[8], in[9],
+                             in[10], in[11], in[12], in[13], in[14], in[15]);
+            }
+        }
         WiiUGpu::Raster raster_storage;
         const WiiUGpu::Raster* raster = nullptr;
         if (raster_on_ && gpu_->depth_supported()) {
             vertex_uniforms.insert(
                 vertex_uniforms.end(),
-                {std::bit_cast<uint32_t>(vertex_zmode_value(state.clip_half_z)),
+                {std::bit_cast<uint32_t>(vertex_zmode_value(state.clip_half_z || window_rect)),
                  0u, 0u, 0u});
             if (!build_raster(state, pass_output, target_mask, raster_storage)) {
                 return true;  // culled both faces / empty scissor: nothing to draw
             }
+            if (window_rect) raster_storage.viewport.reset();  // window coords: whole target
             if (mrt_active_on_) {
                 raster_storage.mrt_masks = pack_mrt_write_masks(mrt_plan);
                 if (mrt_blend_on()) {  // pmfix3 NWIIU_MRT_BLEND
@@ -7813,6 +7843,12 @@ private:
                          static_cast<unsigned long long>(special_targets_cleared_),
                          static_cast<unsigned long long>(special_created_),
                          static_cast<unsigned long long>(special_unaliased_));
+            if (special_window_on_) {
+                std::fprintf(stderr, "SPECIAL-STATE 0 window totals swap=%llu clip=%llu refused=%llu\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(special_window_done_),
+                             static_cast<unsigned long long>(special_window_refused_));
+            }
         }
         if (specialstate::draw_action(true, state.special_flags) !=
             specialstate::DrawAction::clear_as_depth) {
@@ -13944,6 +13980,10 @@ private:
     // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h); off = legacy.
     bool special_state_on_{envparse::flag(NWII_CACHED_GETENV("NWIIU_SPECIAL_STATE"))};
     specialstate::Census special_census_;
+    // seamfable NWIIU_SPECIAL_WINDOW=1: state-0 window-space rects (needs NWIIU_SPECIAL_STATE).
+    bool special_window_on_{special_state_on_ && envparse::flag(NWII_CACHED_GETENV("NWIIU_SPECIAL_WINDOW"))};
+    uint64_t special_window_done_{}, special_window_refused_{};
+    unsigned special_window_logged_[2]{};
     uint64_t special_clears_{}, special_unaliased_{}, special_targets_cleared_{}, special_created_{};
     unsigned special_logged_{}, special_noop_logged_{};
     std::unique_ptr<Gx2State> special_unalias_;
