@@ -36,6 +36,8 @@ public:
                           const std::map<uint32_t, uint32_t>& guest_imports = {}) const;
     void service_audio_frame();
     void service_audio_clock(uint64_t monotonic_ns);
+    // nxbest3 NWIIU_AUDIO_DEVICE_CLOCK (runtime/audio_pace.h): queue exactly `frames` AX frames.
+    void service_audio_frames(uint32_t frames);
     void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }
     bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
     void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }

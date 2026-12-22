@@ -2428,6 +2428,11 @@ void CafeRuntime::service_audio_frame() {
     queue_audio_samples(800 * interval);
 }
 
+void CafeRuntime::service_audio_frames(uint32_t frames) {
+    if (machine_ == nullptr || frames == 0) return;
+    queue_audio_samples(frames * kAxSamples);
+}
+
 void CafeRuntime::service_audio_clock(uint64_t monotonic_ns) {
     if (machine_ == nullptr) return;
     if (audio_host_ns_ == 0) {

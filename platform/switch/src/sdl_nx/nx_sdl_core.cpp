@@ -1,12 +1,15 @@
 // nxm2: SDL3 core subset for NativeU on Horizon: init, one fixed 1280x720 "window", properties, hints, errors,
 // time. Gamepad = libnx HID (nxm3, below); events and audio are inert here (audout comes later).
+#include "nx/audio_ring.h"
 #include "nx/hid_map.h"
+#include "runtime/thread_role.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
 
 #include <SDL3/SDL.h>
 #include <switch.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -39,9 +42,54 @@ const auto g_t0 = std::chrono::steady_clock::now();
 bool g_keys[SDL_SCANCODE_COUNT]{};
 }  // namespace
 
+// nxbest3 NWIIU_NX_AUDIO=1: audout output pump (default off: the stream stays inert, as before). 48 kHz s16 stereo,
+// three 1024-frame buffers (21.3 ms each, ~64 ms queued), on its own thread (role audio: core 2, priority 0x2B), paced
+// by audout buffer release: each released buffer is refilled from the ring at once, silence for what is missing.
 struct SDL_AudioStream {
-    int unused;
+    nwii::nx::audio::Ring ring{8192};  // ~170 ms
+    std::atomic<float> gain{1.0f};
+    std::atomic<bool> running{false};
+    std::atomic<uint64_t> buffers_played{0};
+    bool live{false};
 };
+namespace {
+constexpr uint32_t kOutFrames = 1024;
+constexpr uint32_t kOutBuffers = 3;
+void audio_pump(SDL_AudioStream* s) {
+    nwii::runtime::threadrole::apply(nwii::runtime::threadrole::Role::audio);
+    constexpr size_t bytes = kOutFrames * 4;  // already 0x1000 aligned
+    AudioOutBuffer bufs[kOutBuffers]{};
+    for (uint32_t i = 0; i < kOutBuffers; ++i) {
+        void* mem = std::aligned_alloc(0x1000, bytes);
+        bufs[i].buffer = mem;
+        bufs[i].buffer_size = bytes;
+        bufs[i].data_size = bytes;
+        bufs[i].data_offset = 0;
+        s->ring.pop_fill(static_cast<int16_t*>(mem), kOutFrames, s->gain.load(std::memory_order_relaxed));
+        armDCacheFlush(mem, bytes);
+        audoutAppendAudioOutBuffer(&bufs[i]);
+    }
+    uint64_t last_log = armGetSystemTick();
+    while (s->running.load(std::memory_order_relaxed)) {
+        AudioOutBuffer* released = nullptr;
+        u32 count = 0;
+        if (R_FAILED(audoutWaitPlayFinish(&released, &count, 100'000'000ull)) || released == nullptr) continue;
+        s->ring.pop_fill(static_cast<int16_t*>(released->buffer), kOutFrames, s->gain.load(std::memory_order_relaxed));
+        armDCacheFlush(released->buffer, bytes);
+        audoutAppendAudioOutBuffer(released);
+        s->buffers_played.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t now = armGetSystemTick();
+        if (now - last_log >= armGetSystemTickFreq() * 10) {
+            last_log = now;
+            nwii::nx::log("nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu dropped_ms=%llu queued_ms=%u",
+                          static_cast<unsigned long long>(s->buffers_played.load()),
+                          static_cast<unsigned long long>(s->ring.underruns()),
+                          static_cast<unsigned long long>(s->ring.silent_frames() / 48),
+                          static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48);
+        }
+    }
+}
+}  // namespace
 
 extern "C" {
 
@@ -200,20 +248,47 @@ const bool* SDL_GetKeyboardState(int* numkeys) {
 SDL_Scancode SDL_GetScancodeFromName(const char*) { return SDL_SCANCODE_UNKNOWN; }
 bool SDL_CaptureMouse(bool) { return true; }
 
-// ---------------------------------------------------------------- audio (inert in M2)
-SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpec*, SDL_AudioStreamCallback, void*) {
+// ---------------------------------------------------------------- audio (inert unless NWIIU_NX_AUDIO=1)
+SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpec* spec, SDL_AudioStreamCallback, void*) {
     static SDL_AudioStream stream{};
+    const char* on = std::getenv("NWIIU_NX_AUDIO");
+    if (on == nullptr || on[0] != '1' || stream.live) return &stream;
+    if (spec != nullptr && (spec->freq != 48000 || spec->channels != 2 || spec->format != SDL_AUDIO_S16)) {
+        nwii::nx::log("nxbest3: audout needs 48 kHz s16 stereo (got %d Hz, %d ch): audio stays off", spec->freq,
+                      spec->channels);
+        return &stream;
+    }
+    Result rc = audoutInitialize();
+    if (R_SUCCEEDED(rc)) rc = audoutStartAudioOut();
+    nwii::nx::log("nxbest3: audout init rc=0x%x rate=%u channels=%u format=%d", rc, audoutGetSampleRate(),
+                  audoutGetChannelCount(), static_cast<int>(audoutGetPcmFormat()));
+    if (R_FAILED(rc)) return &stream;
+    stream.live = true;
+    stream.running = true;
+    std::thread(audio_pump, &stream).detach();
     return &stream;
 }
-void SDL_DestroyAudioStream(SDL_AudioStream*) {}
+void SDL_DestroyAudioStream(SDL_AudioStream* s) {
+    if (s != nullptr) s->running = false;  // the pump ends at its next release (the process is ending)
+}
 bool SDL_ResumeAudioStreamDevice(SDL_AudioStream*) { return true; }
-bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { return true; }
-int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return 0; }
-float SDL_GetAudioStreamGain(SDL_AudioStream*) { return 1.0f; }
-bool SDL_SetAudioStreamGain(SDL_AudioStream*, float) { return true; }
+bool SDL_PutAudioStreamData(SDL_AudioStream* s, const void* data, int bytes) {
+    if (s != nullptr && s->live && data != nullptr && bytes > 0)
+        s->ring.push(static_cast<const int16_t*>(data), static_cast<uint32_t>(bytes) / 4);
+    return true;
+}
+// queued = the ring plus about two of the three audout buffers (the device's own queue)
+int SDL_GetAudioStreamQueued(SDL_AudioStream* s) {
+    return s != nullptr && s->live ? static_cast<int>((s->ring.queued() + 2 * kOutFrames) * 4) : 0;
+}
+float SDL_GetAudioStreamGain(SDL_AudioStream* s) { return s != nullptr ? s->gain.load() : 1.0f; }
+bool SDL_SetAudioStreamGain(SDL_AudioStream* s, float g) {
+    if (s != nullptr) s->gain = g;
+    return true;
+}
 bool SDL_SetAudioStreamFrequencyRatio(SDL_AudioStream*, float) { return true; }
 bool SDL_SetAudioStreamGetCallback(SDL_AudioStream*, SDL_AudioStreamCallback, void*) { return true; }
-const char* SDL_GetCurrentAudioDriver(void) { return "nx-null"; }
+const char* SDL_GetCurrentAudioDriver(void) { return std::getenv("NWIIU_NX_AUDIO") && std::getenv("NWIIU_NX_AUDIO")[0] == '1' ? "nx-audout" : "nx-null"; }
 
 }  // extern "C"
 

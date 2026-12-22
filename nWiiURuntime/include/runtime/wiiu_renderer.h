@@ -4,6 +4,7 @@
 #include "runtime/savestate.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
+#include "runtime/audio_pace.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/dock_icon.h"
 
@@ -11026,6 +11027,19 @@ private:
         cafe_.set_audio_profile(mode == "profile");
         cafe_.set_audio_bulk(mode == "host-bulk");
         cafe_.set_audio_aux_enabled(mode != "no-aux");
+        // nxbest3 NWIIU_AUDIO_DEVICE_CLOCK=1: the host device's queue paces AX production (runtime/audio_pace.h);
+        // wins over the wall clock. Not with silent AX (no device output to measure): swap clock then.
+        static const audiopace::Config device_pace = audiopace::parse(NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CLOCK"),
+            NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_TARGET_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CAP"));
+        if (device_pace.on && !cafe_.audio_silent() && audio_ != nullptr && mode != "swap-clock") {
+            const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
+            const uint32_t frames = audiopace::frames_to_queue(device_pace, static_cast<uint32_t>(queued) / 4);
+            cafe_.service_audio_frames(frames);
+            if (audio_stats_ && swap_count_ % 300 == 0)
+                std::fprintf(stderr, "AUDIO-DEVICE-CLOCK swap=%llu queued_ms=%d frames=%u\n",
+                             static_cast<unsigned long long>(swap_count_), queued / 192, frames);
+            return;
+        }
         const char* clock = NWII_CACHED_GETENV("NWIIU_AUDIO_WALL_CLOCK");
         if (clock != nullptr && clock[0] == '1' && mode != "swap-clock") {
             cafe_.service_audio_clock(SDL_GetTicksNS());

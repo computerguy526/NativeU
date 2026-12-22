@@ -24,7 +24,8 @@ namespace nwii::runtime::threadrole {
 //   loader  (nxslow) load-time pools while the guest does not run yet (startup shader prewarm with the hold
 //           card): every application core, the guest's included. A loader thread that outlives the hold
 //           re-announces itself as worker. Pinned like a worker (ideal core = the worker core), wider mask.
-enum class Role : uint8_t { guest = 0, render = 1, worker = 2, loader = 3 };
+//   audio   (nxbest3) the host audio output pump: the worker core only, above the workers (Switch 0x2B).
+enum class Role : uint8_t { guest = 0, render = 1, worker = 2, loader = 3, audio = 4 };
 inline constexpr size_t kRoles = 3;  // roles with their own core in NWIIU_NX_CORES (loader uses the worker's)
 
 using Hook = void (*)(Role);
@@ -43,6 +44,7 @@ inline const char* name(Role role) {
     case Role::render: return "render";
     case Role::worker: return "worker";
     case Role::loader: return "loader";
+    case Role::audio: return "audio";
     }
     return "?";
 }
