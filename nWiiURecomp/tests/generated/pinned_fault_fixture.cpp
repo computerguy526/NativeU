@@ -141,3 +141,84 @@ extern "C" void batch_fault_pinned(nwii::runtime::CPUContext& cpu,
                                nwii::runtime::GuestMemory& memory) {
     nwii::runtime::pin::enter(&batch_fault_pinned_p, cpu, memory);
 }
+
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" void multiword_plain(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    (void)memory;
+    try {
+    // 0x02100200: 0xBFB40000
+    cpu.pc = 0x02100200;
+    nwii::runtime::ppc::stmw(cpu, memory, 29, 20, 0);
+    // 0x02100204: 0x38630001
+    cpu.pc = 0x02100204;
+    cpu.gpr[3] = cpu.gpr[3] + static_cast<uint32_t>(1);
+    cpu.pc += 4;
+    // 0x02100208: 0xBB950000
+    cpu.pc = 0x02100208;
+    nwii::runtime::ppc::lmw(cpu, memory, 28, 21, 0);
+    // 0x0210020C: 0x4BFFFEF5
+    cpu.pc = 0x0210020C;
+    nwii::runtime::ppc::b(cpu, 0x02100100, true);
+    } catch (...) {
+        nwii::runtime::batch_fault(cpu, 0x02100200);
+        throw;
+    }
+    cpu.instruction_count += 4;
+}
+
+#include "runtime/pinned_args.h"
+#include "runtime/cpu_context.h"
+#include "runtime/memory.h"
+#include "runtime/ppc_semantics.h"
+#include "runtime/batch_accounting.h"
+
+extern "C" NWII_PIN_CC void multiword_pinned_p(NWII_PIN_PARAMS) {
+    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,
+        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};
+    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};
+    (void)memory;
+    try {
+    // 0x02100200: 0xBFB40000
+    cpu.pc = 0x02100200;
+    {
+        const uint32_t nwii_ea = cpu.gpr[20] + static_cast<uint32_t>(0);
+        memory.write32(nwii_ea + 0u, cpu.gpr[29], cpu.pc);
+        memory.write32(nwii_ea + 4u, cpu.gpr[30], cpu.pc);
+        memory.write32(nwii_ea + 8u, cpu.gpr[31], cpu.pc);
+    }
+    cpu.pc += 4;
+    // 0x02100204: 0x38630001
+    cpu.pc = 0x02100204;
+    cpu.gpr[3] = cpu.gpr[3] + static_cast<uint32_t>(1);
+    cpu.pc += 4;
+    // 0x02100208: 0xBB950000
+    cpu.pc = 0x02100208;
+    {
+        const uint32_t nwii_ea = cpu.gpr[21] + static_cast<uint32_t>(0);
+        cpu.gpr[28] = memory.read32(nwii_ea + 0u, cpu.pc);
+        cpu.gpr[29] = memory.read32(nwii_ea + 4u, cpu.pc);
+        cpu.gpr[30] = memory.read32(nwii_ea + 8u, cpu.pc);
+        cpu.gpr[31] = memory.read32(nwii_ea + 12u, cpu.pc);
+    }
+    cpu.pc += 4;
+    // 0x0210020C: 0x4BFFFEF5
+    cpu.pc = 0x0210020C;
+    nwii::runtime::pin::ppc::b(cpu, 0x02100100, true);
+    } catch (...) {
+        cpu.flush_fault();
+        nwii::runtime::batch_fault(cpu.real, 0x02100200);
+        throw;
+    }
+    cpu.account(4);
+    cpu.flush_exit(4);
+}
+
+extern "C" void multiword_pinned(nwii::runtime::CPUContext& cpu,
+                               nwii::runtime::GuestMemory& memory) {
+    nwii::runtime::pin::enter(&multiword_pinned_p, cpu, memory);
+}
