@@ -62,6 +62,8 @@
 #include "runtime/present_hold.h"
 #include "runtime/frame_spike.h"
 #include "runtime/load_block.h"
+#include "runtime/inline_why.h"
+#include "runtime/translate_dedupe.h"
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
@@ -420,6 +422,7 @@ public:
         std::fprintf(stderr, "%s\n",
                      progress::live_count_line(progress::read(), swap_count_, "exit")
                          .c_str());
+        inline_why_report();
         if (const auto snap = progress::read(); snap.stalls != 0) {
             std::fprintf(stderr, "SHADER-LIVE-SUMMARY stalls=%llu stall_ms=%llu\n",
                          static_cast<unsigned long long>(snap.stalls),
@@ -3580,6 +3583,7 @@ private:
         std::vector<uint32_t> vs_regs, ps_regs;
         std::vector<uint8_t> vs, ps, fs;
         uint32_t ps_cube_mask{};
+        bool operator==(const OwnedShaderInput&) const = default;  // inltrans2 dedupe
         LatteShaderInput view() const {
             LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
             input.ps_cube_mask = ps_cube_mask;
@@ -5214,7 +5218,7 @@ private:
         static const size_t kAsyncMemoCap =
             drawprep::async_translation_cap(content_first_on(), translation_cap());
         if (!shader_async::enabled()) {
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::async_off);
         }
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
@@ -5256,16 +5260,47 @@ private:
             ready_translations_.erase(ready);
             return result;
         };
+        // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE: one job per content; this address
+        // adopts the shared result once its own input is byte-identical.
+        bool dedupe = async_dedupe_on() && !translate_dedupe_.collided(content);
+        const auto adopt_deduped = [&]() -> const LatteTranslation* {
+            if (!dedupe || !translate_dedupe_.ready(content)) {
+                return nullptr;
+            }
+            const auto hit = translate_dedupe_.find(content, read_shader_input(state));
+            if (hit.what == transdedupe::Find::collision) {
+                dedupe = false;  // this content keys per address from now on
+                return nullptr;
+            }
+            if (hit.what != transdedupe::Find::match) {
+                return nullptr;
+            }
+            if (content_first_on()) {
+                drawprep::memo_note_content(shader_content_memo_, content, hit.result,
+                                            kShaderContentMemoCap);
+            }
+            if (shader_translations_.size() >= kAsyncMemoCap) {
+                uncached_shader_ = hit.result;
+                return uncached_shader_.get();
+            }
+            return shader_translations_.emplace(key, hit.result).first->second.get();
+        };
+        if (const auto* hit = adopt_deduped()) {
+            return hit;
+        }
         if (const auto* hit = adopt()) {
             return hit;
         }
         if (shader_translations_.size() >= kAsyncMemoCap) {
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::memo_cap);
         }
         // wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: a disk-cache hit is adopted in-line
         // (bounded per swap); a miss falls through to the queue unchanged.
-        if (async_disk_hit_budget_ != 0 &&
-            async_disk_hit_swap_.take(swap_count_, async_disk_hit_budget_)) {
+        // inltrans: with NWIIU_LOAD_BLOCK_ASYNC a load-window disk hit is adopted in-line
+        // without budget (cheap; keeps warm loads free of skipped draws), a miss is queued.
+        const bool window_async = load_block_.active() && load_block_async_on();
+        if (window_async || (async_disk_hit_budget_ != 0 &&
+                             async_disk_hit_swap_.take(swap_count_, async_disk_hit_budget_))) {
             if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
                 const auto owned = read_shader_input(state);
                 LatteTranslation loaded;
@@ -5283,25 +5318,42 @@ private:
         }
         // yoshitrans NWIIU_LOAD_BLOCK: inside a loading window build in-line so the level
         // appears complete (the async skip is for gameplay).
-        if (load_block_.active()) {
+        // inltrans NWIIU_LOAD_BLOCK_ASYNC=1: the window's misses go to the pool too
+        // (skipped + held like the window's pipeline misses already are).
+        if (inlinewhy::load_window_inline(load_block_.active(), load_block_async_on())) {
             ++load_block_inline_;
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::load_block);
         }
-        const shader_async::Key akey{
-            shader_async::kKindTranslate,
-            static_cast<uint64_t>(state.vertex_shader_address) |
-                static_cast<uint64_t>(state.pixel_shader_address) << 32,
-            state.fetch_shader_address, content, 0};
+        if (load_block_.active()) {
+            ++load_block_async_;
+        }
+        const shader_async::Key akey = transdedupe::job_key(
+            shader_async::kKindTranslate, dedupe, state.vertex_shader_address,
+            state.pixel_shader_address, state.fetch_shader_address, content);
         auto owned = std::make_shared<OwnedShaderInput>(read_shader_input(state));
         const uint32_t pixel_address = state.pixel_shader_address;
-        auto job = [this, key, owned, pixel_address] {
-            progress::t_replay_thread = true;  // not a render-thread stall
-            glsl_dump_ps(pixel_address, owned->view());
-            auto translated = translate_input(owned->view());
-            std::lock_guard lock(ready_translations_mutex_);
-            ready_translations_.emplace(key, std::move(translated));
-        };
+        std::function<void()> job;
+        if (dedupe) {
+            job = [this, content, owned, pixel_address] {
+                progress::t_replay_thread = true;  // not a render-thread stall
+                glsl_dump_ps(pixel_address, owned->view());
+                auto translated =
+                    std::make_shared<const LatteTranslation>(translate_input(owned->view()));
+                translate_dedupe_.publish(content, owned, std::move(translated));
+            };
+        } else {
+            job = [this, key, owned, pixel_address] {
+                progress::t_replay_thread = true;  // not a render-thread stall
+                glsl_dump_ps(pixel_address, owned->view());
+                auto translated = translate_input(owned->view());
+                std::lock_guard lock(ready_translations_mutex_);
+                ready_translations_.emplace(key, std::move(translated));
+            };
+        }
         const auto probe = [&] {
+            if (dedupe) {
+                return translate_dedupe_.ready(content);
+            }
             std::lock_guard lock(ready_translations_mutex_);
             return ready_translations_.count(key) != 0;
         };
@@ -5309,14 +5361,61 @@ private:
         case shader_async::Verdict::skip:
             return nullptr;
         case shader_async::Verdict::ready:
-            if (const auto* hit = adopt()) {
+            if (const auto* hit = dedupe ? adopt_deduped() : adopt()) {
                 return hit;
             }
-            break;
+            return inline_translate(state, inlinewhy::Reason::ready_lost);
         case shader_async::Verdict::inline_build:
             break;
         }
-        return &cached_shader(state);  // skip cap: translate in-line
+        return inline_translate(state, inlinewhy::Reason::skip_cap);  // skip cap: translate in-line
+    }
+
+    // inltrans NWIIU_SHADER_INLINE_WHY=1: per-reason in-line census (off = plain cached_shader).
+    static bool inline_why_on() {
+        static const bool on = inlinewhy::flag_on(NWII_CACHED_GETENV("NWIIU_SHADER_INLINE_WHY"));
+        return on;
+    }
+    // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE=1 (default off): see runtime/translate_dedupe.h.
+    static bool async_dedupe_on() {
+        static const bool on = [] {
+            const bool v = transdedupe::flag_on(NWII_CACHED_GETENV("NWIIU_SHADER_ASYNC_DEDUPE"));
+            if (v) std::fprintf(stderr, "SHADER-ASYNC-DEDUPE on (one translate job per content)\n");
+            return v;
+        }();
+        return on;
+    }
+    static bool load_block_async_on() {
+        static const bool on = [] {
+            const bool v = inlinewhy::flag_on(NWII_CACHED_GETENV("NWIIU_LOAD_BLOCK_ASYNC"));
+            if (v) std::fprintf(stderr, "LOAD-BLOCK-ASYNC on (load-window translates go to the pool)\n");
+            return v;
+        }();
+        return on;
+    }
+    const LatteTranslation* inline_translate(const Gx2State& state, inlinewhy::Reason why) {
+        if (!inline_why_on()) {
+            return &cached_shader(state);
+        }
+        const uint64_t before = progress::counters().live_translate.load(std::memory_order_relaxed);
+        const LatteTranslation* t = &cached_shader(state);
+        inline_why_.note(why, progress::counters().live_translate.load(std::memory_order_relaxed) -
+                                  before);
+        return t;
+    }
+    void inline_why_report() {
+        if (async_dedupe_on()) {
+            std::fprintf(stderr,
+                         "SHADER-ASYNC-DEDUPE swap=%llu entries=%zu fanned=%llu collisions=%llu evicted=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), translate_dedupe_.size(),
+                         static_cast<unsigned long long>(translate_dedupe_.fanned()),
+                         static_cast<unsigned long long>(translate_dedupe_.collisions()),
+                         static_cast<unsigned long long>(translate_dedupe_.evicted()));
+        }
+        if (inline_why_on()) {
+            std::fprintf(stderr, "%s load_async=%llu\n", inline_why_.line(swap_count_).c_str(),
+                         static_cast<unsigned long long>(load_block_async_));
+        }
     }
 
     static std::pair<SDL_GPUVertexElementFormat, uint32_t>
@@ -10182,6 +10281,7 @@ private:
             framelog::print("%s\n",
                          progress::live_count_line(progress::read(), swap_count_,
                                                    "periodic").c_str());
+            inline_why_report();
             if (content_first_on()) {  // wwhdperf
                 std::fprintf(stderr,
                              "SHADER-CONTENT-FIRST swap=%llu shared=%llu addr_keys=%zu contents=%zu\n",
@@ -10363,7 +10463,7 @@ private:
                 load_block_logged_active_ = load_block_.active();
                 std::fprintf(stderr,
                              "LOAD-BLOCK %s reason=%s swap=%llu episodes=%llu expired=%llu "
-                             "episode_opens=%llu opens_total=%llu inline_builds=%llu\n",
+                             "episode_opens=%llu opens_total=%llu inline_builds=%llu async_sent=%llu\n",
                              load_block_logged_active_ ? "open" : "closed",
                              loadblock::reason_name(load_block_logged_active_
                                                         ? load_block_.open_reason()
@@ -10373,7 +10473,8 @@ private:
                              static_cast<unsigned long long>(load_block_.expired()),
                              static_cast<unsigned long long>(load_block_.episode_opens()),
                              static_cast<unsigned long long>(opens),
-                             static_cast<unsigned long long>(load_block_inline_));
+                             static_cast<unsigned long long>(load_block_inline_),
+                             static_cast<unsigned long long>(load_block_async_));
             }
         }
         if (present_hold_step(load_view.show)) {
@@ -11008,6 +11109,7 @@ private:
                     std::fprintf(stderr, "%s\n",
                                  progress::live_count_line(progress::read(), swap_count_,
                                                            "exit-swap").c_str());
+                    inline_why_report();
                     std::fprintf(stderr, "EXIT-SWAP swap=%llu reached\n",
                                  static_cast<unsigned long long>(swap_count_));
                     std::fflush(stderr);
@@ -13611,6 +13713,8 @@ private:
     shader_async::SwapBudget async_disk_hit_swap_;
     std::unordered_map<uint64_t, SharedTranslation> shader_content_memo_;  // pmspike
     std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
+    // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE: content -> (input, translation), own lock.
+    transdedupe::Table<OwnedShaderInput, LatteTranslation> translate_dedupe_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
              LatteTranslation>
         ready_translations_;
@@ -13903,6 +14007,8 @@ private:
     loadblock::Window load_block_{loadblock::config_from_env(
         [](const char* k) { return std::getenv(k); })};
     uint64_t load_block_inline_{};
+    uint64_t load_block_async_{};      // inltrans: window misses sent to the pool
+    inlinewhy::Counts inline_why_;     // inltrans NWIIU_SHADER_INLINE_WHY
     uint64_t load_block_opens_base_{};
     bool load_block_logged_active_{};
     uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
