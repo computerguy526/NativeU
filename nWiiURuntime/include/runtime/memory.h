@@ -140,6 +140,10 @@ public:
     // 0 inline path would take it, 1 page never touched, 2 touched but no fast bit (permissions / partial page),
     // 3 unused since the in-page fallback (was: fast page without the span bit), 4 crosses into the next page.
     int miss_class(uint32_t address, uint32_t width, bool write) const;
+    // nxguest --bail-miss: bail only where the inline table can say yes at all (fast arena with fast bits). Without
+    // the arena (an NRO under Ryujinx: no svcMapPhysicalMemory) every test misses; the block then keeps going through
+    // the out-of-line accessor instead of leaving it for the interpreter at every access (nxgB1/nxgD1: ~90k bails/f).
+    bool bail_on() const { return arena_ != nullptr && fast_bits_; }
     // The span bit (page and next page fast) alone, or (only tested when it is clear) a fast page with the access
     // inside it: the last fast page of a mapping (stack tops, heap ends) stays on the inline path.
     template <class T>
@@ -508,6 +512,8 @@ private:
     // nxguest NWIIU_GMEM_READ_TOUCH=1: a slow-path read of a mapped readable page nobody has written yet marks it
     // touched (fast) instead of returning zero through the slow path on every later read.
     void read_touch(uint32_t address) const;
+    // nxguest: permission bits of a page that mappings_ cover completely with one permission set, else 0x80.
+    uint8_t page_covered_bits(uint32_t page_index) const;
     void validate_slow(uint32_t address, uint32_t width, uint32_t pc,
                        MemoryAccess access) const;
     void validate_range_slow(uint32_t address, uint32_t size, uint32_t pc,
@@ -554,6 +560,7 @@ private:
     GmemMode mode_{GmemMode::legacy};
     bool fast_bits_{};
     bool read_touch_{};  // nxguest NWIIU_GMEM_READ_TOUCH
+    bool merge_pages_{};  // nxguest NWIIU_GMEM_MERGE_PAGES
     bool trace_on_{};  // a memory trace env was set at construction
     GuestMemoryCallbacks callbacks_{};
     const uint8_t* flat_base_{};

@@ -539,6 +539,41 @@ void test_read_touch_and_miss_class() {
     test::require(touch.read32(0x30000020, 1) == 0xAABBCCDD, "values after read-touch");
 }
 
+// nxguest NWIIU_GMEM_MERGE_PAGES: a page completed by adjacent same-permission mappings becomes a full (fast) page;
+// mixed permissions or a gap keep it partial (slow path, exact faults).
+void test_merge_pages() {
+    ::unsetenv("NWIIU_GMEM_MERGE_PAGES");
+    GuestMemory plain(GmemMode::fast);
+    ::setenv("NWIIU_GMEM_MERGE_PAGES", "1", 1);
+    GuestMemory merge(GmemMode::fast);
+    ::unsetenv("NWIIU_GMEM_MERGE_PAGES");
+    for (auto* m : {&plain, &merge}) {
+        m->map(0x40000000, 0x800, {true, true, false});
+        m->map(0x40000800, 0x1800, {true, true, false});  // completes page 0x40000, half of 0x40001
+        m->map(0x40002000, 0x400, {true, true, false});
+        m->map(0x40002400, 0xC00, {true, false, false});   // page 0x40002: mixed permissions
+        m->map(0x40003000, 0x800, {true, true, false});    // page 0x40003: gap after 0x800
+        m->write32(0x40000100, 0x11223344, 1);
+        m->write32(0x40001100, 0x55667788, 1);
+        m->write32(0x40002100, 1, 1);
+        m->write32(0x40003100, 2, 1);
+    }
+    test::require(plain.miss_class(0x40000100, 4, false) == 2, "pieces stay partial without the word");
+    test::require(merge.bail_on() && !GuestMemory(GmemMode::legacy).bail_on(),
+                  "bail-miss bails only with the fast arena");
+    test::require(merge.miss_class(0x40000100, 4, false) == 0 && merge.miss_class(0x40000100, 4, true) == 0,
+                  "page completed by two same-permission mappings is fast");
+    test::require(merge.miss_class(0x40001100, 4, true) == 0, "mapping-interior page stays fast");
+    test::require(merge.miss_class(0x40002100, 4, true) == 2, "mixed permissions stay partial");
+    test::require(merge.miss_class(0x40003100, 4, false) == 2, "page with a gap stays partial");
+    test::require(merge.read32(0x40000100, 1) == 0x11223344 && merge.read32(0x40001100, 1) == 0x55667788,
+                  "values after merge");
+    test::require(run([&] { merge.write32(0x40002500, 3, 1); return uint64_t{0}; }) ==
+                      run([&] { plain.write32(0x40002500, 3, 1); return uint64_t{0}; }), "read-only piece still faults");
+    test::require(run([&] { return uint64_t{merge.read32(0x40003900, 1)}; }) ==
+                      run([&] { return uint64_t{plain.read32(0x40003900, 1)}; }), "gap still faults");
+}
+
 int main() {
     std::set_terminate([] {
         try { throw; } catch (const GuestFault& f) {
@@ -555,6 +590,7 @@ int main() {
     test_atomics_patch_fetch_move();
     test_move_bytes();
     test_read_touch_and_miss_class();
+    test_merge_pages();
     const uint32_t ops = 1000000;
     test_fuzz(GmemMode::fast, 1, ops);
     test_fuzz(GmemMode::fast, 2, ops);

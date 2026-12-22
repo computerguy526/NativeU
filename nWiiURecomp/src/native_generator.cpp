@@ -518,7 +518,7 @@ std::string bail_test(const std::string& type, const std::string& ea, bool write
     const int bytes = type == "uint8_t" ? 1 : type == "uint16_t" ? 2 : type == "uint32_t" ? 4 : 8;
     std::ostringstream line;
     line << "    if (!memory.fast_span_ok<" << type << ">(" << ea << ", "
-         << (write ? "true" : "false") << ")) [[unlikely]]\n"
+         << (write ? "true" : "false") << ") && memory.bail_on()) [[unlikely]]\n"
          << "        return nwii::runtime::native_bail(cpu, " << pc << ", " << done << ", " << ea << ", "
          << (bytes | (write ? 0x80 : 0)) << ");\n";
     return line.str();
