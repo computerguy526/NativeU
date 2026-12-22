@@ -385,6 +385,11 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
         field("ps-debug-in", 12);
         field(&gpr, sizeof gpr);
     }
+    // yoshiroll2 NWIIU_FETCH_CLAUSES: salted per shader, only for fetch programs with more
+    // than one VTX clause (the only ones whose translation changes); other keys unchanged.
+    if (latte_fetch_clauses_enabled() && latte_fetch_clause_count(in.fetch_program) > 1) {
+        field("fetch-clauses", 14);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
