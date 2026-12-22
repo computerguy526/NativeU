@@ -15,6 +15,12 @@ title_id     = "0005000010184E00"
 sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb"
 
 [hle_hooks]
+# Cheats (yoshicheat 2026-12-22), off unless named in NWIIU_CHEATS (runtime/cheats.h). invuln: the player
+# health setter (this = player, health word at +0x5C4, clamped 0..20) stores its new value at this block;
+# raising r0 to the stored value first means damage never lowers health while hearts/healing still raise
+# it. Same site as the public "infinite hearts" ELF patch (nop of this stw). expect = the stw instruction,
+# so another version installs nothing.
+"02929750" = "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C4)"
 
 # Static shader scanner (wp7 2026-12-20): the game's GX2 shaders sit in plain GFD (*.gsh) and Nintendo Web
 # Shader archives (*.bfsha, FSHA 3.5+; the 3.4 test archives are skipped) under content/shader and

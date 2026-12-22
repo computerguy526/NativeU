@@ -274,7 +274,8 @@ GameConfig parse_game_config(std::string_view text,
             table = decode_key(header, number);
             if (table != "target" && table != "hle_hooks" &&
                 table != "system" && table != "shader_scan" &&
-                table != "shader_list" && table != "generator") {
+                table != "shader_list" && table != "generator" &&
+                table != "cheats") {
                 config_error(number, "unknown table '" + table + "'");
             }
             if (break_at == std::string_view::npos) {
@@ -294,7 +295,7 @@ GameConfig parse_game_config(std::string_view text,
             config_error(number, "missing value");
         }
 
-        if (table == "shader_scan" || table == "shader_list" ||
+        if (table == "shader_scan" || table == "shader_list" || table == "cheats" ||
             table.rfind("env_profile.", 0) == 0) {
             // read by the runtime (shader scanner / titlecfg shipped list), not here
         } else if (table.empty()) {

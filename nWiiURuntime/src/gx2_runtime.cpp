@@ -1,3 +1,4 @@
+#include "runtime/cheats.h"
 #include "runtime/memory_watch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/frame_log.h"
@@ -4181,7 +4182,7 @@ runtime.register_handler(
             return HleAction::reschedule;
         });
     runtime.register_handler(
-        "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory&) {
+        "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory& swap_memory) {
             // csrender F2: the frame's draws are finished before the flip
             // is paced, so no draw of this frame is in flight when the guest
             // starts the next one and the present stays on the vblank grid.
@@ -4242,6 +4243,8 @@ runtime.register_handler(
             }
             // Stats also run unpaced (NWIIU_SWAP_PACE=0) as the control.
             pace_stats(static_cast<uint64_t>(state_.swap_count) + 1);
+            // NWIIU_CHEATS data cheats ([cheats] of the title profile): free when off.
+            cheats::on_swap(swap_memory);
             ++state_.swap_count;
             ++state_.flip_count;
             // NWIIU_DRAW_STATS=1: per-100-swap draw / display-list summary.

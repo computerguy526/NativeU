@@ -1,4 +1,5 @@
 #include "runtime/native_hooks.h"
+#include "runtime/cheats.h"
 #include "runtime/env_cache.h"
 #include "runtime/lz.h"
 #include "runtime/patch_bypass.h"
@@ -120,6 +121,7 @@ struct HookState {
     std::map<uint32_t, uint32_t> exit_of;
     std::map<uint64_t, Lz11Pending> pending;
     std::map<uint64_t, std::shared_ptr<Lz11Job>> jobs;
+    std::map<uint32_t, cheats::RegEdit> cheat_regs;  // CheatReg rows (NWIIU_CHEATS)
 };
 std::mutex g_hook_states_mutex;
 std::map<GuestMemory*, std::weak_ptr<HookState>> g_hook_states;
@@ -566,13 +568,42 @@ Lz11Params parse_lz11_params(std::string_view spec) {
     return p;
 }
 
+// ---- CheatReg (NWIIU_CHEATS, runtime/cheats.h) -----------------------------
+// Edits one guest register at the start of a recompiled block, then hands the
+// block back to the guest code. Installed only when the row's cheat is named
+// in NWIIU_CHEATS (and the expected instruction matches).
+std::atomic<uint64_t> g_cheat_hits{};
+
+void cheat_reg(CPUContext& cpu, GuestMemory& memory) {
+    cheats::RegEdit edit;
+    {
+        const auto state = hook_state_for(memory);
+        std::lock_guard lock(state->mutex);
+        const auto found = state->cheat_regs.find(cpu.pc);
+        if (found == state->cheat_regs.end()) {
+            throw std::runtime_error("CheatReg: no parameters for hook address");
+        }
+        edit = found->second;
+    }
+    const uint32_t before = cpu.gpr[edit.reg];
+    const bool ok = cheats::apply_reg_edit(edit, cpu, memory);
+    const uint64_t n = g_cheat_hits.fetch_add(1) + 1;
+    if (n <= 8 || (n & (n - 1)) == 0) {
+        std::fprintf(stderr, "CHEAT %s hit #%llu at=%08X r%u %08X -> %08X%s\n",
+                     edit.cheat.c_str(), static_cast<unsigned long long>(n), cpu.pc,
+                     edit.reg, before, cpu.gpr[edit.reg], ok ? "" : " (source unreadable)");
+    }
+    request_patch_bypass(cpu, cpu.pc);  // now run the guest block
+}
+
 struct NamedHook {
     std::string_view name;
     NativeThunk thunk;
 };
 
 // Sorted by name so native_hook_names() can hand out a view of it directly.
-constexpr std::array<NamedHook, 2> kNativeHooks{{
+constexpr std::array<NamedHook, 3> kNativeHooks{{
+    {"CheatReg", &cheat_reg},
     {"Lz11Loop", &lz11_loop},
     {"Yaz0Decode", &yaz0_decode},
 }};
@@ -657,6 +688,35 @@ std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
                      mode == 2 ? "verify" : "1", address, p.exit);
         return patches;
     }
+    if (thunk == &cheat_reg) {
+        const cheats::RegEdit edit = cheats::parse_reg_edit(spec);  // validate even when off
+        if (!cheats::enabled(edit.cheat)) {
+            return patches;
+        }
+        if (edit.has_expect) {
+            uint32_t word = 0;
+            bool readable = true;
+            try {
+                word = impl_->memory.read32(address, address);
+            } catch (const GuestFault&) {
+                readable = false;
+            }
+            if (!readable || word != edit.expect) {
+                std::fprintf(stderr,
+                             "CHEAT %s NOT installed at=%08X: instruction %08X, "
+                             "expected %08X (other game version?)\n",
+                             edit.cheat.c_str(), address, word, edit.expect);
+                return patches;
+            }
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            state->cheat_regs[address] = edit;
+        }
+        patches.emplace_back(address, thunk);
+        std::fprintf(stderr, "CHEAT %s installed at=%08X\n", edit.cheat.c_str(), address);
+        return patches;
+    }
     if (!hook_params(spec).empty()) {
         throw std::runtime_error("HLE hook '" + std::string(spec) +
                                  "' takes no parameters");
@@ -674,6 +734,10 @@ std::vector<uint32_t> native_hook_addresses(uint32_t address,
     if (thunk == &lz11_loop) {
         // Gate-independent: the verify mode adds a checkpoint at the exit.
         return {address, parse_lz11_params(spec).exit};
+    }
+    if (thunk == &cheat_reg) {
+        (void)cheats::parse_reg_edit(spec);  // gate-independent, like Lz11Loop
+        return {address};
     }
     if (!hook_params(spec).empty()) {
         throw std::runtime_error("HLE hook '" + std::string(spec) +
