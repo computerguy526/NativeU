@@ -216,6 +216,15 @@ class PictureCopies(Scene):
             self.assert_copy_shown(picture)
             self.assertIn("copy_filter_aa_and_deflicker", self.log)
 
+    def test_a_filtered_copy_read_back_is_filtered_once(self):
+        # Read from memory at another size: the filter is in memory once, whether the card
+        # put it on (Metal) or the processor did when encoding the read back.
+        half = bp_command(0x53, (16 << 12) | (16 << 18)) + bp_command(0x54, 0)
+        whole = bp_command(0x53, (21 << 12) | (22 << 18)) + bp_command(0x54, 21)
+        made = flat_quad(self.RED, 0, 0, 64, 64) + half + copy_picture(self.TARGET, self.COPY_RGB565) + whole
+        commands = made + use_texture(self.TARGET, 32, 32, self.TEXTURE_RGB565) + textured_quad(200, 200, 300, 300)
+        self.assert_pixel(self.picture(textured_state(), commands), 250, 250, (100, 15, 30), tolerance=8)
+
     def test_memory_written_after_the_copy_wins(self):
         commands = self.scene()
         before = flat_quad(self.RED, 0, 0, 64, 64) + copy_picture(self.TARGET, self.COPY_RGB565)

@@ -304,6 +304,12 @@ static const uint8_t *encode(Copy *copy, const char *why) {
   CopyEncoding encoding = copy->encoding;
   encoding.half = 0;
   encoding.stride = copy->row_bytes;
+  // A backend with copy_filter already put the vertical filter on the card's color copy,
+  // so what came back is filtered: once is all the chip does.
+  if (gx_backend->copy_filter && !copy->from_depth) {
+    memset(encoding.filter, 0, sizeof encoding.filter);
+    encoding.filter[3] = FILTER_WHOLE;
+  }
   // Read back at the copy's size, it's taken into the processor's own memory in one go
   // first: the card's memory is slow to read a little at a time, as the filter reads it
   // (31 ms for a whole filtered picture on a Raspberry Pi 5, against 7 ms brought over first).
