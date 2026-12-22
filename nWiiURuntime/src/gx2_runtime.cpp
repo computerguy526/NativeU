@@ -7101,10 +7101,13 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
             pacer_->set_grace_recover_ns(
                 parse_vsync_grace_ns(NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_RECOVER_US")));
             // pace60: NWIIU_VSYNC_GRID=fixed, free-running vblank grid (Cemu-style vsync timer).
-            pacer_->set_fixed_grid(parse_vsync_grid_fixed(NWII_CACHED_GETENV("NWIIU_VSYNC_GRID")));
+            pacer_->set_fixed_grid(
+                parse_vsync_grid_fixed(NWII_CACHED_GETENV("NWIIU_VSYNC_GRID")),
+                parse_vsync_grid_debt_ns(NWII_CACHED_GETENV("NWIIU_VSYNC_GRID_DEBT_US")));
             if (pacer_->fixed_grid())
-                std::fprintf(stderr, "VSYNC-GRID fixed (grace %lld us, cap %.1f)\n",
-                             static_cast<long long>(pacer_->vsync_grace_ns() / 1000), cap);
+                std::fprintf(stderr, "VSYNC-GRID fixed (grace %lld us, debt window %lld us, cap %.1f)\n",
+                             static_cast<long long>(pacer_->vsync_grace_ns() / 1000),
+                             static_cast<long long>(pacer_->fixed_debt_ns() / 1000), cap);
             const char* phase = NWII_CACHED_GETENV("NWIIU_VSYNC_PHASE");
             pacer_->set_phase_grace(phase && phase[0] == '1' && phase[1] == 0);
             // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.

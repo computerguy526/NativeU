@@ -745,11 +745,11 @@ struct LoopResult {
 };
 template <class WorkFn>
 LoopResult run_guest_loop(bool fixed, double cap, int frames, int64_t wake_ns, WorkFn work,
-                          int64_t* t0_drift = nullptr) {
+                          int64_t* t0_drift = nullptr, int64_t debt_ns = SwapPacer::kFixedDebtNs) {
     Fake a;
     auto p = a.make(cap);
     p->set_vsync_grace_ns(4000000);
-    p->set_fixed_grid(fixed);
+    p->set_fixed_grid(fixed, debt_ns);
     LoopResult r;
     int64_t first_vblank1 = -1;
     for (int i = 0; i < frames; ++i) {
@@ -779,6 +779,12 @@ void test_vsync_grid_fixed() {
                       !parse_vsync_grid_fixed("") && !parse_vsync_grid_fixed("slide") &&
                       !parse_vsync_grid_fixed("fixed2"),
                   "VSYNC_GRID parser: only 'fixed'");
+    using nwii::runtime::parse_vsync_grid_debt_ns;
+    test::require(parse_vsync_grid_debt_ns(nullptr) == SwapPacer::kFixedDebtNs &&
+                      parse_vsync_grid_debt_ns("8000") == 8000000 &&
+                      parse_vsync_grid_debt_ns("20000") == SwapPacer::kFixedDebtNs &&
+                      parse_vsync_grid_debt_ns("x") == SwapPacer::kFixedDebtNs,
+                  "VSYNC_GRID_DEBT_US parser");
     // 1. Steady 10 ms frames after one late frame, 0.3 ms wake overshoot, 60 fps cap (the
     //    launcher words). The late frame puts the loop in the phase Yoshi runs in (the swap
     //    blocks to the vblank every frame, the vsync wait after it is taken by grace): the
@@ -802,12 +808,20 @@ void test_vsync_grid_fixed() {
         if (fl.presents[i] - fl.presents[i - 1] > kP + 1000000)
             catch_up |= fl.presents[i + 1] - fl.presents[i] < kP - 1000000;
     test::require(catch_up, "fixed grid: the frame after a late one is short");
-    // 3. Burst of 3 late frames every 100: debt is bounded (a wait past the grace window sleeps
-    //    to the next vblank), never a present faster than half a vblank, grid unmoved.
+    // 3. Burst of 3 late frames every 100: the debt window (default 12 ms) carries the burst
+    //    (each frame ~19 ms, no lost vblank), never a present faster than half a vblank, grid
+    //    unmoved. With only the 4 ms grace as window the 2nd frame of a burst misses it.
     auto burst = [](int i) { return int64_t{i % 100 >= 97 ? 19000000 : 10000000}; };
     const auto fb = run_guest_loop(true, 60.0, 1200, 300000, burst, &drift);
-    test::require(fb.over34 == 0 && fb.under_half == 0 && drift == 0 && fb.fps > 59.0,
-                  "fixed grid: bursts cost at most one vblank each, no catch-up burst");
+    test::require(fb.over34 == 0 && fb.under_half == 0 && drift == 0 && fb.fps > 59.85,
+                  "fixed grid: bursts of late frames keep the rate");
+    const auto fb4 = run_guest_loop(true, 60.0, 1200, 300000, burst, nullptr, 4000000);
+    test::require(fb4.fps < fb.fps && fb4.over34 == 0, "fixed grid: a 4 ms window loses vblanks in bursts");
+    // 3b. Debt stays bounded: frames of 30 ms (over a whole vblank late each) still flip at
+    //     most once per vblank and never faster than the grid.
+    auto slow = [](int) { return int64_t{30000000}; };
+    const auto fsl = run_guest_loop(true, 60.0, 600, 300000, slow, &drift);
+    test::require(fsl.fps <= 59.95 && fsl.under_half == 0 && drift == 0, "fixed grid: slow frames bounded");
     // 4. 60 ms stall every 300: the frames after it are back on the original grid.
     auto stall = [](int i) { return int64_t{i % 300 == 299 ? 60000000 : 10000000}; };
     const auto fs = run_guest_loop(true, 60.0, 1200, 300000, stall, &drift);
