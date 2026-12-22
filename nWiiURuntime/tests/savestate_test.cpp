@@ -557,6 +557,27 @@ void test_save_and_load_file() {
 
 }  // namespace
 
+// lock60: an executable mapping that does not start on a page boundary is
+// hashed from its page start; the hash never reads past that page (it used to
+// read 4 KiB from the mapping start: heap overflow, layout depended on the
+// bytes after the page -> savestate_test failed on the build Mac only).
+void test_layout_unaligned_exec_mapping() {
+    auto make = [](uint32_t fill) {
+        auto image = make_image();
+        map_words(image, 0x02100F00, {0x38600001, 0x4E800020});  // last bytes of a page
+        image.memory.map(0x02101000, 0x1000, {true, true, false});
+        for (uint32_t i = 0; i < 0x1000; i += 4) image.memory.write32(0x02101000 + i, fill ^ i, 0);
+        return image;
+    };
+    auto image_f = make(0x11111111u);
+    auto image_g = make(0x99999999u);
+    Machine f(image_f);
+    Machine g(image_g);
+    test::require(f.guest_layout() == g.guest_layout(),
+                  "unaligned executable mapping: data after its page does not change the layout");
+    test::require(f.guest_layout() == f.guest_layout(), "layout is deterministic");
+}
+
 // A paced run keeps guest time in the clock tie (wall-derived), ahead of coreinit's counter.
 // The state stores that time; the loaded machine's counter starts there, and a tie attached
 // or running at load is re-tied to it, so no alarm / wake sits minutes in the future.
@@ -636,6 +657,7 @@ int main() {
     test_blocked_mutex_survives_save_load();
     test_fs_reopen_under_other_root();
     test_save_and_load_file();
+    test_layout_unaligned_exec_mapping();
     test_paced_guest_time_restored();
     test_render_ticket_not_restored();
     std::puts("savestate_test: all passed");

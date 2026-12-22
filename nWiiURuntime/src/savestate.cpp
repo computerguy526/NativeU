@@ -185,7 +185,10 @@ std::string Machine::guest_layout() const {
         if (!m.permissions.executable) continue;
         mix(m.address);
         mix(m.size);
-        for (uint64_t a = m.address; a < uint64_t{m.address} + m.size; a += 0x1000) {
+        // Whole pages from the page start: a mapping that does not start on a
+        // page boundary must not read past its last page (heap overflow, and a
+        // hash of whatever followed it). Page-aligned mappings hash as before.
+        for (uint64_t a = uint64_t{m.address} & ~uint64_t{0xFFF}; a < uint64_t{m.address} + m.size; a += 0x1000) {
             const uint8_t* b = (memory.*page_c)(static_cast<uint32_t>(a));
             if (b == nullptr) continue;
             ++pages;
