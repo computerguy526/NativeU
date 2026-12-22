@@ -5,6 +5,7 @@
 #include "runtime/dock_icon.h"
 
 #include "runtime/frame_log.h"
+#include "runtime/draw_input_extra.h"
 #include "runtime/native_movie.h"
 #include "runtime/gpu_time.h"
 #include "runtime/env_cache.h"
@@ -4592,6 +4593,49 @@ private:
             }
         }
         line += "]";
+        // yoshiroll2 (runtime/draw_input_extra.h): fetch shader + its inputs (cached translation
+        // vs parsed live), vertex fetch blocks, stream-out state.
+        try {
+            const auto owned = read_shader_input(state);
+            line += ",\"fs\":" + inputextra::fetch_shader_json(
+                                     state.fetch_shader_address,
+                                     static_cast<uint32_t>(owned.fs.size()),
+                                     fnv1a64(owned.fs.data(), owned.fs.size()));
+            line += ",\"fetch\":" + inputextra::inputs_json(translated.vertex_inputs);
+            try {
+                line += ",\"fetch_live\":" +
+                        inputextra::inputs_json(latte_vertex_inputs(owned.fs, owned.vs_regs));
+            } catch (const std::exception&) {
+                line += ",\"fetch_live\":\"error\"";
+            }
+        } catch (const std::exception&) {
+            line += ",\"fs\":\"unreadable\"";
+        }
+        {
+            std::vector<inputextra::FetchBlockInfo> fbs;
+            const uint32_t vectors = latte_fetch_block_vectors(translated.vertex_fetch_blocks.size());
+            for (const uint32_t block : translated.vertex_fetch_blocks) {
+                inputextra::FetchBlockInfo fb{};
+                fb.block = block;
+                if (block < state.vertex_uniform_blocks.size() &&
+                    state.vertex_uniform_blocks[block].valid) {
+                    const auto& b = state.vertex_uniform_blocks[block];
+                    fb.valid = true;
+                    fb.address = b.address;
+                    fb.size = b.size;
+                    fb.copied_vectors = std::min<uint32_t>(b.size / 16, vectors);
+                    try {
+                        std::vector<uint8_t> bytes(std::min<uint32_t>(b.size, 1u << 20));
+                        mem_.read_bytes(b.address, bytes, 0);
+                        fb.fnv = fnv1a64(bytes.data(), bytes.size());
+                    } catch (const std::exception&) {
+                    }
+                }
+                fbs.push_back(fb);
+            }
+            line += ",\"vfb\":" + inputextra::fetch_blocks_json(fbs);
+        }
+        line += ",\"so\":" + inputextra::stream_out_json(state.stream_out);
         if (state.last_draw.indexed) {
             const uint32_t isz = state.last_draw.index_type == 0 || state.last_draw.index_type == 4 ? 2u : 4u;
             char part[160];

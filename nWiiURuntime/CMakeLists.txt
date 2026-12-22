@@ -235,6 +235,10 @@ add_executable(special_state_test tests/special_state_test.cpp)
 target_include_directories(special_state_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME special_state_test COMMAND special_state_test)
 
+add_executable(draw_input_extra_test tests/draw_input_extra_test.cpp)
+target_include_directories(draw_input_extra_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME draw_input_extra_test COMMAND draw_input_extra_test)
+
 add_executable(idle_skip_test tests/idle_skip_test.cpp)
 target_include_directories(idle_skip_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME idle_skip_test COMMAND idle_skip_test)
