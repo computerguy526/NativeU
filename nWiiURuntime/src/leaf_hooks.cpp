@@ -427,6 +427,28 @@ Params parse(std::string_view spec) {
     return p;
 }
 
+bool apply_heap_override(const char* list, uint32_t address, Params& p) {
+    if (list == nullptr || list[0] == '\0' || (p.kind != Kind::fit && p.kind != Kind::addr)) return false;
+    std::string_view rest(list);
+    bool applied = false;
+    while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        const std::string item(rest.substr(0, comma));
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        const size_t eq = item.find('='), at = item.find('@');
+        if (eq == std::string::npos || at == std::string::npos || at < eq) {
+            throw std::runtime_error("NWIIU_HLE_LEAF_HEAP item '" + item + "': want ADDR=rN@0xOFF");
+        }
+        const uint32_t a = parse_addr(item.substr(0, eq), item);
+        if (a != address) continue;
+        std::map<std::string, std::string> kv{{"heap", item.substr(eq + 1, at - eq - 1)},
+                                              {"head", item.substr(at + 1)}};
+        parse_heap(p, kv, item);
+        applied = true;
+    }
+    return applied;
+}
+
 std::vector<uint32_t> exits(const Params& p) {
     std::vector<uint32_t> out{p.exit_a};
     if (p.exit_b != 0) out.push_back(p.exit_b);

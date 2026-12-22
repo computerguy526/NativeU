@@ -1005,10 +1005,12 @@ std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
         if (mode == 0) {
             return patches;
         }
+        leaf::Params pp = p;
+        const bool heap_set = leaf::apply_heap_override(std::getenv("NWIIU_HLE_LEAF_HEAP"), address, pp);
         {
             std::lock_guard lock(state->mutex);
             state->leaf_mode = mode;
-            state->leaf_params[address] = p;
+            state->leaf_params[address] = pp;
             if (mode == 2) {
                 for (const uint32_t at : leaf::exits(p)) state->leaf_exit_of[at] = address;
             }
@@ -1017,8 +1019,9 @@ std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
         if (mode == 2) {
             for (const uint32_t at : leaf::exits(p)) patches.emplace_back(at, &leaf_exit_check);
         }
-        std::fprintf(stderr, "LEAF-HLE mode=%s at=%08X spec=%.*s\n", mode == 2 ? "verify" : "1",
-                     address, static_cast<int>(spec.size()), spec.data());
+        std::fprintf(stderr, "LEAF-HLE mode=%s at=%08X spec=%.*s%s\n", mode == 2 ? "verify" : "1",
+                     address, static_cast<int>(spec.size()), spec.data(),
+                     heap_set || pp.indexable() ? " (heap index row)" : "");
         return patches;
     }
     if (!hook_params(spec).empty()) {

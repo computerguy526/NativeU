@@ -75,6 +75,11 @@ Outcome run(const Params& p, const CPUContext& cpu, const GuestMemory& memory,
 void apply(const Outcome& o, CPUContext& cpu, GuestMemory& memory, uint32_t hook);
 
 Params parse(std::string_view spec);           // throws std::runtime_error
+// lock60c NWIIU_HLE_LEAF_HEAP="ADDR=rN@0xOFF[,ADDR=rN@0xOFF...]": heap register + head offset for the fit / addr
+// row at ADDR, for modules generated before the rows carried heap=/head= (the specs are baked into the
+// generated module; the patch coverage does not depend on them). True when it applied to `p`; throws on a
+// malformed list or a clashing register.
+bool apply_heap_override(const char* list, uint32_t address, Params& p);
 std::vector<uint32_t> exits(const Params& p);  // verify checkpoints
 bool is_leaf_hook(std::string_view name);
 

@@ -192,6 +192,21 @@ int main() {
                          "heap= and head=", "heap without head");
     test::require_throws([] { leaf::parse("ExpHeapFitLoop(node=r27,req=r29,tmp=r0,found=02BBFD3C,end=02BBFEB8,heap=r27,head=0x14)"); },
                          "must differ", "heap register clash");
+    {  // NWIIU_HLE_LEAF_HEAP: heap register + head offset for rows baked without them
+        auto q = leaf::parse("ExpHeapAddrLoop(node=r7,blk=r29,tmp=r0,below=02BC00A8,end=02BC0110)");
+        test::require(!leaf::apply_heap_override(nullptr, 0x02BC00A0, q) && !q.indexable(), "no list");
+        test::require(!leaf::apply_heap_override("02BBFD30=r28@0x14", 0x02BC00A0, q) && !q.indexable(),
+                      "other address");
+        test::require(leaf::apply_heap_override("02BBFD30=r28@0x14,02BC00A0=r30@0x14", 0x02BC00A0, q) &&
+                          q.indexable() && q.heap == 30 && q.head_off == 0x14,
+                      "matching address");
+        test::require_throws([&] { leaf::apply_heap_override("02BC00A0=r7@0x14", 0x02BC00A0, q); }, "must differ",
+                             "clash with node");
+        test::require_throws([&] { leaf::apply_heap_override("02BC00A0:r30", 0x02BC00A0, q); }, "ADDR=rN@0xOFF",
+                             "malformed");
+        auto s = leaf::parse("StrlenLoop(cur=r12,tmp=r0,exit=02C44A18)");
+        test::require(!leaf::apply_heap_override("02C44A0C=r30@0x14", 0x02C44A0C, s), "not for strlen rows");
+    }
     test::require(hx::parse_mode(nullptr) == 0 && hx::parse_mode("0") == 0 && hx::parse_mode("1") == 1 &&
                       hx::parse_mode("verify") == 2,
                   "mode parse");
