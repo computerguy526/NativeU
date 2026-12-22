@@ -23,6 +23,22 @@
 // which makes a real guest access to a pending target wait). The swap fence
 // is not touched (it drains everything).
 //
+// ddcemu =3 (Cemu's GX2DrawDone: wait until the command processor has READ
+// what was queued, not until it ran): DrawDone returns once the render thread
+// has dequeued (taken ownership of, Ring::take) every command queued before
+// the call. Commands are self-contained at queue time (snapshots), so only
+// those whose results the guest really observes still wait for execution:
+// surface (async surface op, guest-RAM fallback), query (visibility result),
+// liveread (input read live at execute time). Stream-out (so + soread) is
+// GPU-only (Cemu keeps SO records in a GPU mirror and fills guest RAM with
+// filler; the game is fine), so it needs no NWIIU_SO_GUEST_SYNC.
+// NWIIU_DD_SO_SYNC=1 (debug) makes so + soread wait for execution again.
+// Not routed through the render thread at all (nothing to wait for):
+// GX2SaveStreamOutContext (offset tracked on the guest thread), timestamps
+// (DMAE stub), occlusion results (polled, GX2QueryGetOcclusionResult),
+// sync surface requests / readbacks (already wait in live_surface_request).
+// The event-1 callback fires at DrawDone return, as at =1/=2.
+//
 // Pure logic: tests/dd_fast_test.cpp.
 
 #include <algorithm>
@@ -37,19 +53,23 @@ inline const char* reason_name(int r) {
     return r >= 0 && r < kReasons ? names[r] : "none";
 }
 
-// "1" strict, "2" stream-out exempt, anything else off.
+// "1" strict, "2" stream-out exempt, "3" Cemu dequeue-ack (ddcemu),
+// anything else off.
 inline int parse_mode(const char* v) {
     if (v == nullptr || v[0] == '\0' || v[1] != '\0') return 0;
-    return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
+    return v[0] == '1' ? 1 : v[0] == '2' ? 2 : v[0] == '3' ? 3 : 0;
 }
 
-inline bool exempt(int mode, int reason) {
+// so_sync: NWIIU_DD_SO_SYNC=1 at =3 (stream-out waits for execution again).
+inline bool exempt(int mode, int reason, bool so_sync = false) {
+    if (mode == 3 && so_sync) return false;
     return mode >= 2 && (reason == kSo || reason == kSoRead);
 }
 
 struct Plan {
     uint64_t ticket{};  // wait until this many commands executed
     int reason{-1};     // blocking command class (-1: nothing guest-visible pending)
+    uint64_t take{};    // =3: wait until this many commands dequeued (0: none)
 };
 
 class Tracker {
@@ -61,15 +81,16 @@ public:
     uint64_t newest(int reason) const { return last_[static_cast<size_t>(reason)]; }
     // mode 0: today's rule (everything queued, `now`). Otherwise the newest
     // non-exempt guest-visible ticket, never above `now`.
-    Plan plan(int mode, uint64_t now) const {
+    Plan plan(int mode, uint64_t now, bool so_sync = false) const {
         if (mode <= 0) return {now, -1};
         Plan best{0, -1};
         for (int r = 0; r < kReasons; ++r) {
-            if (exempt(mode, r)) continue;
+            if (exempt(mode, r, so_sync)) continue;
             const uint64_t t = last_[static_cast<size_t>(r)];
             if (t > best.ticket) best = {t, r};
         }
         best.ticket = std::min(best.ticket, now);
+        if (mode == 3) best.take = now;
         return best;
     }
     void reset() { last_.fill(0); }
@@ -78,32 +99,41 @@ private:
     std::array<uint64_t, kReasons> last_{};
 };
 
-enum class Outcome { fast, partial, full };
+enum class Outcome { fast, partial, full, take };
 // fast: nothing to wait for; partial: waited for an older ticket than
-// everything queued; full: waited for everything queued.
-inline Outcome classify(const Plan& p, uint64_t completed, uint64_t now) {
-    if (completed >= p.ticket) return Outcome::fast;
+// everything queued; full: waited for everything queued; take (=3): only
+// waited for the render thread to dequeue what was queued.
+// `taken` = commands dequeued (>= completed); only read when p.take != 0.
+inline Outcome classify(const Plan& p, uint64_t completed, uint64_t now, uint64_t taken = 0) {
+    if (completed >= p.ticket) return taken >= p.take || completed >= p.take ? Outcome::fast : Outcome::take;
     return p.ticket < now ? Outcome::partial : Outcome::full;
 }
 
 struct Stats {
-    uint64_t calls{}, fast{}, partial{}, full{};
+    uint64_t calls{}, fast{}, partial{}, full{}, take{};
+    uint64_t take_ns{};  // =3: part of wait_ns spent waiting for the dequeue
     uint64_t wait_ns{};
     uint64_t inflight_sum{}, inflight_max{};
     std::array<uint64_t, kReasons> block_n{}, block_ns{};  // by blocking reason
     uint64_t full_n{}, full_ns{};                         // waits for everything queued (mode 0 / liveread==now)
-    void record(const Plan& p, Outcome o, uint64_t waited_ns, uint64_t inflight_at_return) {
+    // waited_ns = whole wait; take_waited_ns = the part spent waiting for
+    // the dequeue (=3) after the execution wait.
+    void record(const Plan& p, Outcome o, uint64_t waited_ns, uint64_t inflight_at_return,
+                uint64_t take_waited_ns = 0) {
         ++calls;
-        (o == Outcome::fast ? fast : o == Outcome::partial ? partial : full) += 1;
+        (o == Outcome::fast ? fast : o == Outcome::partial ? partial : o == Outcome::take ? take : full) += 1;
         wait_ns += waited_ns;
+        take_ns += take_waited_ns;
         inflight_sum += inflight_at_return;
         inflight_max = std::max(inflight_max, inflight_at_return);
-        if (o != Outcome::fast && p.reason >= 0) {
+        if (o == Outcome::fast || o == Outcome::take) return;  // nothing guest-visible waited for
+        const uint64_t exec_ns = waited_ns - std::min(waited_ns, take_waited_ns);
+        if (p.reason >= 0) {
             ++block_n[static_cast<size_t>(p.reason)];
-            block_ns[static_cast<size_t>(p.reason)] += waited_ns;
-        } else if (o != Outcome::fast) {
+            block_ns[static_cast<size_t>(p.reason)] += exec_ns;
+        } else {
             ++full_n;
-            full_ns += waited_ns;
+            full_ns += exec_ns;
         }
     }
 };
