@@ -496,6 +496,14 @@ public:
     bool compare_exchange32(uint32_t address, uint32_t expected,
                             uint32_t desired, uint32_t pc);
 
+    // pinregs: the per-page attribute table for runtime/pinned_args.h (blocks
+    // generated with --pinned-args carry it, and table + kPinnedAttrBytes as
+    // the arena base, in registers). Always valid: the shared all-zero table
+    // when there is no arena, so the inline test fails and every access takes
+    // the ordinary accessor.
+    static constexpr uint32_t kPinnedAttrBytes = uint32_t{1} << 20;
+    uint8_t* pinned_attr() const { return fast_attr_; }
+
 private:
     static constexpr uint32_t kPageSize = 0x1000;
 
@@ -507,6 +515,9 @@ private:
     // clear drops them with the page bits). 8 = kFastExecute (memory.cpp).
     static constexpr uint8_t kSpanRead = 0x10;
     static constexpr uint8_t kSpanWrite = 0x20;
+    static_assert(kAttrBytes == kPinnedAttrBytes && kPageSize == 0x1000 &&
+                  kFastRead == 1 && kFastWrite == 2,
+                  "runtime/pinned_args.h repeats these values");
 
     bool arena_active() const { return arena_ != nullptr; }
     void touch_page(uint32_t page_index);

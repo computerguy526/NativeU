@@ -806,6 +806,13 @@ ProjectSummary generate_native_project(
                 block_options.warm_blocks.insert(pc);
         }
     }
+    block_options.pinned_args = options.pinned_args;
+    if (options.pinned_args &&
+        (!options.chain_blocks || !options.batch_accounting ||
+         !options.lean_guard || train || fuse || emit_leaf_chains()))
+        throw std::invalid_argument(
+            "--pinned-args needs --chain-blocks --batch-accounting --lean-guard "
+            "and excludes trace fusion, edge training and NWIIU_CHAIN_LEAVES");
     if (options.chain_blocks) {
         block_options.chain = true;
         const bool leaves = emit_leaf_chains();
@@ -1055,7 +1062,9 @@ ProjectSummary generate_native_project(
             // --hot-tiers: GCC names the hot part of an `hot` function
             // .text.hot.<symbol> under -ffunction-sections.
             if (!options.hot_order_tiers.empty() && hot_order_tier(options, i) <= 1)
-                sections += "  *(.text.hot." + *found->second + ")\n";
+                // --pinned-args: the code that runs is the pinned body.
+                sections += "  *(.text.hot." + *found->second +
+                            (options.pinned_args ? "_p" : "") + ")\n";
             ++hot_blocks;
         }
         if (hot_blocks != 0) {

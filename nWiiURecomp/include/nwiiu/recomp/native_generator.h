@@ -44,6 +44,11 @@ struct NativeBlockOptions {
     std::set<uint32_t> hot_blocks;
     // --hot-tiers (nxcode): blocks of tier 2+ carry NWII_WARM_BLOCK instead.
     std::set<uint32_t> warm_blocks;
+    // Recompiler option --pinned-args (pinregs): blocks take the pinned
+    // convention of runtime/pinned_args.h (memory table, budget and five hot
+    // GPRs as tail-call arguments); the plain symbol stays as the entry.
+    // Needs chain + batch_accounting + lean_guard.
+    bool pinned_args{false};
     std::set<uint32_t> leaf_targets;
     // Only supply decoded, unrelocated blocks without hooks/imports/overrides.
     // Supplied targets still have to match the decoded CFG and chain_targets.

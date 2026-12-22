@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] [--pinned-args] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -282,6 +282,23 @@ int main() {
                                         "batch-accounting=on lean-guard=on\n") !=
                               std::string::npos,
                       "--lean-guard reported: " + lean_out);
+        // pinregs --pinned-args: reported only when on; needs the three
+        // flavour options (the generator refuses it otherwise).
+        const auto [pin_code, pin_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args"},
+            temp.path() / "pinned");
+        test::require(pin_code == 0 &&
+                          pin_out.find("lean-guard=on pinned-args=on\n") !=
+                              std::string::npos &&
+                          lean_out.find("pinned-args") == std::string::npos,
+                      "--pinned-args reported: " + pin_out);
+        const auto [pin_bad_code, pin_bad_out] = run(
+            fixture_profile, {"--chain-blocks", "--pinned-args"},
+            temp.path() / "pinned-bad");
+        test::require(pin_bad_code != 0,
+                      "--pinned-args alone is refused: " + pin_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =

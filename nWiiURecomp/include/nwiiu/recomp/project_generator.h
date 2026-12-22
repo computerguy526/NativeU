@@ -73,6 +73,10 @@ struct ProjectOptions {
     // to the fast path: blocks without other calls lose their frame and the
     // register reloads after cold calls.
     bool bail_miss{false};
+    // --pinned-args (pinregs): blocks pass the memory table, the budget and
+    // five hot GPRs to each other as tail-call arguments
+    // (runtime/pinned_args.h). Needs the three options above. Off = unchanged.
+    bool pinned_args{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the

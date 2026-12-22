@@ -1,4 +1,10 @@
-#pragma once
+// pinregs (2026-12-22): runtime/pinned_args.h includes this file a second time
+// with NWII_PPC_INL_REINCLUDE defined, inside namespace nwii::runtime::pin::ppc,
+// to build the same helpers over its register-pinned CPUContext / GuestMemory
+// views. Then only the definitions are seen: no includes, no namespace.
+#if !defined(NWII_PPC_SEMANTICS_INL_H) || defined(NWII_PPC_INL_REINCLUDE)
+#ifndef NWII_PPC_INL_REINCLUDE
+#define NWII_PPC_SEMANTICS_INL_H
 
 #include "runtime/ppc_semantics.h"
 #include "runtime/env_cache.h"
@@ -11,6 +17,7 @@
 #include <limits>
 
 namespace nwii::runtime::ppc {
+#endif
 namespace {
 constexpr uint32_t kXerSo = uint32_t{1} << 31;
 constexpr uint32_t kXerCa = uint32_t{1} << 29;
@@ -1920,4 +1927,7 @@ NWII_PPC_INLINE void creqv(CPUContext& cpu, uint32_t bt, uint32_t ba, uint32_t b
                                         : (field & ~mask));
     cpu.pc += 4;
 }
+#ifndef NWII_PPC_INL_REINCLUDE
 } // namespace nwii::runtime::ppc
+#endif
+#endif // NWII_PPC_SEMANTICS_INL_H
