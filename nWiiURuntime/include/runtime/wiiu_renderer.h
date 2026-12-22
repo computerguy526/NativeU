@@ -61,6 +61,7 @@
 #include "runtime/present_hold.h"
 #include "runtime/frame_spike.h"
 #include "runtime/load_block.h"
+#include "runtime/inline_why.h"
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
@@ -419,6 +420,7 @@ public:
         std::fprintf(stderr, "%s\n",
                      progress::live_count_line(progress::read(), swap_count_, "exit")
                          .c_str());
+        inline_why_report();
         if (const auto snap = progress::read(); snap.stalls != 0) {
             std::fprintf(stderr, "SHADER-LIVE-SUMMARY stalls=%llu stall_ms=%llu\n",
                          static_cast<unsigned long long>(snap.stalls),
@@ -5213,7 +5215,7 @@ private:
         static const size_t kAsyncMemoCap =
             drawprep::async_translation_cap(content_first_on(), translation_cap());
         if (!shader_async::enabled()) {
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::async_off);
         }
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
@@ -5259,12 +5261,15 @@ private:
             return hit;
         }
         if (shader_translations_.size() >= kAsyncMemoCap) {
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::memo_cap);
         }
         // wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: a disk-cache hit is adopted in-line
         // (bounded per swap); a miss falls through to the queue unchanged.
-        if (async_disk_hit_budget_ != 0 &&
-            async_disk_hit_swap_.take(swap_count_, async_disk_hit_budget_)) {
+        // inltrans: with NWIIU_LOAD_BLOCK_ASYNC a load-window disk hit is adopted in-line
+        // without budget (cheap; keeps warm loads free of skipped draws), a miss is queued.
+        const bool window_async = load_block_.active() && load_block_async_on();
+        if (window_async || (async_disk_hit_budget_ != 0 &&
+                             async_disk_hit_swap_.take(swap_count_, async_disk_hit_budget_))) {
             if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
                 const auto owned = read_shader_input(state);
                 LatteTranslation loaded;
@@ -5282,9 +5287,14 @@ private:
         }
         // yoshitrans NWIIU_LOAD_BLOCK: inside a loading window build in-line so the level
         // appears complete (the async skip is for gameplay).
-        if (load_block_.active()) {
+        // inltrans NWIIU_LOAD_BLOCK_ASYNC=1: the window's misses go to the pool too
+        // (skipped + held like the window's pipeline misses already are).
+        if (inlinewhy::load_window_inline(load_block_.active(), load_block_async_on())) {
             ++load_block_inline_;
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::load_block);
+        }
+        if (load_block_.active()) {
+            ++load_block_async_;
         }
         const shader_async::Key akey{
             shader_async::kKindTranslate,
@@ -5311,11 +5321,41 @@ private:
             if (const auto* hit = adopt()) {
                 return hit;
             }
-            break;
+            return inline_translate(state, inlinewhy::Reason::ready_lost);
         case shader_async::Verdict::inline_build:
             break;
         }
-        return &cached_shader(state);  // skip cap: translate in-line
+        return inline_translate(state, inlinewhy::Reason::skip_cap);  // skip cap: translate in-line
+    }
+
+    // inltrans NWIIU_SHADER_INLINE_WHY=1: per-reason in-line census (off = plain cached_shader).
+    static bool inline_why_on() {
+        static const bool on = inlinewhy::flag_on(NWII_CACHED_GETENV("NWIIU_SHADER_INLINE_WHY"));
+        return on;
+    }
+    static bool load_block_async_on() {
+        static const bool on = [] {
+            const bool v = inlinewhy::flag_on(NWII_CACHED_GETENV("NWIIU_LOAD_BLOCK_ASYNC"));
+            if (v) std::fprintf(stderr, "LOAD-BLOCK-ASYNC on (load-window translates go to the pool)\n");
+            return v;
+        }();
+        return on;
+    }
+    const LatteTranslation* inline_translate(const Gx2State& state, inlinewhy::Reason why) {
+        if (!inline_why_on()) {
+            return &cached_shader(state);
+        }
+        const uint64_t before = progress::counters().live_translate.load(std::memory_order_relaxed);
+        const LatteTranslation* t = &cached_shader(state);
+        inline_why_.note(why, progress::counters().live_translate.load(std::memory_order_relaxed) -
+                                  before);
+        return t;
+    }
+    void inline_why_report() {
+        if (inline_why_on()) {
+            std::fprintf(stderr, "%s load_async=%llu\n", inline_why_.line(swap_count_).c_str(),
+                         static_cast<unsigned long long>(load_block_async_));
+        }
     }
 
     static std::pair<SDL_GPUVertexElementFormat, uint32_t>
@@ -10120,6 +10160,7 @@ private:
             framelog::print("%s\n",
                          progress::live_count_line(progress::read(), swap_count_,
                                                    "periodic").c_str());
+            inline_why_report();
             if (content_first_on()) {  // wwhdperf
                 std::fprintf(stderr,
                              "SHADER-CONTENT-FIRST swap=%llu shared=%llu addr_keys=%zu contents=%zu\n",
@@ -10301,7 +10342,7 @@ private:
                 load_block_logged_active_ = load_block_.active();
                 std::fprintf(stderr,
                              "LOAD-BLOCK %s reason=%s swap=%llu episodes=%llu expired=%llu "
-                             "episode_opens=%llu opens_total=%llu inline_builds=%llu\n",
+                             "episode_opens=%llu opens_total=%llu inline_builds=%llu async_sent=%llu\n",
                              load_block_logged_active_ ? "open" : "closed",
                              loadblock::reason_name(load_block_logged_active_
                                                         ? load_block_.open_reason()
@@ -10311,7 +10352,8 @@ private:
                              static_cast<unsigned long long>(load_block_.expired()),
                              static_cast<unsigned long long>(load_block_.episode_opens()),
                              static_cast<unsigned long long>(opens),
-                             static_cast<unsigned long long>(load_block_inline_));
+                             static_cast<unsigned long long>(load_block_inline_),
+                             static_cast<unsigned long long>(load_block_async_));
             }
         }
         if (present_hold_step(load_view.show)) {
@@ -10946,6 +10988,7 @@ private:
                     std::fprintf(stderr, "%s\n",
                                  progress::live_count_line(progress::read(), swap_count_,
                                                            "exit-swap").c_str());
+                    inline_why_report();
                     std::fprintf(stderr, "EXIT-SWAP swap=%llu reached\n",
                                  static_cast<unsigned long long>(swap_count_));
                     std::fflush(stderr);
@@ -13839,6 +13882,8 @@ private:
     loadblock::Window load_block_{loadblock::config_from_env(
         [](const char* k) { return std::getenv(k); })};
     uint64_t load_block_inline_{};
+    uint64_t load_block_async_{};      // inltrans: window misses sent to the pool
+    inlinewhy::Counts inline_why_;     // inltrans NWIIU_SHADER_INLINE_WHY
     uint64_t load_block_opens_base_{};
     bool load_block_logged_active_{};
     uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
