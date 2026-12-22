@@ -732,6 +732,108 @@ void test_phase_grace() {
     const auto start = capped.now;
     p->swap(1, 7);
     test::require(capped.now - start >= 33'333'333, "phase does not bypass frame cap");
+
+}
+
+// pace60: NWIIU_VSYNC_GRID=fixed. Guest loop as Yoshi runs it with NWIIU_PACE_VSYNC_SLEEP=1:
+// work, GX2SwapScanBuffers (swap_wait: block to the previous flip's vblank, wake late by
+// `wake_ns`; then swap = present), GX2WaitForVsync (vsync_wait, grace may return at once).
+struct LoopResult {
+    std::vector<int64_t> presents;
+    double fps{};
+    int over20{}, over34{}, under_half{};
+};
+template <class WorkFn>
+LoopResult run_guest_loop(bool fixed, double cap, int frames, int64_t wake_ns, WorkFn work,
+                          int64_t* t0_drift = nullptr, int64_t debt_ns = SwapPacer::kFixedDebtNs) {
+    Fake a;
+    auto p = a.make(cap);
+    p->set_vsync_grace_ns(4000000);
+    p->set_fixed_grid(fixed, debt_ns);
+    LoopResult r;
+    int64_t first_vblank1 = -1;
+    for (int i = 0; i < frames; ++i) {
+        a.now += work(i);
+        const auto s = p->swap_wait(1);
+        if (s.remaining_ns() > SwapPacer::kSlackNs) a.now = s.deadline_ns + wake_ns;
+        p->swap(1);
+        r.presents.push_back(a.now);
+        if (first_vblank1 < 0) first_vblank1 = p->vblank_time(1);
+        const auto v = p->vsync_wait(0);
+        if (v.remaining_ns() > 0) a.now = v.deadline_ns + wake_ns;
+    }
+    if (t0_drift) *t0_drift = p->vblank_time(1) - first_vblank1;
+    for (size_t i = 1; i < r.presents.size(); ++i) {
+        const int64_t d = r.presents[i] - r.presents[i - 1];
+        r.over20 += d > 20000000;
+        r.over34 += d > 34000000;
+        r.under_half += d < kP / 2;
+    }
+    r.fps = rate(r.presents);
+    return r;
+}
+
+void test_vsync_grid_fixed() {
+    using nwii::runtime::parse_vsync_grid_fixed;
+    test::require(parse_vsync_grid_fixed("fixed") && !parse_vsync_grid_fixed(nullptr) &&
+                      !parse_vsync_grid_fixed("") && !parse_vsync_grid_fixed("slide") &&
+                      !parse_vsync_grid_fixed("fixed2"),
+                  "VSYNC_GRID parser: only 'fixed'");
+    using nwii::runtime::parse_vsync_grid_debt_ns;
+    test::require(parse_vsync_grid_debt_ns(nullptr) == SwapPacer::kFixedDebtNs &&
+                      parse_vsync_grid_debt_ns("8000") == 8000000 &&
+                      parse_vsync_grid_debt_ns("20000") == SwapPacer::kFixedDebtNs &&
+                      parse_vsync_grid_debt_ns("x") == SwapPacer::kFixedDebtNs,
+                  "VSYNC_GRID_DEBT_US parser");
+    // 1. Steady 10 ms frames after one late frame, 0.3 ms wake overshoot, 60 fps cap (the
+    //    launcher words). The late frame puts the loop in the phase Yoshi runs in (the swap
+    //    blocks to the vblank every frame, the vsync wait after it is taken by grace): the
+    //    sliding grid then loses the overshoot every frame (PACE-STATS: swap_blocks and
+    //    grace_hits ~59/s); the fixed grid keeps the vblank rate.
+    auto steady = [](int i) { return int64_t{i == 1 ? 19500000 : 10000000}; };
+    const auto slide = run_guest_loop(false, 60.0, 1200, 300000, steady);
+    int64_t drift = -1;
+    const auto fixed = run_guest_loop(true, 60.0, 1200, 300000, steady, &drift);
+    test::require(slide.fps < 59.0, "sliding grid + cap: wake overshoot costs rate");
+    test::require(fixed.fps > 59.85 && fixed.fps < 59.95 && fixed.over20 <= 1,
+                  "fixed grid: steady frames hold 59.94");
+    test::require(drift == 0, "fixed grid: t0 never moves");
+    // 2. One 19.5 ms frame every 50: shown late, the next one comes early (catch-up), the rate holds.
+    auto late = [](int i) { return int64_t{i % 50 == 49 ? 19500000 : 10000000}; };
+    const auto fl = run_guest_loop(true, 60.0, 1200, 300000, late, &drift);
+    test::require(fl.fps > 59.8 && drift == 0, "fixed grid: single late frames keep the rate");
+    test::require(fl.over34 == 0 && fl.under_half == 0, "fixed grid: no lost vblank, no burst");
+    bool catch_up = false;
+    for (size_t i = 50; i + 1 < fl.presents.size(); ++i)
+        if (fl.presents[i] - fl.presents[i - 1] > kP + 1000000)
+            catch_up |= fl.presents[i + 1] - fl.presents[i] < kP - 1000000;
+    test::require(catch_up, "fixed grid: the frame after a late one is short");
+    // 3. Burst of 3 late frames every 100: the debt window (default 12 ms) carries the burst
+    //    (each frame ~19 ms, no lost vblank), never a present faster than half a vblank, grid
+    //    unmoved. With only the 4 ms grace as window the 2nd frame of a burst misses it.
+    auto burst = [](int i) { return int64_t{i % 100 >= 97 ? 19000000 : 10000000}; };
+    const auto fb = run_guest_loop(true, 60.0, 1200, 300000, burst, &drift);
+    test::require(fb.over34 == 0 && fb.under_half == 0 && drift == 0 && fb.fps > 59.85,
+                  "fixed grid: bursts of late frames keep the rate");
+    const auto fb4 = run_guest_loop(true, 60.0, 1200, 300000, burst, nullptr, 4000000);
+    test::require(fb4.fps < fb.fps && fb4.over34 == 0, "fixed grid: a 4 ms window loses vblanks in bursts");
+    // 3b. Debt stays bounded: frames of 30 ms (over a whole vblank late each) still flip at
+    //     most once per vblank and never faster than the grid.
+    auto slow = [](int) { return int64_t{30000000}; };
+    const auto fsl = run_guest_loop(true, 60.0, 600, 300000, slow, &drift);
+    test::require(fsl.fps <= 59.95 && fsl.under_half == 0 && drift == 0, "fixed grid: slow frames bounded");
+    // 4. 60 ms stall every 300: the frames after it are back on the original grid.
+    auto stall = [](int i) { return int64_t{i % 300 == 299 ? 60000000 : 10000000}; };
+    const auto fs = run_guest_loop(true, 60.0, 1200, 300000, stall, &drift);
+    test::require(drift == 0 && fs.under_half == 0 && fs.fps > 59.0,
+                  "fixed grid: long stall, no burst after it, grid unmoved");
+    // 5. A cap below the vblank rate still binds on the fixed grid.
+    const auto c30 = run_guest_loop(true, 30.0, 300, 300000, steady);
+    test::require(c30.fps < 30.05, "fixed grid: 30 fps cap still applies");
+    // Default (sliding) unchanged: the flag is off unless set.
+    Fake a;
+    auto p = a.make();
+    test::require(!p->fixed_grid() && p->fixed_grace_hits() == 0, "fixed grid default off");
 }
 
 int main() {
@@ -762,5 +864,6 @@ int main() {
     test_vsync_grace_counts_each_vblank_once();
     test_vsync_grace_interval_limit();
     test_vsync_grace_recover();
+    test_vsync_grid_fixed();
     return 0;
 }
