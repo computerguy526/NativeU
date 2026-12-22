@@ -34,7 +34,7 @@ SpvCompilationResult Compiler::CompileGlslToSpv(const std::string& source, shade
     char hex[17];
     nwii::nx::hex16(key, hex);
     const char* dir = std::getenv("NWIIU_NX_SPV_DIR");
-    const std::string path = std::string(dir && dir[0] ? dir : "/switch/nxport-yoshi/spv") + "/" + hex + ".spv";
+    const std::string path = (dir && dir[0] ? std::string(dir) : nwii::nx::title::path("spv")) + "/" + hex + ".spv";
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fseek(f, 0, SEEK_END);
         const long size = std::ftell(f);

@@ -1,5 +1,5 @@
 // nxhwdbg: boot breadcrumbs that survive a console reset. Each mark is one line appended to
-// sdmc:/nxport/yoshi_boot.txt with open + write + fflush + fsync (fsFileFlush) + close, so the FAT size of the file is
+// sdmc:/nxport/<slug>_boot.txt with open + write + fflush + fsync (fsFileFlush) + close, so the FAT size of the file is
 // committed on the card before the next step runs (a plain fflush leaves the size at 0 until the file is closed: the
 // first hardware try 2026-12-22 left three 0-byte logs). Pure helpers here (host-tested); the writer is nx::boot_mark.
 #pragma once

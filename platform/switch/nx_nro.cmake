@@ -3,8 +3,18 @@ function(nwiiu_nx_nro name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE nwiiu_recomp ${DEKO3D_LIB})
     target_link_options(${name} PRIVATE -Wl,--gc-sections -Wl,-Map,${name}.map)
-    nx_generate_nacp(${name}.nacp NAME "${name}" AUTHOR "NativeU" VERSION "0.1-nxm1")
-    nx_create_nro(${name} NACP ${name}.nacp)
+    # pmnx: hbmenu title + icon per title build (NWIIU_NX_APP_TITLE / NWIIU_NX_ICON, a 256x256 JPEG made from the
+    # USER's own meta/iconTex.tga; never in the repo). Default: the target name and the libnx icon.
+    set(app_title "${name}")
+    if(NWIIU_NX_APP_TITLE AND NOT name MATCHES "_interp$|selftest")
+        set(app_title "${NWIIU_NX_APP_TITLE}")
+    endif()
+    nx_generate_nacp(${name}.nacp NAME "${app_title}" AUTHOR "NativeU" VERSION "0.1-nxm1")
+    if(NWIIU_NX_ICON AND NOT name MATCHES "_interp$|selftest")
+        nx_create_nro(${name} NACP ${name}.nacp ICON ${NWIIU_NX_ICON})
+    else()
+        nx_create_nro(${name} NACP ${name}.nacp)
+    endif()
     # Application-mode ExeFS (main + main.npdm in a PFS0): 39-bit address space and a 128 MiB system resource,
     # so svcMapPhysicalMemory backs the guest window. Ryujinx loads it as "NSP" without keys.
     nx_create_exefs(${name}_nsp TARGET ${name} CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/nxm1_app.json)

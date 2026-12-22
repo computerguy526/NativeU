@@ -125,6 +125,22 @@ add_library(nwiiu_recomp STATIC ${NU}/nWiiURecomp/src/runner_cli.cpp)
 target_include_directories(nwiiu_recomp PUBLIC ${NU}/nWiiURecomp/include)
 target_link_libraries(nwiiu_recomp PUBLIC nwiiu_runtime)
 
+# ---- per-title build (pmnx) ----
+# NWIIU_NX_TITLE: slug of the SD folder sdmc:/switch/nxport-<slug>/ and of the NRO (<slug>_nx.nro); NWIIU_NX_RPX:
+# default executable name in <root>/content/code (see include/nx/title_paths.h). Yoshi (the defaults) keeps its paths.
+set(NWIIU_NX_TITLE "yoshi" CACHE STRING "title slug: SD folder switch/nxport-<slug>, NRO <slug>_nx")
+set(NWIIU_NX_RPX "pj023.rpx" CACHE STRING "default RPX name under content/code")
+set(NWIIU_NX_APP_TITLE "" CACHE STRING "hbmenu title of the title NRO (empty = target name)")
+set(NWIIU_NX_ICON "" CACHE FILEPATH "256x256 JPEG icon of the title NRO (empty = libnx default)")
+if(NOT NWIIU_NX_TITLE MATCHES "^[a-z0-9][a-z0-9-]*$")
+    message(FATAL_ERROR "NWIIU_NX_TITLE must be lower-case letters, digits and '-' (got '${NWIIU_NX_TITLE}')")
+endif()
+set(NX_TITLE_NRO ${NWIIU_NX_TITLE}_nx)
+string(REPLACE "-" "_" NX_TITLE_NRO "${NX_TITLE_NRO}")
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "NWIIU_NX_TITLE_SLUG=\"${NWIIU_NX_TITLE}\"")
+message(STATUS "nx title ${NWIIU_NX_TITLE} (sdmc:/switch/nxport-${NWIIU_NX_TITLE}, ${NX_TITLE_NRO}.nro, rpx ${NWIIU_NX_RPX})")
+
 # ---- NROs ----
 include(${CMAKE_CURRENT_SOURCE_DIR}/nx_nro.cmake)
 nwiiu_nx_nro(nxm1_selftest ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_selftest_main.cpp)
@@ -152,12 +168,12 @@ if(NWIIU_NX_GENERATED)
     if(NOT NWIIU_NX_SDL3_INCLUDE)
         message(FATAL_ERROR "nxm2: the title runner needs -DNWIIU_NX_SDL3_INCLUDE (SDL3 headers)")
     endif()
-    nwiiu_nx_nro(yoshi_nx ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
-    target_include_directories(yoshi_nx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
-    target_link_libraries(yoshi_nx PRIVATE nwiiu_sdl_nx)
-    nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
-    target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
-    target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
+    nwiiu_nx_nro(${NX_TITLE_NRO} ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
+    target_include_directories(${NX_TITLE_NRO} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    target_link_libraries(${NX_TITLE_NRO} PRIVATE nwiiu_sdl_nx)
+    nwiiu_nx_nro(${NX_TITLE_NRO}_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
+    target_include_directories(${NX_TITLE_NRO}_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    target_link_libraries(${NX_TITLE_NRO}_interp PRIVATE nwiiu_sdl_nx)
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS
-        "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
+        "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"" "NWIIU_NX_RPX_NAME=\"${NWIIU_NX_RPX}\"")
 endif()

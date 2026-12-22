@@ -11,6 +11,11 @@
 #include "nx/thread_plan.h"
 #include "runtime/thread_role.h"
 
+#ifndef NWIIU_NX_TITLE_SLUG
+#define NWIIU_NX_TITLE_SLUG "yoshi"
+#endif
+const char* nwii::nx::title::slug() { return NWIIU_NX_TITLE_SLUG; }  // pmnx: nx/title_paths.h
+
 #include <switch.h>
 #include <malloc.h>
 #include <sys/mman.h>
@@ -229,7 +234,7 @@ void boot_mark(const char* stage, bool full) {
     const unsigned seq = ++g_boot_seq;
     bootlog::format_line(line, sizeof line, seq, ms, stage, m, full || seq == 1);
     mkdir("sdmc:/nxport", 0777);
-    if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
+    if (FILE* f = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a")) {
         if (seq == 1) std::fprintf(f, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
         std::fprintf(f, "%s\n", line);
         std::fflush(f);
@@ -274,7 +279,7 @@ namespace {
 int g_early_env_lines = -2;
 __attribute__((constructor(101))) void nx_early_env() {
     boot_mark("ctor101: sdmc mounted, libnx init done (first user code)", true);
-    g_early_env_lines = load_env_file("/switch/nxport-yoshi/env.txt");
+    g_early_env_lines = load_env_file(nwii::nx::title::path("env.txt").c_str());
     // nxm2b: bring-up defaults fill only names env.txt left unset (nx/env_defaults.h)
     apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
                        [](const char* n, const char* v) { setenv(n, v, 0); });
@@ -473,7 +478,7 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
         std::fflush(g_log);
         fsync(fileno(g_log));
     }
-    if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
+    if (FILE* f = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a")) {
         std::fprintf(f, "%s\n", text);
         std::fflush(f);
         fsync(fileno(f));
