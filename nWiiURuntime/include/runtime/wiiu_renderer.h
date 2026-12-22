@@ -62,6 +62,7 @@
 #include "runtime/frame_spike.h"
 #include "runtime/load_block.h"
 #include "runtime/inline_why.h"
+#include "runtime/translate_dedupe.h"
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
@@ -3581,6 +3582,7 @@ private:
         std::vector<uint32_t> vs_regs, ps_regs;
         std::vector<uint8_t> vs, ps, fs;
         uint32_t ps_cube_mask{};
+        bool operator==(const OwnedShaderInput&) const = default;  // inltrans2 dedupe
         LatteShaderInput view() const {
             LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
             input.ps_cube_mask = ps_cube_mask;
@@ -5257,6 +5259,34 @@ private:
             ready_translations_.erase(ready);
             return result;
         };
+        // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE: one job per content; this address
+        // adopts the shared result once its own input is byte-identical.
+        bool dedupe = async_dedupe_on() && !translate_dedupe_.collided(content);
+        const auto adopt_deduped = [&]() -> const LatteTranslation* {
+            if (!dedupe || !translate_dedupe_.ready(content)) {
+                return nullptr;
+            }
+            const auto hit = translate_dedupe_.find(content, read_shader_input(state));
+            if (hit.what == transdedupe::Find::collision) {
+                dedupe = false;  // this content keys per address from now on
+                return nullptr;
+            }
+            if (hit.what != transdedupe::Find::match) {
+                return nullptr;
+            }
+            if (content_first_on()) {
+                drawprep::memo_note_content(shader_content_memo_, content, hit.result,
+                                            kShaderContentMemoCap);
+            }
+            if (shader_translations_.size() >= kAsyncMemoCap) {
+                uncached_shader_ = hit.result;
+                return uncached_shader_.get();
+            }
+            return shader_translations_.emplace(key, hit.result).first->second.get();
+        };
+        if (const auto* hit = adopt_deduped()) {
+            return hit;
+        }
         if (const auto* hit = adopt()) {
             return hit;
         }
@@ -5296,21 +5326,33 @@ private:
         if (load_block_.active()) {
             ++load_block_async_;
         }
-        const shader_async::Key akey{
-            shader_async::kKindTranslate,
-            static_cast<uint64_t>(state.vertex_shader_address) |
-                static_cast<uint64_t>(state.pixel_shader_address) << 32,
-            state.fetch_shader_address, content, 0};
+        const shader_async::Key akey = transdedupe::job_key(
+            shader_async::kKindTranslate, dedupe, state.vertex_shader_address,
+            state.pixel_shader_address, state.fetch_shader_address, content);
         auto owned = std::make_shared<OwnedShaderInput>(read_shader_input(state));
         const uint32_t pixel_address = state.pixel_shader_address;
-        auto job = [this, key, owned, pixel_address] {
-            progress::t_replay_thread = true;  // not a render-thread stall
-            glsl_dump_ps(pixel_address, owned->view());
-            auto translated = translate_input(owned->view());
-            std::lock_guard lock(ready_translations_mutex_);
-            ready_translations_.emplace(key, std::move(translated));
-        };
+        std::function<void()> job;
+        if (dedupe) {
+            job = [this, content, owned, pixel_address] {
+                progress::t_replay_thread = true;  // not a render-thread stall
+                glsl_dump_ps(pixel_address, owned->view());
+                auto translated =
+                    std::make_shared<const LatteTranslation>(translate_input(owned->view()));
+                translate_dedupe_.publish(content, owned, std::move(translated));
+            };
+        } else {
+            job = [this, key, owned, pixel_address] {
+                progress::t_replay_thread = true;  // not a render-thread stall
+                glsl_dump_ps(pixel_address, owned->view());
+                auto translated = translate_input(owned->view());
+                std::lock_guard lock(ready_translations_mutex_);
+                ready_translations_.emplace(key, std::move(translated));
+            };
+        }
         const auto probe = [&] {
+            if (dedupe) {
+                return translate_dedupe_.ready(content);
+            }
             std::lock_guard lock(ready_translations_mutex_);
             return ready_translations_.count(key) != 0;
         };
@@ -5318,7 +5360,7 @@ private:
         case shader_async::Verdict::skip:
             return nullptr;
         case shader_async::Verdict::ready:
-            if (const auto* hit = adopt()) {
+            if (const auto* hit = dedupe ? adopt_deduped() : adopt()) {
                 return hit;
             }
             return inline_translate(state, inlinewhy::Reason::ready_lost);
@@ -5331,6 +5373,15 @@ private:
     // inltrans NWIIU_SHADER_INLINE_WHY=1: per-reason in-line census (off = plain cached_shader).
     static bool inline_why_on() {
         static const bool on = inlinewhy::flag_on(NWII_CACHED_GETENV("NWIIU_SHADER_INLINE_WHY"));
+        return on;
+    }
+    // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE=1 (default off): see runtime/translate_dedupe.h.
+    static bool async_dedupe_on() {
+        static const bool on = [] {
+            const bool v = transdedupe::flag_on(NWII_CACHED_GETENV("NWIIU_SHADER_ASYNC_DEDUPE"));
+            if (v) std::fprintf(stderr, "SHADER-ASYNC-DEDUPE on (one translate job per content)\n");
+            return v;
+        }();
         return on;
     }
     static bool load_block_async_on() {
@@ -5352,6 +5403,14 @@ private:
         return t;
     }
     void inline_why_report() {
+        if (async_dedupe_on()) {
+            std::fprintf(stderr,
+                         "SHADER-ASYNC-DEDUPE swap=%llu entries=%zu fanned=%llu collisions=%llu evicted=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), translate_dedupe_.size(),
+                         static_cast<unsigned long long>(translate_dedupe_.fanned()),
+                         static_cast<unsigned long long>(translate_dedupe_.collisions()),
+                         static_cast<unsigned long long>(translate_dedupe_.evicted()));
+        }
         if (inline_why_on()) {
             std::fprintf(stderr, "%s load_async=%llu\n", inline_why_.line(swap_count_).c_str(),
                          static_cast<unsigned long long>(load_block_async_));
@@ -13590,6 +13649,8 @@ private:
     shader_async::SwapBudget async_disk_hit_swap_;
     std::unordered_map<uint64_t, SharedTranslation> shader_content_memo_;  // pmspike
     std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
+    // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE: content -> (input, translation), own lock.
+    transdedupe::Table<OwnedShaderInput, LatteTranslation> translate_dedupe_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
              LatteTranslation>
         ready_translations_;
