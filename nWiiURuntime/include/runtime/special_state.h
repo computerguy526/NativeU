@@ -17,9 +17,11 @@
 // of every host colour target at the bound depth image (no raster, no host
 // depth texture), drops the self-aliased depth attachment of later draws, and
 // keys PREP-DRAW reuse by the flags. States 0/1/2: census only.
+// NWIIU_SPECIAL_WINDOW=1 (needs the word above): state-0 window-space rects, below.
 // Word off (default) = legacy behaviour bit for bit. Pure logic, unit-tested in
 // tests/special_state_test.cpp.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -98,6 +100,57 @@ inline bool depth_aliases_color(bool word, uint32_t depth_image, const uint32_t*
 inline bool prep_key_word(bool word, uint16_t flags, uint64_t& out) {
     if (!word) return false;
     out = 0x5E5E'0000'0000ull ^ flags;
+    return true;
+}
+
+// seamfable 2026-12-22: state 0 window-space rects (NWIIU_SPECIAL_WINDOW=1).
+//
+// GX2SetSpecialState(0, on) writes PA_CL_VTE_CNTL = 0x300 (no viewport scale /
+// offset: the vertex shader's position is taken as WINDOW coordinates, pixels
+// from the top-left, z as depth) and PA_CL_CLIP_CNTL = clip off + DX clip
+// space (Cemu: GX2_State.cpp _setSpecialState0; its vertex shaders then end in
+// pos.xy * 2/size - 1). The statically linked clear helper draws one rect list
+// (3 corners; the 4th is derived) whose vertex shader has no attributes and
+// returns VS uniform register [vertex id]. Run as an ordinary clip-space draw
+// the pixel rect (0,0)-(w,h) is clipped to clip [0,1]^2: only the top-right
+// quarter of the target is cleared and the other three keep stale content.
+//
+// window_rect_draw: the draw shape this path handles (everything else stays
+// legacy). window_rect_to_clip: rewrites registers 0..3 (16 words, float bits)
+// to the clip-space corners of the same rect for a full-target viewport, as a
+// perimeter quad for the renderer's (0,1,2)(0,2,3) rect expansion, keeping
+// the winding the legacy draw had on screen (so face culling is unchanged),
+// z as is (the caller selects half-Z), w = 1. Returns false and leaves the
+// words when the three corners are not an axis-aligned pixel rect.
+inline bool window_rect_draw(bool word, uint16_t flags, uint32_t mode, uint32_t count, bool indexed,
+                             uint32_t first_vertex, size_t vertex_inputs, size_t vertex_samplers) {
+    return word && on(flags, kClear) && !on(flags, kClearAsDepth) && mode == 0x11 && count == 4 &&
+           !indexed && first_vertex == 0 && vertex_inputs == 0 && vertex_samplers == 0;
+}
+
+inline bool window_rect_to_clip(uint32_t* c, size_t words, float target_w, float target_h) {
+    if (c == nullptr || words < 16 || !(target_w > 0.0f) || !(target_h > 0.0f)) return false;
+    float p[3][4];
+    std::memcpy(p, c, sizeof p);
+    for (const auto& v : p) {
+        for (unsigned i = 0; i < 3; ++i) {
+            if (!(v[i] >= -65536.0f && v[i] <= 65536.0f)) return false;  // also rejects NaN
+        }
+    }
+    const float x0 = std::min({p[0][0], p[1][0], p[2][0]}), x1 = std::max({p[0][0], p[1][0], p[2][0]});
+    const float y0 = std::min({p[0][1], p[1][1], p[2][1]}), y1 = std::max({p[0][1], p[1][1], p[2][1]});
+    if (!(x1 > x0) || !(y1 > y0)) return false;
+    for (const auto& v : p) {  // each vertex on a corner of the box
+        if ((v[0] != x0 && v[0] != x1) || (v[1] != y0 && v[1] != y1)) return false;
+    }
+    const float area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+    if (area == 0.0f) return false;  // two vertices on one corner
+    const float l = x0 * 2.0f / target_w - 1.0f, r = x1 * 2.0f / target_w - 1.0f;
+    const float t = 1.0f - y0 * 2.0f / target_h, b = 1.0f - y1 * 2.0f / target_h;
+    const float z = p[0][2];
+    const float ccw[4][4] = {{l, b, z, 1.0f}, {r, b, z, 1.0f}, {r, t, z, 1.0f}, {l, t, z, 1.0f}};
+    const float cw[4][4] = {{l, b, z, 1.0f}, {l, t, z, 1.0f}, {r, t, z, 1.0f}, {r, b, z, 1.0f}};
+    std::memcpy(c, area > 0.0f ? ccw : cw, sizeof ccw);
     return true;
 }
 

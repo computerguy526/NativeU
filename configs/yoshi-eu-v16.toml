@@ -79,6 +79,11 @@ NWIIU_IDLE_SKIP_TIED_US = "0"
 # chain head was never cleared and stale content was blurred over the frame (washed-out picture). 1 = treat
 # a state-8 draw as a full-surface clear of the colour targets at that base. runtime/special_state.h.
 NWIIU_SPECIAL_STATE = "1"
+# seamfable 2026-12-22: special state 0 (fast clear) rects are in window coordinates (pixels). Drawn as clip
+# space, the helper's full-target rect cleared only the top-right quarter: the post chain's R8G8 offset map kept
+# stale values in three quarters and the composite shifted them (jagged joins at x=640 / y=360 on the title and
+# the world map). 1 = convert the corner registers to clip space. Needs NWIIU_SPECIAL_STATE. runtime/special_state.h.
+NWIIU_SPECIAL_WINDOW = "1"
 # yoshiroll2 2026-12-21: the map -> level paper roll is a chain of 7 stream-out passes per frame (each
 # reads the previous pass's buffer). The render thread copied each queued pass's input at queue time,
 # before the producing pass had run: one frame of lag per hop, and when the chain's active pass moved
