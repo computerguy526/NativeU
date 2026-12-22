@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -394,6 +395,18 @@ static uint32_t msl_slot(uint64_t hash) {
   return slot;
 }
 
+static int msl_keep(uint64_t hash, char *msl, void *context) {
+  int *loaded = context;
+  uint32_t slot = msl_slot(hash);
+  if (msl_slots[slot].hash) {
+    free(msl);
+  } else {
+    msl_slots[slot].hash = hash, msl_slots[slot].msl = msl;
+    ++*loaded;
+  }
+  return *loaded < MSL_SLOTS / 2;
+}
+
 static void msl_cache_open(void) {
   const char *folder = getenv("WII_RECOMP_SHADER_CACHE"), *off = getenv("WII_RECOMP_NO_SHADER_CACHE");
   if (!folder || !*folder || (off && *off && strcmp(off, "0"))) return;
@@ -403,18 +416,15 @@ static void msl_cache_open(void) {
   FILE *in = fopen(path, "rb");
   int loaded = 0;
   if (in) {
-    uint64_t hash;
-    uint32_t bytes;
-    while (fread(&hash, sizeof hash, 1, in) == 1 && fread(&bytes, sizeof bytes, 1, in) == 1 && bytes < (1u << 22) && loaded < MSL_SLOTS / 2) {
-      char *msl = malloc(bytes + 1);
-      if (fread(msl, 1, bytes, in) != bytes) { free(msl); break; }
-      msl[bytes] = 0;
-      uint32_t slot = msl_slot(hash);
-      if (msl_slots[slot].hash) { free(msl); continue; }
-      msl_slots[slot].hash = hash, msl_slots[slot].msl = msl;
-      loaded++;
-    }
+    long whole = gx_metal_cache_read(in, msl_keep, &loaded);
+    fseek(in, 0, SEEK_END);
+    long size = ftell(in);
     fclose(in);
+    // A record cut short (a run stopped while writing it) would hide every one added after
+    // it from later runs: cut it off first. A full table leaves the rest as it is.
+    if (loaded < MSL_SLOTS / 2 && whole < size && truncate(path, whole) == 0) {
+      fprintf(stderr, "shader cache: metal-msl.bin cut back from %ld to %ld bytes, past a broken record\n", size, whole);
+    }
   }
   msl_file = fopen(path, "ab");
   if (loaded) fprintf(stderr, "shader cache: %d metal stages kept from earlier runs\n", loaded);

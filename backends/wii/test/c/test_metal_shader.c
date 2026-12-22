@@ -19,6 +19,17 @@ static char *translate(int kind, const char *text, uint32_t *inputs) {
   return msl;
 }
 
+static int kept_count;
+static uint64_t kept_hashes[4];
+
+static int keep_one(uint64_t hash, char *msl, void *context) {
+  (void)context;
+  if (kept_count < 4) kept_hashes[kept_count] = hash;
+  kept_count++;
+  free(msl);
+  return 1;
+}
+
 int main(void) {
   const char *fragment =
     "GX_EARLY_TESTS\n"
@@ -81,6 +92,28 @@ int main(void) {
   // A stage is known by its text and kind.
   CHECK(gx_metal_text_hash(GX_STAGE_VERTEX, "a", 1) != gx_metal_text_hash(GX_STAGE_FRAGMENT, "a", 1));
   CHECK(gx_metal_text_hash(GX_STAGE_VERTEX, "a", 1) == gx_metal_text_hash(GX_STAGE_VERTEX, "a", 1));
+
+  // The cache file: whole records are read and counted; one cut short is neither, so the
+  // file can be cut back to the whole ones before more are added after it.
+  FILE *file = tmpfile();
+  CHECK(file);
+  if (file) {
+    const char *texts[3] = {"first", "second", "third, cut short"};
+    long whole = 0;
+    for (int i = 0; i < 3; i++) {
+      uint64_t hash = 100 + (uint64_t)i;
+      uint32_t length = (uint32_t)strlen(texts[i]);
+      fwrite(&hash, sizeof hash, 1, file);
+      fwrite(&length, sizeof length, 1, file);
+      fwrite(texts[i], 1, i == 2 ? 5 : length, file);
+      if (i < 2) whole += (long)(sizeof hash + sizeof length + length);
+    }
+    rewind(file);
+    kept_count = 0;
+    CHECK(gx_metal_cache_read(file, keep_one, 0) == whole);
+    CHECK(kept_count == 2 && kept_hashes[0] == 100 && kept_hashes[1] == 101);
+    fclose(file);
+  }
   if (!failures) printf("ok\n");
   return failures != 0;
 }

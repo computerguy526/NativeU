@@ -116,3 +116,17 @@ done:
   shaderc_result_release(result);
   return out;
 }
+
+long gx_metal_cache_read(FILE *in, int (*keep)(uint64_t hash, char *msl, void *context), void *context) {
+  long whole = 0;
+  uint64_t hash;
+  uint32_t bytes;
+  while (fread(&hash, sizeof hash, 1, in) == 1 && fread(&bytes, sizeof bytes, 1, in) == 1 && bytes < (1u << 22)) {
+    char *msl = malloc((size_t)bytes + 1);
+    if (!msl || fread(msl, 1, bytes, in) != bytes) { free(msl); break; }
+    msl[bytes] = 0;
+    whole += (long)(sizeof hash + sizeof bytes + bytes);
+    if (!keep(hash, msl, context)) break;
+  }
+  return whole;
+}

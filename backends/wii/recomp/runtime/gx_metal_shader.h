@@ -10,6 +10,7 @@
 // Each function is called main0.
 #pragma once
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 
 enum {
@@ -29,3 +30,9 @@ char *gx_metal_translate(int kind, const char *source, size_t bytes, uint32_t *i
 
 // A 64-bit hash of a full text and its kind, never 0, for finding a stage again.
 uint64_t gx_metal_text_hash(int kind, const char *source, size_t bytes);
+
+// Reads the records of the MSL cache file (hash, length, text; see gx_metal.m) from `in`,
+// handing each text, in memory `keep` then owns, to `keep`, until it returns 0. Returns the
+// bytes of whole records read: a record cut short, as by a run stopped while writing one,
+// isn't counted, so the file can be cut back there before more records are added.
+long gx_metal_cache_read(FILE *in, int (*keep)(uint64_t hash, char *msl, void *context), void *context);
