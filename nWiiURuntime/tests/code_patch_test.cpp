@@ -30,7 +30,8 @@ constexpr uint32_t kCode = 0x02000000;
 //   +14 li r4,0             38800000
 //   +18 (end)               60000000
 const std::vector<uint32_t> kWords = {0x28030001, 0x41800010, 0x38800001, 0x38A0001E,
-                                      0x48000008, 0x38800000, 0x60000000};
+                                      0x48000008, 0x38800000, 0x60000000, 0x60000000,
+                                      0x60000000, 0x60000000, 0x60000000};
 constexpr uint32_t kBlt = kCode + 4;
 constexpr uint32_t kOld = 0x41800010;
 constexpr uint32_t kNew = 0x48000010;
@@ -102,7 +103,7 @@ void test_install_and_interpreter() {
         cpu.gpr[3] = r3;
         cpu.gpr[4] = 0xFF;
         executor.run(cpu, budget);
-        test::require(cpu.pc == kCode + 0x18, "reaches the end");
+        test::require(cpu.instruction_count == budget, "budget used (no spin on a refused block)");
         return cpu.gpr[4];
     };
     g_native_runs = 0;
@@ -129,9 +130,12 @@ void test_install_and_interpreter() {
     test::require(!cp::install(image.memory, cp::parse("again", "02000004:48000010>41800010")),
                   "an address is patched once");
     const int before = g_native_runs;
-    test::require(run(1, 3) == 0, "patched: request for 30 fps takes the 60 fps path");
+    // Budget >= the block's 5 instructions, so the executor does try the
+    // recompiled block: it must fall back to the interpreter, not re-dispatch
+    // the refusing block forever (the P1_on hang).
+    test::require(run(1, 6) == 0, "patched: request for 30 fps takes the 60 fps path");
     test::require(g_native_runs == before, "the recompiled block refused (interpreter ran)");
-    test::require(run(0, 3) == 0, "patched mode 0 unchanged");
+    test::require(run(0, 6) == 0, "patched mode 0 unchanged");
 
     // Save-state helpers.
     {
