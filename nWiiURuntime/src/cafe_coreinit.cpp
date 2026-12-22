@@ -26,7 +26,9 @@
 #include <stdexcept>
 #include <iterator>
 #include <set>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace nwii::runtime {
 namespace {
@@ -47,6 +49,35 @@ bool memcpy_fast_on() {
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
+}
+
+// nxbest3: the paged store (no arena: a Switch NRO) did OSBlockSet / OSBlockMove byte by byte through the checked
+// write8 path: OSBlockSet alone was 1.26 s per frame in the hardware load window (hw7). These copy page-sized chunks
+// through GuestMemory::write_bytes_bulk, which refuses (-> the byte loop) for traced/external/flat memories. Callers
+// validate the whole range first, so no partial-write fault differs from the byte loop.
+bool paged_bulk_fill(GuestMemory& memory, uint32_t destination, uint32_t count, uint8_t value, uint32_t pc) {
+    if (!memcpy_fast_on() || count == 0) return false;
+    std::array<uint8_t, 4096> chunk;
+    chunk.fill(value);
+    for (uint32_t done = 0; done < count;) {
+        const uint32_t n = std::min<uint32_t>(chunk.size(), count - done);
+        if (!memory.write_bytes_bulk(destination + done, std::span(chunk.data(), n), pc)) {
+            if (done == 0) return false;
+            for (uint32_t i = done; i < count; ++i) memory.write8(destination + i, value, pc);
+            return true;
+        }
+        done += n;
+    }
+    return true;
+}
+
+// memmove semantics for any overlap: the source is read whole before anything is written.
+bool paged_bulk_move(GuestMemory& memory, uint32_t destination, uint32_t source, uint32_t count, uint32_t pc) {
+    if (!memcpy_fast_on() || count == 0) return false;
+    std::vector<uint8_t> bytes(count);
+    memory.read_bytes(source, bytes, pc);
+    if (!memory.write_bytes_bulk(destination, bytes, pc)) return false;
+    return true;
 }
 
 // Opt-in queue provenance, including the original LR before an HLE reschedule.
@@ -3926,7 +3957,9 @@ runtime.register_handler(
             memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);
-            if (destination > source && destination - source < count) {
+            if (paged_bulk_move(memory, destination, source, count, cpu.pc)) {
+                // nxbest3: paged store, page-sized chunks
+            } else if (destination > source && destination - source < count) {
                 for (uint32_t remaining = count; remaining != 0; --remaining) {
                     memory.write8(
                         destination + remaining - 1,
@@ -3952,7 +3985,7 @@ runtime.register_handler(
                                   MemoryAccess::write);
             if (memcpy_fast_on() && memory.bulk_write_allowed()) {
                 memory.fill(destination, count, std::span{&value, 1}, cpu.pc);
-            } else {
+            } else if (!paged_bulk_fill(memory, destination, count, value, cpu.pc)) {
                 for (uint32_t index = 0; index < count; ++index) {
                     memory.write8(destination + index, value, cpu.pc);
                 }
