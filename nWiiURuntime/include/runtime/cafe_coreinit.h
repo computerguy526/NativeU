@@ -380,6 +380,7 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
                       const ExpandedHeap::MirrorRec& rec, uint32_t pc);
     void mirror_mutex(uint32_t address, const MutexState& state, uint32_t pc);
     HleAction lock_mutex(uint32_t address, CPUContext& cpu);
+    void yield_park_wake(uint32_t mutex_address);
     HleAction unlock_mutex(uint32_t address, CPUContext& cpu);
     HleAction try_lock_mutex(uint32_t address, CPUContext& cpu);
     uint32_t pointer_to_mutex(CPUContext& cpu, GuestMemory& memory) const;

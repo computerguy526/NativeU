@@ -1,5 +1,6 @@
 #include "runtime/memory_watch.h"
 #include "runtime/cafe_capture_policy.h"
+#include "runtime/yield_park.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/cafe_locale.h"
@@ -133,6 +134,27 @@ bool guest_string_equals(GuestMemory& memory, uint32_t address,
     return true;
 }
 } // namespace
+
+namespace {
+// lock60 NWIIU_YIELD_PARK=<us> (default off): yield back-off for empty guest
+// poll loops (see runtime/yield_park.h). _STREAK / _MAX_INS tune the policy.
+YieldPark* yield_park() {
+    static YieldPark* park = []() -> YieldPark* {
+        const char* us = std::getenv("NWIIU_YIELD_PARK");
+        if (us == nullptr || std::atoi(us) <= 0) return nullptr;
+        YieldPark::Config config;
+        config.park_ticks = static_cast<uint64_t>(std::atoi(us)) *
+                            (abi::kBusClockSpeed / 4) / 1'000'000ull;
+        if (const char* v = std::getenv("NWIIU_YIELD_PARK_STREAK")) config.streak = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("NWIIU_YIELD_PARK_MAX_INS")) config.max_instructions = std::strtoull(v, nullptr, 10);
+        std::fprintf(stderr, "YIELD-PARK on us=%s ticks=%llu streak=%u max_ins=%llu\n", us,
+                     static_cast<unsigned long long>(config.park_ticks), config.streak,
+                     static_cast<unsigned long long>(config.max_instructions));
+        return new YieldPark(config);
+    }();
+    return park;
+}
+}  // namespace
 
 CafeCoreinit::CafeCoreinit(
     ExecutionImage& image,
@@ -2837,6 +2859,18 @@ HleAction CafeCoreinit::try_lock_mutex(uint32_t address, CPUContext& cpu) {
     return HleAction::return_to_lr;
 }
 
+// lock60: wake threads YieldPark parked on this mutex's poll loop.
+void CafeCoreinit::yield_park_wake(uint32_t mutex_address) {
+    auto* park = yield_park();
+    if (park == nullptr || machine_ == nullptr || park->parked_count() == 0) return;
+    for (const uint32_t thread :
+         park->on_unlock(machine_->current_thread_address(), mutex_address)) {
+        if (machine_->is_waiting_on(thread, YieldPark::kWaitObject)) {
+            machine_->wake_thread(thread);
+        }
+    }
+}
+
 HleAction CafeCoreinit::unlock_mutex(uint32_t address, CPUContext& cpu) {
     auto& state = mutex(address, cpu.pc);
     if (machine_ == nullptr ||
@@ -4501,6 +4535,20 @@ runtime.register_handler(
                       cpu.pc);
             }
             cpu.pc = cpu.lr;
+            if (auto* park = yield_park(); park != nullptr &&
+                machine_->host_thread_count() == 0 &&
+                park->on_yield(machine_->current_thread_address(), cpu.lr,
+                               cpu.instruction_count)) {
+                machine_->sleep_current_on(YieldPark::kWaitObject,
+                                           park->config().park_ticks);
+                if ((park->stats().parks & 0x3FFFu) == 0) {
+                    std::fprintf(stderr, "YIELD-PARK parks=%llu early_wakes=%llu yields=%llu\n",
+                                 static_cast<unsigned long long>(park->stats().parks),
+                                 static_cast<unsigned long long>(park->stats().early_wakes),
+                                 static_cast<unsigned long long>(park->stats().yields));
+                }
+                return HleAction::reschedule;
+            }
             // Host-thread mode: when no other thread could take this core,
             // a yield is a no-op; skip the slice exit and scheduler round.
             if (machine_->host_thread_count() != 0 &&
@@ -5236,11 +5284,17 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSLockMutex",
         [this](CPUContext& cpu, GuestMemory&) {
+            if (auto* park = yield_park(); park != nullptr && machine_ != nullptr) {
+                park->on_lock(machine_->current_thread_address(), cpu.gpr[3]);
+            }
             return lock_mutex(cpu.gpr[3], cpu);
         });
 runtime.register_handler(
     "coreinit", "OSFastMutex_Lock",
     [this](CPUContext& cpu, GuestMemory&) {
+        if (auto* park = yield_park(); park != nullptr && machine_ != nullptr) {
+            park->on_lock(machine_->current_thread_address(), cpu.gpr[3]);
+        }
         return lock_fast_mutex(cpu.gpr[3], cpu);
     });
     runtime.register_handler(
@@ -5291,12 +5345,18 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSUnlockMutex",
         [this](CPUContext& cpu, GuestMemory&) {
-            return unlock_mutex(cpu.gpr[3], cpu);
+            const uint32_t address = cpu.gpr[3];
+            const auto action = unlock_mutex(address, cpu);
+            yield_park_wake(address);
+            return action;
         });
 runtime.register_handler(
     "coreinit", "OSFastMutex_Unlock",
     [this](CPUContext& cpu, GuestMemory&) {
-        return unlock_fast_mutex(cpu.gpr[3], cpu);
+        const uint32_t address = cpu.gpr[3];
+        const auto action = unlock_fast_mutex(address, cpu);
+        yield_park_wake(address);
+        return action;
     });
     runtime.register_handler(
         "coreinit", "__gh_set_errno",
