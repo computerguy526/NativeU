@@ -10,7 +10,7 @@
 // and counted in `rejected`.
 // Route segments (FakeHidRoute): ';' starts a new segment "@<file substring>|<presses>". The first segment runs from
 // the first poll; segment k takes over (its clock restarts) the first time the game opens a file whose path contains
-// its substring, after segment k-1 started. Same idea as the pad script's @file: markers, but below SDL.
+// its substring, after segment k-1 started (segments never skip). Same idea as the pad script's @file: markers, but below SDL.
 //   A:0:1200:120;@WORLDMAP_000|A:3000:1500:150,UP:15000:0:700,RIGHT:17000:0:300,DOWN:18000:0:200,A:19000:1500:150
 #pragma once
 
@@ -142,15 +142,12 @@ struct FakeHidRoute {
     // A game file open; true when it starts the next segment.
     bool on_file(const char* path, uint64_t now_ms) {
         if (path == nullptr) return false;
-        for (int k = active + 1; k < segs; ++k) {
-            if (std::strstr(path, marker[k]) != nullptr) {
-                active = k;
-                t0 = now_ms;
-                started = true;
-                return true;
-            }
-        }
-        return false;
+        const int k = active + 1;  // segments run in order, like the pad script's markers
+        if (k >= segs || std::strstr(path, marker[k]) == nullptr) return false;
+        active = k;
+        t0 = now_ms;
+        started = true;
+        return true;
     }
 
     uint64_t buttons_at(uint64_t now_ms) {
