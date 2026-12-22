@@ -56,6 +56,9 @@ public:
         uint32_t mask = 0;
         if (std::strcmp(names, "CAPTURE") == 0) {
             captures_.push_back({seg(), s, frames});
+            auto fired = std::make_unique<std::atomic<bool>[]>(captures_.size());
+            for (size_t i = 0; i < captures_.size(); ++i) fired[i].store(false);
+            state_->fired = std::move(fired);  // load time only
             return true;
         }
         if (std::strncmp(names, "ROT:", 4) == 0) {
@@ -156,12 +159,15 @@ public:
         base = static_cast<uint32_t>(b);
         return true;
     }
-    // CAPTURE id due at `swap` (-1 none).
+    // CAPTURE id due at `swap` (-1 none): each capture fires once, at the first query at or after its swap (a
+    // dumper that skips a swap still gets it).
     int capture_at(uint32_t swap) const {
         resolve(swap);
-        for (const auto& c : captures_) {
+        for (size_t i = 0; i < captures_.size(); ++i) {
+            const auto& c = captures_[i];
             uint32_t base = 0;
-            if (segment_base(c.seg, base) && base + c.swap == swap) return static_cast<int>(c.id);
+            if (!segment_base(c.seg, base) || uint64_t{base} + c.swap > swap) continue;
+            if (!state_->fired[i].exchange(true, std::memory_order_acq_rel)) return static_cast<int>(c.id);
         }
         return -1;
     }
@@ -275,6 +281,7 @@ private:
         std::atomic<uint32_t> next{1};  // next marker to arm (1-based)
         std::atomic<bool> any_pending{false};
         std::unique_ptr<std::atomic<int64_t>[]> base;  // [0..markers]
+        std::unique_ptr<std::atomic<bool>[]> fired;    // [captures]
     };
     std::vector<Marker> markers_;
     std::vector<Capture> captures_;

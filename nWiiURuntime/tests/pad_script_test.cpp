@@ -74,7 +74,7 @@ int main() {
         assert(m.add_line("0 X 2\n"));                      // map + 0
         assert(!m.add_line("@nocolon\n") && !m.add_line("@file:\n"));
         assert(m.markers() == 2 && m.captures() == 2);
-        assert(m.buttons(11) == 0x8000 && m.capture_at(50) == 1);
+        assert(m.buttons(11) == 0x8000 && m.capture_at(49) == -1 && m.capture_at(50) == 1 && m.capture_at(50) == -1);
         assert(m.buttons(1000) == 0 && m.capture_at(1040) == -1);  // marker 1 not fired: nothing relative
         // marker 2 is not armed before marker 1 (order)
         assert(m.note("file", "vol/content/WorldMap.gfa") == 0);
@@ -85,7 +85,7 @@ int main() {
         uint32_t b = 0;
         assert(m.segment_base(1, b) && b == 500);
         assert(m.buttons(529) == 0 && m.buttons(530) == 0x4000 && m.buttons(533) == 0x4000 && m.buttons(534) == 0);
-        assert(m.capture_at(539) == -1 && m.capture_at(540) == 2);
+        assert(m.capture_at(539) == -1 && m.capture_at(542) == 2 && m.capture_at(543) == -1);  // late query still fires once
         assert(!m.segment_base(2, b));
         assert(m.note("file", "vol/content/env/WorldMap/x.bfres") == 2);
         assert(m.mask(777) == 0x2000 && m.buttons(777) == 0x2000 && m.buttons(779) == 0);
