@@ -9,6 +9,7 @@
 #include <ctime>
 #include <cstdio>
 #include <string>
+#include <thread>
 
 namespace ss = nwii::runtime::spikesample;
 
@@ -61,6 +62,9 @@ int main() {
     // live sampler (env read once, before the first call)
     setenv("NWIIU_SPIKE_SAMPLE", "200", 1);
     setenv("NWIIU_SPIKE_SAMPLE_FILE", "/dev/null", 1);
+    setenv("NWIIU_SPIKE_SAMPLE_RT", "1", 1);
+    test::require(ss::rt_wanted("1") && !ss::rt_wanted("0") && !ss::rt_wanted(nullptr) && !ss::rt_wanted("10"),
+                  "rt parse");
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
     test::require(ss::configured(), "configured from env");
     uint32_t gpc = 0xC00052A0, glr = 0x02BBD7FC;  // "inside GX2DirectCallDisplayList"
@@ -101,6 +105,23 @@ int main() {
             ++pos;
         }
         test::require(rows > 0 && with_ret == rows, "sleep samples carry an in-image return address");
+    }
+    {  // lock60c: a render thread is sampled while busy even with no guest slice open, filed as FFFFFFFE
+        test::require(live.find(" FFFFFFFE ") == std::string::npos, "no render rows before registration");
+        std::thread rt([] {
+            ss::on_render_service();
+            spin_ms(40);
+        });
+        rt.join();
+        ss::on_guest_swap();  // spike frame (> 40 ms) holding only render-thread samples
+        const std::string r2 = ss::report_now();
+        size_t pos = 0, srows = 0;
+        while ((pos = r2.find(" FFFFFFFE ", pos)) != std::string::npos) {
+            const size_t bol = r2.rfind('\n', pos) + 1;
+            srows += r2[bol] == 'S';
+            ++pos;
+        }
+        test::require(srows > 0, "render-thread spike rows: " + r2.substr(0, 200));
     }
 #else
     test::require(!ss::configured(), "off where mach sampling is unavailable");

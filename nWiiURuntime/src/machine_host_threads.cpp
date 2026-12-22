@@ -34,6 +34,7 @@
 #include "runtime/machine.h"
 #include "runtime/env_cache.h"
 #include "runtime/hle_time_profile.h"
+#include "runtime/spike_sample.h"
 
 #include <algorithm>
 #include <array>
@@ -150,7 +151,8 @@ struct Machine::HostThreads final : HleGate {
                 return;
             }
             control.unlock();
-            gx2.main_service(2000);
+            nwii::runtime::spikesample::on_render_service();
+        gx2.main_service(2000);
             control.lock();
         }
     }
@@ -314,6 +316,7 @@ ExecutionStop Machine::run_coop_async(uint64_t global_instruction_budget,
                 break;
             }
         }
+        nwii::runtime::spikesample::on_render_service();
         gx2.main_service(2000);
     }
     std::lock_guard lock(coop.m);

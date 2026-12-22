@@ -71,5 +71,19 @@ class SpikeSampleReportTests(unittest.TestCase):
         self.assertNotRegex(text, r'\n\s+9\s+300\.0')
 
 
+    def test_thread_filter(self):
+        # lock60c: render-thread rows (FFFFFFFE) are selected or left out by --thread
+        with open(self.sample, 'a') as f:
+            f.write('S 100003010 0 0 FFFFFFFE 8 00000000 00000000 5\n'
+                    'A 100003010 0 0 FFFFFFFE 8 00000000 00000000 0\n')
+        text = self.run_report('--thread', 'FFFFFFFE')
+        self.assertIn('runtime:wait_helper', text)
+        self.assertNotIn('fn_02000100', text)
+        self.assertIn('spike 4.00 normal 0.00', text)
+        text = self.run_report('--thread', '-FFFFFFFE')
+        self.assertNotIn('runtime:wait_helper', text)
+        self.assertIn('spike 10.00 normal 2.50', text)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -158,6 +158,13 @@ bool configured();
 // pc/lr point at the running CPUContext's pc and lr (read while the thread is suspended: exact inside
 // imports, where the executor set pc; stale inside chained recompiled code, so kept only for imports).
 void on_slice(uint32_t guest_thread, const uint32_t* pc = nullptr, const uint32_t* lr = nullptr);
+// lock60c NWIIU_SPIKE_SAMPLE_RT=1 (with NWIIU_SPIKE_SAMPLE): the render thread (the host thread that consumes the
+// render ring, gx2.main_service) is sampled too, every period, whether busy or waiting; its rows carry guest
+// thread kRenderThread and are filed under the open guest frame (so a guest spike frame shows what the render
+// thread did meanwhile). Called by the render thread before each service call; registers it once.
+inline constexpr uint32_t kRenderThread = 0xFFFFFFFEu;
+bool rt_wanted(const char* v);
+void on_render_service();
 // GX2SwapScanBuffers (guest thread): close the guest frame.
 void on_guest_swap();
 // Current report text ("" when off); tests and the 600-frame rewrite.

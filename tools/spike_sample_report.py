@@ -10,6 +10,8 @@ EXE       the runner binary that wrote it (symbols via `nm -n`, cached next to F
 --rpx-syms  "<hex addr> <size> <name>" rows (RPX symtab: import stubs C000xxxx -> names).
 --labels  "<hex lo>-<hex hi> <name>" rows: own names for guest ranges (checked before --funcs).
 --max-ms  leave spike frames longer than M ms out of the S tables (a single load frame can dominate).
+--thread HEX  only rows of that guest thread (FFFFFFFE = the render thread, NWIIU_SPIKE_SAMPLE_RT=1);
+          --thread -FFFFFFFE = every thread but that one.
 --import-detail  split import rows by the host function they are in (a wait in a system library is
           shown as syslib<-<first runner frame>, from the frame-record walk).
 
@@ -37,7 +39,7 @@ def load_nm(exe, cache):
 
 def main(argv):
     opts = {"--funcs": None, "--rpx-syms": None, "--labels": None, "--top": "15", "--max-ms": "0",
-            "--import-detail": None}
+            "--import-detail": None, "--thread": None}
     pos = []
     i = 0
     while i < len(argv):
@@ -58,6 +60,11 @@ def main(argv):
                          int(p[6], 16) if len(p) > 6 else 0, int(p[7], 16) if len(p) > 7 else 0,
                          int(p[8]) if len(p) > 8 else 0))
     h = dict(kv.split("=", 1) for kv in head.split()[2:]) if head else {}
+    if opts["--thread"]:
+        t = opts["--thread"]
+        neg = t.startswith("-")
+        tv = int(t.lstrip("-"), 16)
+        rows = [r for r in rows if (r[4] == tv) != neg]
     frames, sframes = int(h.get("frames", 0)), int(h.get("spike_frames", 0))
     # --max-ms M: leave spike frames longer than M out of the S tables (one huge load frame can dominate)
     max_ms = float(opts["--max-ms"])
