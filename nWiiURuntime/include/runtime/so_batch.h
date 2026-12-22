@@ -50,6 +50,7 @@ struct Write {
     uint32_t address{};
     uint32_t bytes{};
     uint32_t out_dword{};  // offset of this buffer's records in the batch output
+    uint32_t region_bytes{};  // bytes the kernel computes for this buffer (vertices * stride)
 };
 
 struct Job {
@@ -113,6 +114,12 @@ public:
         if (jobs_.empty()) return false;
         for (const auto& ab : s.attribute_buffers)
             if (ab.valid && overlaps(ab.address, ab.size)) return true;
+        return reads_pending_nonattr(s);
+    }
+    // yoshidraw2 NWIIU_SO_GPU: the same without the vertex attribute buffers
+    // (those are checked per decoded input and may be served on the GPU).
+    bool reads_pending_nonattr(const Gx2State& s) const {
+        if (jobs_.empty()) return false;
         if (s.last_draw.indexed && s.last_draw.indices != 0 &&
             overlaps(s.last_draw.indices, uint64_t{s.last_draw.count} * 4u))
             return true;
@@ -154,6 +161,85 @@ private:
     uint64_t lo_{UINT64_MAX};
     uint64_t hi_{};
 };
+
+// ---------------------------------------------------------------------------
+// yoshidraw2 NWIIU_SO_GPU=1 (needs NWIIU_SO_BATCH=1, default off): GPU-resident
+// stream-out. A draw that reads pending records as a vertex attribute no longer
+// waits for them: a gather kernel copies the records, still on the GPU, into
+// the draw's decoded vertex stream (the layout drawprep::decode_vertices makes
+// from guest memory), recorded before the draw on the same queue. The records
+// still reach guest memory at the batch flush points (NonDraw / Idle / Cap /
+// any reader the GPU cannot serve), with one fence wait, as with SO_BATCH=1.
+inline bool parse_gpu(const char* v) { return v != nullptr && v[0] != '\0' && v[0] != '0'; }
+
+// One gathered input: dwords of the batch output -> a packed stream.
+struct Gather {
+    uint32_t src_dword{};   // batch-absolute dword of vertex `first`, element start
+    uint32_t stride_dw{};   // guest stride in dwords
+    uint32_t comps{};       // 32-bit components per vertex (1-4)
+    uint32_t count{};       // vertices in the stream
+    uint32_t valid{};       // vertices read from records (the rest stay 0, like decode)
+    uint32_t endian{};      // Latte vertex endian mode 0-2
+    uint32_t dst_dword{};   // dword offset in the destination buffer (filled by the GPU side)
+};
+
+enum Serve : uint32_t { ServeOk, ServeNotPending, ServeFormat, ServeAlign, ServePartial, kServes };
+inline constexpr std::array<const char*, kServes> kServeNames{"ok", "notpending", "format", "align", "partial"};
+
+// Can the CPU decode of one wide (32-bit component) input be replaced by a
+// gather from the batch output? ServeNotPending: none of the bytes it reads is
+// pending (decode from memory as usual). ServeOk fills `g` (dst_dword 0).
+// Exact when the one job that last writes the bytes covers them all, inside
+// the region its kernel computes (so the bytes are what the flush would put in
+// memory): records are written in job order, so a later partial overlap or a
+// read past the kernel's region is a miss (the caller flushes).
+// `comps` = drawprep::wide_components (0 for the narrow formats, which the
+// CPU converts: a miss when pending), `elem` = drawprep::element_bytes.
+inline Serve plan_gather(const std::vector<Job>& jobs, uint32_t address, uint32_t stride,
+                         uint32_t offset, uint32_t comps, uint32_t elem, uint32_t endian,
+                         uint32_t first, uint32_t count, uint32_t available, Gather& g) {
+    const uint32_t limit = stride == 0 ? first + count : std::min(first + count, available);
+    if (limit <= first || elem == 0) return ServeNotPending;
+    const uint32_t valid = limit - first;
+    const uint64_t lo = uint64_t{address} + offset + uint64_t{first} * stride;
+    const uint64_t hi = lo + uint64_t{valid - 1} * stride + elem;
+    for (size_t j = jobs.size(); j-- > 0;) {
+        const auto& job = jobs[j];
+        for (uint32_t i = job.write_count; i-- > 0;) {
+            const auto& w = job.writes[i];
+            const uint64_t w0 = w.address, w1 = w0 + w.bytes;
+            if (w.bytes == 0 || hi <= w0 || lo >= w1) continue;
+            if (comps == 0 || comps > 4 || elem != comps * 4u || endian > 2) return ServeFormat;
+            if (lo < w0 || hi > w1 || hi - w0 > w.region_bytes) return ServePartial;
+            if (stride == 0 || stride % 4 != 0 || (lo - w0) % 4 != 0) return ServeAlign;
+            g = Gather{w.out_dword + static_cast<uint32_t>((lo - w0) / 4), stride / 4, comps, count,
+                       valid, endian, 0};
+            return ServeOk;
+        }
+    }
+    return ServeNotPending;
+}
+
+// CPU reference of the gather kernel (tests; the GLSL in latte_shader.cpp is
+// the same arithmetic): `out` = batch output words, `dst` = count * comps words.
+inline uint32_t gather_bswap(uint32_t w) {
+    return (w << 24) | ((w & 0xFF00u) << 8) | ((w >> 8) & 0xFF00u) | (w >> 24);
+}
+inline void gather_cpu(const std::vector<uint32_t>& out, const Gather& g, uint32_t* dst) {
+    for (uint32_t v = 0; v < g.count; ++v) {
+        for (uint32_t c = 0; c < g.comps; ++c) {
+            uint32_t w = 0;
+            if (v < g.valid) {
+                // guest memory holds the words' host (little-endian) bytes; a
+                // guest big-endian read32 of them is the byte swap
+                w = gather_bswap(out[size_t{g.src_dword} + size_t{v} * g.stride_dw + c]);
+                if (g.endian == 0) w = gather_bswap(w);
+                else if (g.endian == 1) w = (w << 16) | (w >> 16);
+            }
+            dst[size_t{v} * g.comps + c] = w;
+        }
+    }
+}
 
 // Hoist write-after-read guard: the memory ranges a (non-hoisted) draw may
 // read, conservatively (every valid binding), and whether a stream-out draw's
@@ -206,6 +292,8 @@ struct Stats {
     uint64_t flushes{};
     std::array<uint64_t, kReasons> reasons{};
     uint64_t wait_ns{};
+    std::array<uint64_t, kServes> serves{};  // yoshidraw2 NWIIU_SO_GPU per-input outcomes
+    uint64_t served_draws{};
 };
 
 }  // namespace nwii::runtime::sobatch

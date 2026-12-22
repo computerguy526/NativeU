@@ -120,6 +120,15 @@ LatteStreamOutProgram translate_streamout_compute(
     std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
     std::span<const LatteVertexInput> vertex_inputs);
 
+// yoshidraw2 NWIIU_SO_GPU: generic gather kernel (no game content): copies
+// stream-out records from the batch output (set 0 binding 0, readonly) into a
+// decoded vertex stream (set 1 binding 0); one uniform block (set 2 binding 0)
+// uvec4 g0 = (count, valid, src dword, stride dwords), uvec4 g1 = (comps,
+// dst dword, endian, 0). Same arithmetic as sobatch::gather_cpu.
+inline constexpr uint32_t kLatteSoGatherGroup = 64;
+std::string latte_so_gather_glsl();
+const std::vector<uint32_t>& latte_so_gather_spirv();
+
 // Fetch-shader inputs that survive the VS semantic table filter (parse_fetch +
 // erase). Throws like translate_latte on a malformed fetch program.
 std::vector<LatteVertexInput> latte_vertex_inputs(

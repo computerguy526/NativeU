@@ -5292,6 +5292,7 @@ private:
         }
         const auto fallback = [&](std::string_view reason,
                                   uint32_t input_buffer = UINT32_MAX) {
+            if (so_gpu_draw_) { so_gpu_draw_ = false; so_flush(sobatch::Read); }  // yoshidraw2
             // stage 2d: the software path reads whole buffers; this pair's
             // later draws are copied as stage 2c
             if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_mark_full(state);
@@ -5424,7 +5425,8 @@ private:
         prepdraw::Digest prep_digest;
         const bool prep_reuse = (prep_draw_mode_ == prepdraw::Mode::Reuse ||
                                  prep_draw_mode_ == prepdraw::Mode::Verify) &&
-                                prep_reuse_allowed();
+                                prep_reuse_allowed() &&
+                                !so_gpu_draw_;  // yoshidraw2: memory under pending records is stale
         if (prep_reuse) {
             auto& st = prep_draw_.stats();
             if (prep_draw_key(state, translated, prep_digest) &&
@@ -5470,6 +5472,11 @@ private:
         if (range_mode || vtx_cache_on_ || shader_memo_on_) {
             prep_stats_tick(state);
         }
+        if (so_gpu_draw_ && !range_mode) {  // yoshidraw2: gathers need the index range
+            so_gpu_draw_ = false;
+            so_flush(sobatch::Read);
+        }
+        bool so_gpu_served = false;
         if (prep_draw_mode_ == prepdraw::Mode::Profile) {
             prep_draw_profile(state, translated);
         }
@@ -5579,6 +5586,27 @@ private:
                 }
                 streams.push_back(std::move(stream));
                 continue;
+            }
+            if (so_gpu_draw_ && !so_batch_.empty() && so_batch_.overlaps(source.address, source.size)) {
+                // yoshidraw2 NWIIU_SO_GPU: pending records -> gather on the GPU
+                sobatch::Gather g;
+                const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+                const auto serve = sobatch::plan_gather(
+                    so_batch_.jobs(), source.address, source.stride, input.offset,
+                    drawprep::wide_components(input.data_format),
+                    drawprep::element_bytes(input.data_format), input.endian, range_first,
+                    max_index - range_first + 1, available, g);
+                ++so_stats_.serves[serve];
+                if (serve == sobatch::ServeOk && !narrow) {
+                    gpu_->so_gpu_gather(g, stream);
+                    so_gpu_served = true;
+                    streams.push_back(std::move(stream));
+                    continue;
+                }
+                if (serve != sobatch::ServeNotPending) {
+                    so_gpu_draw_ = false;
+                    so_flush(sobatch::Read);  // the rest of this draw reads memory
+                }
             }
             if (range_mode || vtx_cache_on_) {
                 const auto prep_t0 = prep_clock();
@@ -5760,6 +5788,7 @@ private:
             }
             streams.push_back(std::move(stream));
         }
+        if (so_gpu_served) ++so_stats_.served_draws;
         if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count <= 20) {
             for (size_t stream_index = 0; stream_index < streams.size();
@@ -8029,13 +8058,23 @@ private:
             job.input = std::move(input);
             job.vertices = vertices;
             job.vs = state.vertex_shader_address;
+            uint32_t rebased = 0;
             for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
                 if ((so.draw_mask & (1u << b)) == 0) continue;
                 job.params[4 + b] += base;
+                rebased |= 1u << b;
                 if (so.draw_bytes[b] == 0) continue;
-                job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b]};
+                job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b],
+                                                 vertices * (so.draw_stride[b] / 4u) * 4u};
             }
+            if (so_batch_.empty()) so_batch_gpu_ = so_gpu_active();
             so_batch_.add(std::move(job));
+            if (so_batch_gpu_) {
+                // yoshidraw2 NWIIU_SO_GPU: the GPU side owns inputs and uniforms now
+                auto& j = so_batch_.jobs().back();
+                gpu_->so_gpu_add(j.key, j.spirv, std::move(j.uniforms), j.params, rebased,
+                                 std::move(j.input), j.vertices, base, out_dwords);
+            }
             return true;
         }
         std::vector<uint32_t> out;
@@ -8135,6 +8174,15 @@ private:
     // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
     // batches; synchronous mode keeps one round trip per stream-out draw.
     bool so_batching() const { return so_batch_mode_ != 0 && current_live_ != nullptr && gpu_; }
+    bool so_gpu_active() const {
+        return so_gpu_on_ && so_batch_mode_ == 1 && so_hoist_depth_ == 0 && so_batching() &&
+               gpu_->so_gpu_supported();
+    }
+    void so_batch_reset() {
+        so_batch_.clear();
+        if (so_batch_gpu_ && gpu_) gpu_->so_gpu_drop();
+        so_gpu_draw_ = false;
+    }
     void so_flush(sobatch::Reason why) {
         if (so_batch_.empty()) return;
         cpprof::EventScope cp_so(cpprof::EvSo);
@@ -8143,10 +8191,12 @@ private:
         std::vector<uint32_t> out;
         bool ok = true;
         try {
-            out = gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords(), so_batch_mode_ == 2);
+            out = so_batch_gpu_ ? gpu_->so_gpu_collect(so_batch_.out_dwords())
+                                : gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords(), so_batch_mode_ == 2);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "STREAM-OUT batch of %zu failed: %s\n", so_batch_.size(), e.what());
             ok = false;
+            if (so_batch_gpu_) gpu_->so_gpu_drop();
         }
         if (ok) {
             for (const auto& job : so_batch_.jobs()) {
@@ -8165,6 +8215,7 @@ private:
         ++so_stats_.reasons[why];
         so_stats_.wait_ns += cpprof::now_ns() - t0;
         so_batch_.clear();
+        so_gpu_draw_ = false;
     }
     // yoshidraw NWIIU_SO_HOIST=<depth> (needs NWIIU_SO_BATCH): after queueing a
     // stream-out draw, queue the stream-out of the following queued draw
@@ -8219,6 +8270,16 @@ private:
                           static_cast<unsigned long long>(so_stats_.reasons[i]));
             reasons += text;
         }
+        if (so_gpu_on_) {
+            reasons += " gpu_draws=" + std::to_string(so_stats_.served_draws);
+            for (uint32_t i = 0; i < sobatch::kServes; ++i)
+                reasons += std::string(" in_") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.serves[i]);
+            if (gpu_) {
+                const auto g = gpu_->so_gpu_stats();
+                reasons += " segs=" + std::to_string(g.segments) + " gathers=" + std::to_string(g.gathers) +
+                           " pool=" + std::to_string(g.pool) + "/" + std::to_string(g.pool_bytes >> 10) + "k";
+            }
+        }
         framelog::print("SO-BATCH swap=%llu jobs=%llu hoisted=%llu flushes=%llu jobs_per_flush=%.2f ms_per_flush=%.3f%s\n",
                         swap, static_cast<unsigned long long>(so_stats_.jobs),
                         static_cast<unsigned long long>(so_stats_.hoisted),
@@ -8242,7 +8303,18 @@ private:
         // here; a stream-out draw's own inputs are checked in run_stream_out.
         const bool reads = drawprep::triangle_expandable(state.last_draw.mode) ||
                            draws_lines(state.last_draw.mode);
-        if (reads && !so_batch_.empty() && so_batch_.reads_pending(state)) so_flush(sobatch::Read);
+        so_gpu_draw_ = false;
+        if (reads && !so_batch_.empty() && so_batch_.reads_pending(state)) {
+            // yoshidraw2 NWIIU_SO_GPU: attribute reads may be served by gathers
+            // (decided per input in gpu_draw); anything else still flushes.
+            if (so_batch_gpu_ && so_gpu_active() && state.last_draw.instances <= 1 &&
+                state.stream_out.draw_mask == 0 &&
+                !so_batch_.reads_pending_nonattr(state)) {
+                so_gpu_draw_ = true;
+            } else {
+                so_flush(sobatch::Read);
+            }
+        }
         if (state.stream_out.draw_mask != 0 && !so_hoisted) {
             run_stream_out(state);
             if (so_hoist_depth_ != 0 && so_batching()) so_hoist();
@@ -8289,8 +8361,11 @@ private:
         auto& output = target(state.color_buffers[0].args[0]);
         if (gpu_draw(state, output.texture) ||
             !gx2_color_writes_enabled(state.cb_color_control)) {
+            so_gpu_draw_ = false;
             return;
         }
+        // yoshidraw2: the software path reads guest memory
+        if (so_gpu_draw_) { so_gpu_draw_ = false; so_flush(sobatch::Read); }
         const auto& attribute = state.attribute_buffers[0];
         if (!drawprep::software_triangle_candidate(
                 attribute.valid, attribute.stride, state.last_draw.mode,
@@ -11639,7 +11714,7 @@ private:
                 } catch (...) {
                     current_live_ = nullptr;
                     current_view_ = nullptr;
-                    so_batch_.clear();
+                    so_batch_reset();
                     so_hoisted_.clear();
                     mem_.overlay(nullptr);
                     mem_.check(nullptr);
@@ -11683,7 +11758,7 @@ private:
                 try {
                     so_flush(sobatch::Idle);
                 } catch (...) {
-                    so_batch_.clear();
+                    so_batch_reset();
                 }
             }
             live_ring_->complete();
@@ -12179,6 +12254,10 @@ private:
     sobatch::Batch so_batch_;
     sobatch::Stats so_stats_;
     size_t so_hoist_depth_{sobatch::parse_hoist(std::getenv("NWIIU_SO_HOIST"))};
+    // yoshidraw2 NWIIU_SO_GPU=1: GPU-resident stream-out (so_batch.h plan_gather).
+    bool so_gpu_on_{sobatch::parse_gpu(std::getenv("NWIIU_SO_GPU"))};
+    bool so_batch_gpu_{};  // the pending batch's jobs went to the GPU side
+    bool so_gpu_draw_{};   // this draw may read pending records through gathers
     std::deque<uint64_t> so_hoisted_;  // tickets whose stream-out is already queued
     std::vector<rthread::SnapView::Sorted> so_hoist_sorted_;
     std::vector<sobatch::Range> so_hoist_reads_;
