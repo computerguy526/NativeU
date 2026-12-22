@@ -1,6 +1,7 @@
 // nustate (2026-12-21): NativeU save states, see include/runtime/savestate.h.
 
 #include "runtime/savestate.h"
+#include "runtime/code_patch.h"
 
 #include "runtime/machine.h"
 #include "runtime/state_archive.h"
@@ -207,6 +208,7 @@ std::string Machine::guest_layout() const {
                     std::memset(bytes + off, 0, n);
                 off += n;
             }
+            code_patch::restore_original(static_cast<uint32_t>(a), bytes);  // map60
             uint64_t w[512];
             std::memcpy(w, bytes, sizeof w);
             for (uint64_t v : w) mix(v);
@@ -230,7 +232,12 @@ std::optional<std::string> Machine::state_refusal() const {
 
 void Machine::state_io(state::Archive& ar) {
     ar.section("memory");
-    memory_state_io(image_.memory, ar);
+    {
+        // Code pages are saved/restored with the original words (map60); the
+        // patch is re-applied when the guard leaves scope.
+        const code_patch::Unapplied original(image_.memory);
+        memory_state_io(image_.memory, ar);
+    }
     ar.section("machine");
     ar.io(threads_);
     ar.fields(last_active_thread_, cross_core_wake_, scheduled_threads_, pinned_threads_,

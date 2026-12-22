@@ -30,7 +30,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
-                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/heap_index.cpp src/spike_sample.cpp
+                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/heap_index.cpp src/spike_sample.cpp src/code_patch.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
@@ -131,6 +131,11 @@ add_executable(cheats_test tests/cheats_test.cpp)
 target_link_libraries(cheats_test PRIVATE nwiiu_runtime)
 target_include_directories(cheats_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cheats_test COMMAND cheats_test)
+# map60: runtime guest code patches (NWIIU_CODE_PATCH_<NAME>, patch guard + interpreter).
+add_executable(code_patch_test tests/code_patch_test.cpp)
+target_link_libraries(code_patch_test PRIVATE nwiiu_runtime)
+target_include_directories(code_patch_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME code_patch_test COMMAND code_patch_test)
 
 add_executable(patch_guard_test tests/patch_guard_test.cpp)
 target_link_libraries(patch_guard_test PRIVATE nwiiu_runtime)

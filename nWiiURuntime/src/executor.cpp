@@ -1727,6 +1727,8 @@ ExecutionSlice Executor::run_slice(
             native->instruction_count <=
                 absolute_instruction_endpoint - cpu.instruction_count) {
             ++counts.dispatches;
+            const uint32_t entry_pc = cpu.pc;
+            const uint64_t entry_count = cpu.instruction_count;
             cpu.current_instruction.reset();
             cpu.native_instruction_endpoint = absolute_instruction_endpoint;
             cpu.native_executor = this;
@@ -1807,7 +1809,21 @@ ExecutionSlice Executor::run_slice(
                 return terminal(with_faulting_word(
                     make_guest_fault_stop(fault, cpu)));
             }
-            continue;
+            // map60: a block whose range holds a runtime code patch
+            // (patch_guard.h) refuses at entry and makes no progress. With a
+            // host that interprets refused blocks (the Cemu static module)
+            // that is enough; here the loop would re-dispatch the same
+            // refusing block forever (P1_on hang 2026-12-22). Fall through to
+            // the interpreter for this pc instead. A hook that handed the
+            // dispatch back (request_patch_bypass) keeps its own path.
+            if (!(cpu.running && cpu.pc == entry_pc &&
+                  cpu.instruction_count == entry_count &&
+                  t_patch_bypass.cpu == nullptr &&
+                  native_patch_overlap(entry_pc,
+                                       static_cast<uint32_t>(
+                                           native->instruction_count)))) {
+                continue;
+            }
         }
         if (native != nullptr) {
             ++counts.fallbacks;

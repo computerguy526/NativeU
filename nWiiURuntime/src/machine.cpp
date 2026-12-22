@@ -1,4 +1,5 @@
 #include "runtime/savestate.h"
+#include "runtime/code_patch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
 #include "runtime/cafe_turn_budget.h"
@@ -107,6 +108,9 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
             executor_.register_patch(at, thunk);
         }
     }
+    // map60: NWIIU_CODE_PATCH_<NAME> rows enabled by NWIIU_<NAME>=1 (runtime/code_patch.h);
+    // nothing without them. Before any guest thread runs.
+    code_patch::install_from_env(image_.memory);
 
     CPUContext main;
     initialize_cpu(image_, main);
