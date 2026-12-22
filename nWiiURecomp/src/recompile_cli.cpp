@@ -27,6 +27,39 @@ namespace {
 // --only-functions: one guest address per line (hex, optional 0x), the first
 // token of the line; blank lines and '#' comments are skipped. An
 // NWIIU_EXEC_PROFILE file ("PC COUNT" lines) is accepted as it is.
+// --hot-order: "PC [anything]" lines (hex PC first), kept in file order.
+std::vector<uint32_t> read_ordered_addresses(const std::filesystem::path& path,
+                                             const std::string& option) {
+    std::ifstream input(path);
+    if (!input) {
+        throw std::runtime_error("cannot read " + option + " file: " + path.string());
+    }
+    std::vector<uint32_t> addresses;
+    std::string line;
+    size_t number = 0;
+    while (std::getline(input, line)) {
+        ++number;
+        const size_t first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const size_t end = line.find_first_of(" \t\r#", first);
+        const std::string token =
+            line.substr(first, end == std::string::npos ? std::string::npos : end - first);
+        size_t used = 0;
+        unsigned long value = 0;
+        try {
+            value = std::stoul(token, &used, 16);
+        } catch (const std::exception&) {
+            used = 0;
+        }
+        if (used != token.size() || value > 0xFFFFFFFFul) {
+            throw std::runtime_error(option + " " + path.string() + ":" +
+                                     std::to_string(number) + ": not a hex address: " + token);
+        }
+        addresses.push_back(static_cast<uint32_t>(value));
+    }
+    return addresses;
+}
+
 std::set<uint32_t> read_address_list(const std::filesystem::path& path,
                                      std::string option = "--only-functions") {
     std::ifstream input(path);
@@ -212,6 +245,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> indirect_chain;
     std::optional<bool> lean_pc;
     std::optional<bool> bail_miss;
+    std::optional<bool> hot_layout;
+    std::string_view hot_order_path;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -250,6 +285,17 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             bail_miss = true;
         } else if (arguments[index] == "--no-bail-miss") {
             bail_miss = false;
+        } else if (arguments[index] == "--hot-layout") {
+            hot_layout = true;
+        } else if (arguments[index] == "--no-hot-layout") {
+            hot_layout = false;
+        } else if (arguments[index] == "--hot-order") {
+            if (++index == arguments.size() || arguments[index].empty() ||
+                !hot_order_path.empty()) {
+                positional.clear();
+                break;
+            }
+            hot_order_path = arguments[index];
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -289,6 +335,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                  "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
+                 "[--[no-]hot-layout] [--hot-order <pcs.txt>] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
@@ -315,6 +362,14 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             indirect_chain.value_or(config.generator_indirect_chain);
         project_options.lean_pc = lean_pc.value_or(config.generator_lean_pc);
         project_options.bail_miss = bail_miss.value_or(config.generator_bail_miss);
+        project_options.hot_layout =
+            hot_layout.value_or(config.generator_hot_layout);
+        if (!hot_order_path.empty()) {
+            project_options.hot_order = read_ordered_addresses(
+                std::filesystem::path(hot_order_path), "--hot-order");
+            if (project_options.hot_order.empty())
+                throw std::runtime_error("--hot-order requires a nonempty PC list");
+        }
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -377,9 +432,13 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                      ? " lean-pc=on" : "")
              << (project_options.bail_miss && project_options.batch_accounting
                      ? " bail-miss=on" : "")
+             << (project_options.hot_layout ? " hot-layout=on" : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");
+        if (!hot_order_path.empty())
+            text << " hot-order=" << summary.hot_blocks << '/'
+                 << project_options.hot_order.size();
         if (!edge_path.empty())
             text << " edge-sources=" << summary.instrumented_entries << '/'
                  << project_options.edge_sources.size();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/hot_layout.h"
 #include <cstdint>
 
 #include "runtime/hot_inline.h"
@@ -48,6 +49,10 @@ extern ChainGate g_chain_gate NWII_HOT_DATA;
 
 void set_patched_addresses(const uint32_t* addresses, uint32_t count);
 
+// NWII_HOT_LAYOUT: the call sites in recompiled code are laid out as cold.
+#if NWII_HOT_LAYOUT
+NWII_HL_COLD
+#endif
 bool range_has_patch_slow(uint32_t start, uint32_t instructions);
 
 inline bool range_has_patch(uint32_t start, uint32_t instructions) {

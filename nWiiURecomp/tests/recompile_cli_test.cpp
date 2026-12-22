@@ -23,6 +23,7 @@ constexpr std::string_view kUsage =
     "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
+    "[--[no-]hot-layout] [--hot-order <pcs.txt>] "
     "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
@@ -296,6 +297,95 @@ int main() {
         test::require(tree_bytes(temp.path() / "lean-no") ==
                           tree_bytes(by_flags),
                       "--no-lean-guard generates the unflagged bytes");
+
+        // hotcold --hot-layout: only program.cmake changes (the shard objects
+        // get NWII_HOT_LAYOUT=1); the profile key and --no-hot-layout follow
+        // the override rules.
+        {
+            const auto hl = temp.path() / "hot-layout";
+            const auto [hl_code, hl_out] =
+                run(fixture_profile, {"--chain-blocks", "--batch-accounting", "--hot-layout"}, hl);
+            test::require(hl_code == 0 &&
+                              hl_out.find("batch-accounting=on hot-layout=on\n") != std::string::npos,
+                          "--hot-layout reported: " + hl_out);
+            auto hl_tree = tree_bytes(hl);
+            auto plain_tree = tree_bytes(by_flags);
+            const std::string hl_cmake = hl_tree.at("program.cmake");
+            test::require(hl_cmake == plain_tree.at("program.cmake") +
+                                          "target_compile_definitions(wwhd-recompiled PRIVATE "
+                                          "NWII_HOT_LAYOUT=1)\n",
+                          "--hot-layout adds one compile definition for the shard objects");
+            hl_tree.erase("program.cmake");
+            plain_tree.erase("program.cmake");
+            test::require(hl_tree == plain_tree, "--hot-layout leaves every generated source alone");
+            nwiiu::analyzer::GameConfig hl_profile = chained_profile;
+            hl_profile.generator_hot_layout = true;
+            const auto [hp_code, hp_out] = run(hl_profile, {}, temp.path() / "hl-profile");
+            test::require(hp_code == 0 && tree_bytes(temp.path() / "hl-profile") == tree_bytes(hl),
+                          "profile hot_layout generates the flag's bytes");
+            const auto [hn_code, hn_out] =
+                run(hl_profile, {"--no-hot-layout"}, temp.path() / "hl-no");
+            test::require(hn_code == 0 && hn_out.find("hot-layout") == std::string::npos &&
+                              tree_bytes(temp.path() / "hl-no") == tree_bytes(by_flags),
+                          "--no-hot-layout overrides the profile back to the unflagged bytes");
+        }
+        // hotcold --hot-order: the listed order, reduced to recompiled block
+        // starts (first mention wins), as Mach-O and ELF symbol lists; the
+        // listed blocks carry NWII_HOT_BLOCK and program.cmake wires the
+        // Mach-O order file. The fixture's blocks are 02000000..02000014.
+        {
+            const auto list = temp.path() / "hot.txt";
+            {
+                std::ofstream out(list);
+                out << "# profile order\n0200000C 91\n02000000 7\n0200000C 3\n"
+                       "02000002 1\n0FFFFFF0 5\n02000014\n";
+            }
+            const std::string list_argument = list.string();
+            const auto ho = temp.path() / "hot-order";
+            const auto [ho_code, ho_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", list_argument}, ho);
+            test::require(ho_code == 0 && ho_out.find(" hot-order=3/6\n") != std::string::npos,
+                          "--hot-order reports blocks kept / PCs listed: " + ho_out);
+            const auto ho_tree = tree_bytes(ho);
+            test::require(ho_tree.at("hot_order.txt") ==
+                              "_recomp_0200000C\n_recomp_02000000\n_recomp_02000014\n",
+                          "Mach-O order file: listed order, blocks only, no repeats: " +
+                              ho_tree.at("hot_order.txt"));
+            test::require(ho_tree.at("hot_order.elf.txt") ==
+                              "recomp_0200000C\nrecomp_02000000\nrecomp_02000014\n",
+                          "ELF symbol list in the same order");
+            const std::string& cmake = ho_tree.at("program.cmake");
+            test::require(cmake.find("LINKER:-order_file,${CMAKE_CURRENT_LIST_DIR}/hot_order.txt") !=
+                                  std::string::npos &&
+                              cmake.find("if(APPLE)") != std::string::npos &&
+                              cmake.find("NWII_HOT_LAYOUT") == std::string::npos,
+                          "program.cmake links with the order file on Apple only");
+            const std::string& shard = ho_tree.at("block_0000.cpp");
+            size_t marks = 0;
+            for (size_t at = shard.find("NWII_HOT_BLOCK void recomp_"); at != std::string::npos;
+                 at = shard.find("NWII_HOT_BLOCK void recomp_", at + 1))
+                ++marks;
+            test::require(marks == 3 &&
+                              shard.find("extern \"C\" NWII_HOT_BLOCK void recomp_0200000C(") !=
+                                  std::string::npos &&
+                              shard.find("extern \"C\" void recomp_02000004(") != std::string::npos &&
+                              shard.find("#include \"runtime/hot_layout.h\"") != std::string::npos,
+                          "exactly the listed blocks carry NWII_HOT_BLOCK");
+            const auto none = temp.path() / "hot-none.txt";
+            {
+                std::ofstream out(none);
+                out << "0FFFFFF0\n";
+            }
+            const std::string none_argument = none.string();
+            const auto [hz_code, hz_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", none_argument},
+                    temp.path() / "hot-zero");
+            test::require(hz_code == 0 && hz_out.find(" hot-order=0/1\n") != std::string::npos &&
+                              tree_bytes(temp.path() / "hot-zero") == tree_bytes(by_flags),
+                          "a list without recompiled blocks leaves the output unchanged");
+        }
 
         // wwhd2 --interpreter-only: reported, no shard emitted, the rest of
         // the project (runner, registry, module, program.cmake) is.
