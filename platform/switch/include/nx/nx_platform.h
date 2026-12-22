@@ -40,6 +40,12 @@ struct WindowStats {
     uint64_t committed_bytes{};
     uint64_t lazy_faults{};
     uint64_t commit_failures{};
+    // nxmem: backend (false = svcMapPhysicalMemory in the alias region, true = heap aliased as code memory),
+    // svcMapProcessCodeMemory pieces, heap slab bytes held for backing, commit policy touch.
+    bool codemem{};
+    uint64_t pieces{};
+    uint64_t backing_reserved{};
+    bool on_touch{};
 };
 
 // Policy for the next window reservation (NWIIU_NX_WINDOW=none|lazy|eager, read by mmap()).

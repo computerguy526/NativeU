@@ -585,9 +585,16 @@ void run_title(void*) {
                 const struct mallinfo mi = mallinfo();
                 static unsigned long long last_dump_heap = 0;
                 const auto gs = nx_sdl_gpu_stats();
-                nx::log("nxm4: heap arena=%u MiB free_in_arena=%u MiB window_committed=%llu MiB",
+                const auto ws = nx::window_stats();
+                // nxmem: backend (phys/codemem/none), code-memory pieces, heap slab bytes held for the window
+                // (backing = inside heap_arena: window bytes are heap bytes on the codemem backend).
+                nx::log("nxm4: heap arena=%u MiB free_in_arena=%u MiB window_committed=%llu MiB window=%s/%s pieces=%llu "
+                        "backing=%llu MiB",
                         static_cast<unsigned>(mi.arena) >> 20, static_cast<unsigned>(mi.fordblks) >> 20,
-                        static_cast<unsigned long long>(nx::window_stats().committed_bytes >> 20));
+                        static_cast<unsigned long long>(ws.committed_bytes >> 20),
+                        ws.base == 0 ? "none" : (ws.codemem ? "codemem" : "phys"), ws.on_touch ? "touch" : "map",
+                        static_cast<unsigned long long>(ws.pieces),
+                        static_cast<unsigned long long>(ws.backing_reserved >> 20));
                 nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
                         (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
                         (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,

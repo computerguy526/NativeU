@@ -109,6 +109,9 @@ add_executable(nx_granule_map_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/n
 target_include_directories(nx_granule_map_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
 target_link_libraries(nx_granule_map_test PRIVATE Threads::Threads)
 add_test(NAME nx_granule_map_test COMMAND nx_granule_map_test)
+add_executable(nx_guest_window_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_guest_window_test.cpp)
+target_include_directories(nx_guest_window_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
+add_test(NAME nx_guest_window_test COMMAND nx_guest_window_test)
 
 # nxm1: host side of the deko3d shader route (SPIR-V -> deko3d GLSL -> uam), never part of a shipped app.
 add_library(nx_dk_glsl STATIC ${PROJECT_SOURCE_DIR}/platform/switch/tools/dk_glsl.cpp)

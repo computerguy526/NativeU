@@ -7,6 +7,8 @@
 #include "nx/boot_log.h"
 #include "nx/env_defaults.h"
 #include "nx/granule_map.h"
+#include "nx/guest_window.h"
+#include "runtime/memory_commit.h"
 #include "nx/usb_log.h"
 #include "nx/thread_plan.h"
 #include "runtime/thread_role.h"
@@ -46,6 +48,11 @@ std::mutex g_log_mutex;
 
 constexpr uint64_t kGranule = 0x200000;
 
+void* heap_aligned_alloc(size_t align, size_t bytes) { return std::aligned_alloc(align, bytes); }
+using Slab = BackingSlab<void* (*)(size_t, size_t)>;
+// nxmem: heap slab size for code-memory backing (NWIIU_NX_WINDOW_SLAB_MB, default 16).
+constexpr uint64_t kDefaultSlab = uint64_t{16} << 20;
+
 struct Window {
     uintptr_t base{};
     uint64_t size{};
@@ -55,6 +62,13 @@ struct Window {
     std::atomic<uint64_t> lazy_faults{0};
     std::atomic<uint64_t> commit_failures{0};
     Mutex lock{};  // libnx mutex: safe inside the exception handler (no allocation)
+    // nxmem: code-memory backend (an NRO without a system resource)
+    bool codemem{};
+    bool on_touch{};
+    Handle proc{INVALID_HANDLE};
+    std::unique_ptr<Slab> slab;
+    std::vector<CodeMemPiece> pieces;
+    Result last_rc{};
 };
 Window g_window;
 
@@ -66,21 +80,178 @@ u64 info(u32 id) {
 bool map_physical(uintptr_t address, uint64_t size) {
     const Result rc = svcMapPhysicalMemory(reinterpret_cast<void*>(address), size);
     if (R_FAILED(rc)) {
+        g_window.last_rc = rc;
         g_window.commit_failures.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     return true;
 }
 
+// nxmem: back [address, address + size) (granule multiples) with zeroed heap memory aliased as code memory, RW.
+bool map_codemem(uintptr_t address, uint64_t size) {
+    uint8_t* src = g_window.slab->take(size);
+    if (src == nullptr) {
+        g_window.last_rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        g_window.commit_failures.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    std::memset(src, 0, size);  // heap memory may hold old data; guest memory starts as zeros
+    Result rc = svcMapProcessCodeMemory(g_window.proc, address, reinterpret_cast<u64>(src), size);
+    if (R_SUCCEEDED(rc)) {
+        rc = svcSetProcessMemoryPermission(g_window.proc, address, size, Perm_Rw);
+        if (R_FAILED(rc)) svcUnmapProcessCodeMemory(g_window.proc, address, reinterpret_cast<u64>(src), size);
+    }
+    if (R_FAILED(rc)) {
+        g_window.slab->give_back(src, size);
+        g_window.last_rc = rc;
+        g_window.commit_failures.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    g_window.pieces.push_back({address, reinterpret_cast<u64>(src), size});
+    return true;
+}
+
 // Commit [offset, offset+size) of the window. Caller holds g_window.lock.
 bool commit_locked(uint64_t offset, uint64_t size) {
     return commit_range(*g_window.map, offset, size, [](uint64_t at, uint64_t bytes) {
-        return map_physical(g_window.base + at, bytes);
+        return g_window.codemem ? map_codemem(g_window.base + at, bytes) : map_physical(g_window.base + at, bytes);
     });
 }
 
+// nxmem: our own process handle (svcMapProcessCodeMemory refuses the pseudo handle). hbloader passes one in the
+// homebrew ABI; otherwise (Ryujinx NRO loader) copy CUR_PROCESS_HANDLE to ourselves over a private session, the way
+// hbloader itself gets it.
+Handle g_self_handle = INVALID_HANDLE;
+void self_handle_receiver(void* arg) {
+    Handle session = static_cast<Handle>(reinterpret_cast<uintptr_t>(arg));
+    void* tls = armGetTls();
+    HipcMetadata none{};
+    hipcMakeRequest(tls, none);
+    s32 index = 0;
+    if (R_SUCCEEDED(svcReplyAndReceive(&index, &session, 1, INVALID_HANDLE, UINT64_MAX))) {
+        const HipcParsedRequest r = hipcParseRequest(tls);
+        if (r.meta.num_copy_handles == 1) g_self_handle = r.data.copy_handles[0];
+    }
+    svcCloseHandle(session);
+}
+Handle own_process_handle(const char** how) {
+    const Handle env = envGetOwnProcessHandle();
+    if (env != INVALID_HANDLE && env != 0) {
+        *how = "homebrew ABI";
+        return env;
+    }
+    *how = "self session";
+    Handle server = INVALID_HANDLE, client = INVALID_HANDLE;
+    if (R_FAILED(svcCreateSession(&server, &client, 0, 0))) return INVALID_HANDLE;
+    Thread t;
+    if (R_FAILED(threadCreate(&t, self_handle_receiver, reinterpret_cast<void*>(static_cast<uintptr_t>(server)), nullptr,
+                              0x4000, 0x2C, -2))) {
+        svcCloseHandle(server);
+        svcCloseHandle(client);
+        return INVALID_HANDLE;
+    }
+    threadStart(&t);
+    HipcMetadata meta{};
+    meta.num_copy_handles = 1;
+    hipcMakeRequest(armGetTls(), meta).copy_handles[0] = CUR_PROCESS_HANDLE;
+    svcSendSyncRequest(client);  // returns once the receiver closed its end
+    svcCloseHandle(client);
+    threadWaitForExit(&t);
+    threadClose(&t);
+    return g_self_handle;
+}
+
+bool arena_commit_hook(void* address, uint64_t bytes);
+void install_commit_hooks() {
+    nwii::runtime::ArenaCommitHooks hooks;
+    hooks.commit = arena_commit_hook;
+    hooks.policy = g_window.on_touch ? nwii::runtime::ArenaCommitPolicy::touch : nwii::runtime::ArenaCommitPolicy::map;
+    nwii::runtime::set_arena_commit_hooks(hooks);
+}
+
+// nxmem: code-memory window in the code region (no system resource needed). Granule 0 (the attribute table) is
+// committed as the test.
+void* reserve_codemem(uint64_t bytes) {
+    const char* how = "";
+    g_window.proc = own_process_handle(&how);
+    if (g_window.proc == INVALID_HANDLE || g_window.proc == 0) {
+        boot_markf("window: codemem: no own process handle (%s) -> no window", how);
+        log("nxmem: no own process handle (%s): no code-memory window", how);
+        return nullptr;
+    }
+    virtmemLock();
+    // One granule of slack so the window starts 2 MiB aligned (large-page friendly); 64 KiB guard either side.
+    void* found = virtmemFindCodeMemory(bytes + kGranule, 0x10000);
+    if (found != nullptr) {
+        found = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(found) + kGranule - 1) & ~(kGranule - 1));
+        g_window.reservation = virtmemAddReservation(found, bytes);
+    }
+    virtmemUnlock();
+    if (found == nullptr || g_window.reservation == nullptr) {
+        boot_mark("window: codemem: no free code-region range for the window", true);
+        log("nxmem: virtmemFindCodeMemory(%lu MiB) failed", bytes >> 20);
+        return nullptr;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(found);
+    const char* slab_mb = std::getenv("NWIIU_NX_WINDOW_SLAB_MB");
+    const uint64_t slab = slab_mb != nullptr && std::atoi(slab_mb) > 0 ? uint64_t(std::atoi(slab_mb)) << 20 : kDefaultSlab;
+    g_window.codemem = true;
+    g_window.slab = std::make_unique<Slab>(heap_aligned_alloc, kGranule, slab);
+    boot_markf("window: codemem: handle via %s, reserved %p +%lu MiB, test svcMapProcessCodeMemory 2 MiB", how,
+               found, bytes >> 20);
+    if (!map_codemem(base, kGranule)) {
+        boot_markf("window: codemem: svcMapProcessCodeMemory/SetProcessMemoryPermission refused rc=0x%x -> no window",
+                   g_window.last_rc);
+        log("nxmem: code-memory test commit refused rc=0x%x: no window", g_window.last_rc);
+        virtmemLock();
+        virtmemRemoveReservation(g_window.reservation);
+        virtmemUnlock();
+        g_window.reservation = nullptr;
+        g_window.codemem = false;
+        g_window.slab.reset();
+        return nullptr;
+    }
+    return found;
+}
+
+void* reserve_physical(uint64_t size, WindowMode mode);
 void* reserve_window(uint64_t size, WindowMode mode) {
-    if (mode == WindowMode::none || g_window.base != 0) return nullptr;
+    if (g_window.base != 0) return nullptr;
+    const GuestWindowConfig cfg = parse_guest_window(std::getenv("NWIIU_NX_GUEST_WINDOW"),
+                                                     std::getenv("NWIIU_NX_WINDOW_COMMIT"));
+    if (!cfg.on()) {
+        // Old behaviour (nxm1): physical window only, every guest mapping committed whole.
+        if (mode == WindowMode::none) return nullptr;
+        void* window = reserve_physical(size, mode);
+        if (window != nullptr) install_commit_hooks();
+        return window;
+    }
+    // nxmem: NWIIU_NX_GUEST_WINDOW on: no exception-handler commits (code memory needs the heap), NX_WINDOW=none ignored.
+    if (mode != WindowMode::eager) mode = WindowMode::eager;
+    const uint64_t bytes = (size + kGranule - 1) & ~(kGranule - 1);
+    void* window = cfg.try_physical() ? reserve_physical(size, mode) : nullptr;
+    if (window == nullptr && cfg.try_codemem()) window = reserve_codemem(bytes);
+    if (window == nullptr) {
+        boot_mark("window: NWIIU_NX_GUEST_WINDOW: no window -> paged store", true);
+        return nullptr;
+    }
+    if (g_window.codemem) {
+        g_window.base = reinterpret_cast<uintptr_t>(window);
+        g_window.size = bytes;
+        g_window.map = std::make_unique<GranuleMap>(bytes, kGranule);
+        g_window.map->mark({0, 1});
+        g_window.mode = mode;
+    }
+    g_window.on_touch = cfg.commit_on_touch;
+    install_commit_hooks();
+    boot_markf("window: guest window ON (%s, commit %s) %p +%lu MiB", g_window.codemem ? "code memory" : "physical",
+               g_window.on_touch ? "touch" : "map", window, bytes >> 20);
+    log("nxmem: guest window %p +%lu MiB backend=%s commit=%s", window, bytes >> 20,
+        g_window.codemem ? "codemem" : "physical", g_window.on_touch ? "touch" : "map");
+    return window;
+}
+
+void* reserve_physical(uint64_t size, WindowMode mode) {
     const uint64_t alias = info(InfoType_AliasRegionAddress);
     const uint64_t alias_size = info(InfoType_AliasRegionSize);
     const uint64_t bytes = (size + kGranule - 1) & ~(kGranule - 1);
@@ -122,9 +293,18 @@ void* reserve_window(uint64_t size, WindowMode mode) {
 
 void release_window() {
     if (g_window.base == 0) return;
-    for (uint64_t g = 0; g < g_window.map->granule_count(); ++g) {
-        if (g_window.map->committed(g)) {
-            svcUnmapPhysicalMemory(reinterpret_cast<void*>(g_window.base + g * kGranule), kGranule);
+    nwii::runtime::set_arena_commit_hooks({});
+    if (g_window.codemem) {
+        for (const CodeMemPiece& p : g_window.pieces) svcUnmapProcessCodeMemory(g_window.proc, p.dst, p.src, p.bytes);
+        g_window.pieces.clear();
+        for (const auto& s : g_window.slab->slabs()) std::free(s.base);
+        g_window.slab.reset();
+        g_window.codemem = false;
+    } else {
+        for (uint64_t g = 0; g < g_window.map->granule_count(); ++g) {
+            if (g_window.map->committed(g)) {
+                svcUnmapPhysicalMemory(reinterpret_cast<void*>(g_window.base + g * kGranule), kGranule);
+            }
         }
     }
     virtmemLock();
@@ -278,6 +458,8 @@ __attribute__((constructor(101))) void nx_early_env() {
     // nxm2b: bring-up defaults fill only names env.txt left unset (nx/env_defaults.h)
     apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
                        [](const char* n, const char* v) { setenv(n, v, 0); });
+    // nxmem: the guest window needs the fast arena (memory.cpp mode) unless env.txt chose a mode itself.
+    if (parse_guest_window(std::getenv("NWIIU_NX_GUEST_WINDOW"), nullptr).on()) setenv("NWIIU_GMEM_FAST", "1", 0);
     boot_markf("ctor101: env.txt lines=%d NWIIU_NX_USBLOG=%s NWIIU_NX_ASYNC_SUBMIT=%s NWIIU_NX_WINDOW=%s", g_early_env_lines,
                std::getenv("NWIIU_NX_USBLOG") ? std::getenv("NWIIU_NX_USBLOG") : "-",
                std::getenv("NWIIU_NX_ASYNC_SUBMIT") ? std::getenv("NWIIU_NX_ASYNC_SUBMIT") : "-",
@@ -306,12 +488,25 @@ WindowStats window_stats() {
     stats.committed_bytes = g_window.map ? g_window.map->committed_bytes() : 0;
     stats.lazy_faults = g_window.lazy_faults.load(std::memory_order_relaxed);
     stats.commit_failures = g_window.commit_failures.load(std::memory_order_relaxed);
+    stats.codemem = g_window.codemem;
+    stats.on_touch = g_window.on_touch;
+    mutexLock(&g_window.lock);
+    stats.pieces = g_window.pieces.size();
+    stats.backing_reserved = g_window.slab ? g_window.slab->reserved_bytes() : 0;
+    mutexUnlock(&g_window.lock);
     return stats;
 }
 
 bool window_commit(const void* address, uint64_t size) {
     const auto at = reinterpret_cast<uintptr_t>(address);
     if (g_window.base == 0 || at < g_window.base || at >= g_window.base + g_window.size) return false;
+    // nxmem: lock-free answer when every granule is backed already (policy touch asks on every slow validate).
+    if (size != 0 && at + size <= g_window.base + g_window.size) {
+        const uint64_t first = (at - g_window.base) / kGranule, last = (at - g_window.base + size - 1) / kGranule;
+        bool all = true;
+        for (uint64_t g = first; g <= last && all; ++g) all = g_window.map->committed(g);
+        if (all) return true;
+    }
     mutexLock(&g_window.lock);
     const bool ok = commit_locked(at - g_window.base, size);
     mutexUnlock(&g_window.lock);
@@ -485,6 +680,11 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
 extern "C" bool nwiiu_platform_commit(void* address, uint64_t size) {
     return nwii::nx::window_commit(address, size);
 }
+namespace nwii::nx {
+namespace {
+bool arena_commit_hook(void* address, uint64_t bytes) { return window_commit(address, bytes); }
+}  // namespace
+}  // namespace nwii::nx
 
 // ---- <sys/mman.h> ----
 extern "C" void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
