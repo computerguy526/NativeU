@@ -114,6 +114,21 @@ void test_watch() {
         fresh.write32(0x22000, 7u, 0);  // touch_page must not restore the fast bits
         test::require(h2.writes == 1 && fresh.read32(0x22000, 0) == 7u && h2.reads == 1,
                       "a page touched after watch_pages stays watched");
+        // nxbest: nxspeed span bits (page p and p+1 both fast) must not survive a watch on p+1: an access that
+        // starts on the page before and ends on the watched one is hooked; so is a plain access on the watched page.
+        GuestMemory span(mode);
+        span.map(0x10000, 0x20000, {true, true, false});
+        span.write32(0x14000, 1u, 0);
+        span.write32(0x15000, 2u, 0);  // both pages touched: 0x14 carries the span bits
+        Hook h3{&span};
+        set_guest_access_watch(&Hook::fn, &h3);
+        test::require(watch_guest_pages(span, 0x15000, 4), "watch a page whose left neighbour spans into it");
+        (void)span.read32(0x14FFE, 0);
+        test::require(h3.reads == 1, "crossing read into a watched page hooked (span bit dropped)");
+        span.write64(0x14FFC, 0, 0);
+        test::require(h3.writes == 1, "crossing store into a watched page hooked");
+        test::require(span.read32(0x15000, 0) == 0u && h3.reads == 2, "watched page read hooked");
+        test::require(span.read32(0x14000, 0) == 1u && h3.reads == 2, "the neighbour itself stays unhooked");
     }
     GuestMemory legacy(GmemMode::legacy);
     legacy.map(0x10000, 0x1000, {true, true, false});

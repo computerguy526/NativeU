@@ -24,7 +24,8 @@ namespace {
 // allows an aligned instruction fetch without a second mapping lookup.
 constexpr uint8_t kFastExecute = 8;
 // sogpu memory_watch.h: watched page (never gets the fast read/write bits).
-constexpr uint8_t kWatchPage = 0x10;
+// nxbest: 0x40, not 0x10: 0x10/0x20 are nxspeed's span bits (memory.h kSpanRead/kSpanWrite).
+constexpr uint8_t kWatchPage = 0x40;
 GuestAccessWatchFn g_watch_fn = nullptr;
 void* g_watch_ctx = nullptr;
 // attr = the arena's attribute table (one byte per 4 KiB page).
@@ -469,7 +470,11 @@ bool GuestMemory::visit_bytes<WatchPages>(uint32_t address, uint64_t size, uint3
     const uint64_t last = (uint64_t{address} + size - 1) >> 12;
     for (uint64_t pg = address >> 12; pg <= last; ++pg) {
         __atomic_fetch_or(&arena_[pg], kWatchPage, __ATOMIC_RELAXED);
-        __atomic_fetch_and(&arena_[pg], static_cast<uint8_t>(~(kFastRead | kFastWrite)), __ATOMIC_RELEASE);
+        __atomic_fetch_and(&arena_[pg], static_cast<uint8_t>(~(kFastRead | kFastWrite | kSpanRead | kSpanWrite)),
+                           __ATOMIC_RELEASE);
+        // nxbest: a span bit on the page before says "this page is fast too": drop it as well.
+        if (pg > 0)
+            __atomic_fetch_and(&arena_[pg - 1], static_cast<uint8_t>(~(kSpanRead | kSpanWrite)), __ATOMIC_RELEASE);
     }
     return true;
 }

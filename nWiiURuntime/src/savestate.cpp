@@ -689,8 +689,13 @@ namespace {
     fallback[0] = const_cast<char*>(exe.c_str());
     char** argv = fallback;
 #endif
+#if defined(NWIIU_PLATFORM_SWITCH)
+    (void)argv;  // nxbest: no exec on Horizon (newlib has no execv); boot into the state with NWIIU_STATE_LOAD
+    std::fprintf(stderr, "STATE RELAUNCH-FAILED: not supported on Switch (start again with NWIIU_STATE_LOAD=%s)\n", state.c_str());
+#else
     ::execv(exe.c_str(), argv);
     std::fprintf(stderr, "STATE RELAUNCH-FAILED execv %s: %s\n", exe.c_str(), std::strerror(errno));
+#endif
     std::_Exit(3);
 }
 
