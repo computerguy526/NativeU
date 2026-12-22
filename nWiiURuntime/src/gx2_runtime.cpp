@@ -1,3 +1,4 @@
+#include "runtime/spike_sample.h"
 #include "runtime/cheats.h"
 #include "runtime/memory_watch.h"
 #include "runtime/frame_timeline.h"
@@ -4272,6 +4273,7 @@ runtime.register_handler(
             // NWIIU_CHEATS data cheats ([cheats] of the title profile): free when off.
             cheats::on_swap(swap_memory);
             ++state_.swap_count;
+            spikesample::on_guest_swap();  // lock60b NWIIU_SPIKE_SAMPLE (off: one cached load)
             ++state_.flip_count;
             // NWIIU_DRAW_STATS=1: per-100-swap draw / display-list summary.
             if (state_.swap_count % 100 == 0 &&

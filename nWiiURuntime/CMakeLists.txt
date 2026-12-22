@@ -30,7 +30,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
-                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp
+                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/spike_sample.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
@@ -258,6 +258,9 @@ add_test(NAME idle_skip_test COMMAND idle_skip_test)
 add_executable(frame_spike_test tests/frame_spike_test.cpp)
 target_include_directories(frame_spike_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME frame_spike_test COMMAND frame_spike_test)
+add_executable(spike_sample_test tests/spike_sample_test.cpp src/spike_sample.cpp)
+target_include_directories(spike_sample_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME spike_sample_test COMMAND spike_sample_test)
 
 add_executable(swap_pacer_test tests/swap_pacer_test.cpp)
 target_link_libraries(swap_pacer_test PRIVATE nwiiu_runtime)
