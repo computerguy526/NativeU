@@ -8,6 +8,7 @@
 #include "nx/env_defaults.h"
 #include "nx/granule_map.h"
 #include "nx/usb_log.h"
+#include "nx/thread_plan.h"
 #include "runtime/thread_role.h"
 
 #include <switch.h>
@@ -333,12 +334,30 @@ MemoryTotals memory_totals() {
 // without this every pool thread competes with the guest on core 0.
 namespace {
 nwii::runtime::threadrole::Cores g_cores;
-std::atomic<int> g_role_logs[nwii::runtime::threadrole::kRoles + 1];
+std::atomic<int> g_role_logs[8];
+bool g_prio_on = true;
+Mutex g_table_mu;
+threadplan::Table<48> g_table;
+std::atomic<Handle> g_guest_handle{INVALID_HANDLE};
+std::atomic<Handle> g_render_handle{INVALID_HANDLE};
+
+threadplan::Kind kind_of(nwii::runtime::threadrole::Role role) {
+    using nwii::runtime::threadrole::Role;
+    switch (role) {
+    case Role::guest: return threadplan::Kind::guest;
+    case Role::render: return threadplan::Kind::render;
+    case Role::worker: return threadplan::Kind::worker;
+    case Role::loader: return threadplan::Kind::loader;
+    case Role::audio: return threadplan::Kind::audio;
+    }
+    return threadplan::Kind::worker;
+}
 
 void role_hook(nwii::runtime::threadrole::Role role) {
     using nwii::runtime::threadrole::Role;
     const bool loader = role == Role::loader;
-    const int core = g_cores.core[static_cast<size_t>(loader ? Role::worker : role)];
+    const bool pool_core = loader || role == Role::audio;
+    const int core = g_cores.core[static_cast<size_t>(pool_core ? Role::worker : role)];
     uint32_t mask = 1u << core;
     if (role == Role::worker) {
         // workers may use every application core but the guest's (ideal core = the worker core)
@@ -348,24 +367,72 @@ void role_hook(nwii::runtime::threadrole::Role role) {
         mask = 0x7u;  // nxslow: before the guest runs (startup prewarm hold) the guest's core is free too
     }
     const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, mask);
-    // nxslow: loader threads one step below their own priority, so the render thread (the loading card) and the
-    // guest preempt them on wake-up instead of waiting for them to block.
-    // The thread's own priority is kept aside and restored when it leaves the loader role.
+    // nxbest3: priority per role (nx/thread_plan.h). Without NWIIU_NX_PRIO=0 every role gets its fixed priority;
+    // with it only the nxslow loader step applies (one below the thread's own, restored when it leaves the role).
+    const threadplan::Kind kind = kind_of(role);
+    int prio = threadplan::role_priority(kind, g_prio_on);
     thread_local s32 saved_prio = -1;
-    if (loader) {
-        s32 prio = 0;
-        if (saved_prio < 0 && R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE))) saved_prio = prio;
-        if (saved_prio >= 0 && saved_prio < 0x3F) svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(saved_prio + 1));
-    } else if (saved_prio >= 0) {
-        svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(saved_prio));
-        saved_prio = -1;
+    if (!g_prio_on) {
+        if (loader) {
+            s32 own = 0;
+            if (saved_prio < 0 && R_SUCCEEDED(svcGetThreadPriority(&own, CUR_THREAD_HANDLE))) saved_prio = own;
+            prio = saved_prio >= 0 && saved_prio < 0x3F ? saved_prio + 1 : -1;
+        } else if (saved_prio >= 0) {
+            prio = saved_prio;
+            saved_prio = -1;
+        }
     }
-    if (g_role_logs[static_cast<size_t>(role)].fetch_add(1) < 2) {
-        log("nxspeed: thread role %s -> core %d mask 0x%x rc=0x%x", nwii::runtime::threadrole::name(role), core,
-            mask, rc);
+    if (prio >= 0) svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(prio));
+    s32 now_prio = -1;
+    svcGetThreadPriority(&now_prio, CUR_THREAD_HANDLE);
+    if (role == Role::guest) g_guest_handle.store(threadGetCurHandle());
+    if (role == Role::render) g_render_handle.store(threadGetCurHandle());
+    u64 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    mutexLock(&g_table_mu);
+    g_table.put({tid, kind, core, mask, now_prio, rc});
+    mutexUnlock(&g_table_mu);
+    if (g_role_logs[static_cast<size_t>(role) & 7].fetch_add(1) < 2) {
+        log("nxspeed: thread role %s -> core %d mask 0x%x prio 0x%X rc=0x%x", nwii::runtime::threadrole::name(role),
+            core, mask, now_prio, rc);
     }
 }
 }  // namespace
+
+void log_thread_table(const char* when) {
+    // the libnx main thread and this caller are listed too (no role)
+    mutexLock(&g_table_mu);
+    const auto table = g_table;
+    mutexUnlock(&g_table_mu);
+    log("nxbest3: thread table (%s), priorities %s; Horizon time-slices only 0x3B", when,
+        g_prio_on ? "per role (nx/thread_plan.h)" : "as created (NWIIU_NX_PRIO=0)");
+    table.format([](const char* line) { log("%s", line); });
+    s32 p = -1;
+    u64 tid = 0;
+    svcGetThreadPriority(&p, CUR_THREAD_HANDLE);
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    log("nxbest3: thread tid=%llu (caller of the table) prio=0x%X", static_cast<unsigned long long>(tid), p);
+}
+
+void promote_guest_after_first_swap() {
+    const int prio = threadplan::guest_play_priority(std::getenv("NWIIU_NX_GUEST_PRIO"), g_prio_on);
+    const Handle h = g_guest_handle.load();
+    if (prio < 0 || h == INVALID_HANDLE) {
+        log("nxbest3: guest priority unchanged (NWIIU_NX_GUEST_PRIO / NWIIU_NX_PRIO, handle=%s)", h == INVALID_HANDLE ? "none" : "ok");
+        return;
+    }
+    const Result rc = svcSetThreadPriority(h, static_cast<u32>(prio));
+    u64 tid = 0;
+    svcGetThreadId(&tid, h);
+    mutexLock(&g_table_mu);
+    for (size_t i = 0; i < g_table.count; ++i)
+        if (g_table.rows[i].tid == tid) g_table.rows[i].prio = prio;
+    mutexUnlock(&g_table_mu);
+    log("nxbest3: guest thread priority -> 0x%X after the first swap rc=0x%x", prio, rc);
+}
+
+Handle guest_thread_handle() { return g_guest_handle.load(); }
+Handle render_thread_handle() { return g_render_handle.load(); }
 
 bool install_thread_roles() {
     const char* v = std::getenv("NWIIU_NX_CORES");
@@ -373,6 +440,7 @@ bool install_thread_roles() {
         log("nxspeed: NWIIU_NX_CORES=%s: no thread pinning (every thread on the default core)", v ? v : "");
         return false;
     }
+    g_prio_on = threadplan::priorities_on(std::getenv("NWIIU_NX_PRIO"));
     nwii::runtime::threadrole::set_hook(&role_hook);
     log("nxspeed: thread roles guest=%d render=%d worker=%d", g_cores.core[0], g_cores.core[1], g_cores.core[2]);
     return true;

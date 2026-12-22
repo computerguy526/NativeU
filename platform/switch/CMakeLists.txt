@@ -69,6 +69,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_prof.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_shaderc.cpp)
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

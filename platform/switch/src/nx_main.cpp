@@ -193,6 +193,18 @@ public:
         const uint64_t n = nx_sdl_presents();
         if (n == last_) return;
         last_ = n;
+        // nxbest3: guest priority step + thread table at the first present, table again at 300, profiler windows
+        if (!first_done_ && n >= 1) {
+            first_done_ = true;
+            nx::promote_guest_after_first_swap();
+            nx::log_thread_table("first swap");
+            nx::prof_start();
+        }
+        if (!table300_ && n >= 300) {
+            table300_ = true;
+            nx::log_thread_table("swap 300");
+        }
+        nx::prof_swap(n);
         if (n % 60 == 0 || n == 1) {
             const auto g = nx_sdl_gpu_stats();
             const double s = std::chrono::duration<double>(Clock::now() - t0_).count();
@@ -253,8 +265,41 @@ private:
         return false;
     }
     uint64_t last_{0}, last_draws_{0}, last_n_{0};
+    bool first_done_{false}, table300_{false};
     Clock::time_point t0_{Clock::now()};
 };
+
+// nxbest3 NWIIU_NX_GPU_BOOST=1: in handheld mode the performance configuration 0x92220008 (CPU 1020 MHz stock,
+// GPU 460.8 MHz instead of 384), as the Xenon "-nx" ports do; docked is left alone (GPU 768 already). Stock clocks
+// only: the CPU rate is not touched. Restored at exit. Result codes logged (Ryujinx implements apm).
+struct GpuBoost {
+    bool active = false;
+    u32 saved = 0;
+} g_gpu_boost;
+void gpu_boost_start() {
+    const char* v = std::getenv("NWIIU_NX_GPU_BOOST");
+    if (v == nullptr || v[0] != '1') return;
+    Result rc = apmInitialize();
+    const bool inited = R_SUCCEEDED(rc);
+    ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+    if (inited) rc = apmGetPerformanceMode(&mode);
+    if (R_FAILED(rc) || mode != ApmPerformanceMode_Normal) {
+        nx::log("nxbest3: GPU boost not applied (rc=0x%x mode=%d; docked = boost mode already)", rc, static_cast<int>(mode));
+        if (inited) apmExit();
+        return;
+    }
+    apmGetPerformanceConfiguration(mode, &g_gpu_boost.saved);
+    rc = apmSetPerformanceConfiguration(mode, 0x92220008);
+    g_gpu_boost.active = R_SUCCEEDED(rc);
+    nx::log("nxbest3: GPU boost handheld config 0x%x -> 0x92220008 rc=0x%x", g_gpu_boost.saved, rc);
+    if (!g_gpu_boost.active) apmExit();
+}
+void gpu_boost_stop() {
+    if (!g_gpu_boost.active) return;
+    g_gpu_boost.active = false;
+    if (g_gpu_boost.saved != 0) apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, g_gpu_boost.saved);
+    apmExit();
+}
 
 std::atomic<int> g_exit_code{0};
 
@@ -602,6 +647,7 @@ int main(int, char**) {
         clocks_step(0);
         std::atexit(clocks_stop);
     }
+    gpu_boost_start();  // nxbest3: NWIIU_NX_GPU_BOOST
     nx::boot_mark("main: thread roles installed; creating guest thread (16 MiB stack)");
     // The guest runs on its own thread with a large stack: recompiled code nests host calls deeply.
     Thread thread;
@@ -616,6 +662,7 @@ int main(int, char**) {
     threadWaitForExit(&thread);
     threadClose(&thread);
     clocks_stop();  // nxslow: the stock clock back before the process ends
+    gpu_boost_stop();
     nx::log("nxm1: NXDONE exit=%d", g_exit_code.load());
     nx::boot_markf("main: NXDONE exit=%d", g_exit_code.load());
     nx::log_close();

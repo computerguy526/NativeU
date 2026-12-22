@@ -1,0 +1,128 @@
+// nxbest3 (2026-12-22): on-console sampling profiler (NWIIU_NX_PROF=1), the way the Xenon "-nx" ports find their hot
+// code: a high-priority thread on the worker core pauses the guest and render threads ~1000 times a second, reads
+// their PC (svcGetThreadContext3 needs the thread paused) and resumes them. Every NWIIU_NX_PROF_EVERY swaps the top
+// PCs and each thread's CPU time (InfoType_ThreadTickCount) go to sdmc:/nxport/prof.tsv (format: nx/prof_hist.h).
+// Symbolise on the host: tools/nx_prof_sym.py prof.tsv yoshi_nx.elf.
+#include "nx/nx_platform.h"
+#include "nx/prof_hist.h"
+#include "nx/thread_plan.h"
+
+#include <switch.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
+extern "C" char __start__;
+
+namespace nwii::nx {
+namespace {
+struct Profiler {
+    Thread thread{};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> dump_swap{0};  // != 0: write a window for this swap
+    prof::PcHist guest{16384}, render{16384};
+    uint64_t guest_ticks{}, render_ticks{};
+    uint64_t last_dump_tick{};
+    uint64_t pause_failures{};
+    uint32_t period_ns{1'000'000};
+    uint32_t every{300};
+    bool started{false};
+};
+Profiler* g_prof = nullptr;
+
+uint64_t sample(Handle h, prof::PcHist& hist, uint64_t& failures) {
+    if (h == INVALID_HANDLE) return 0;
+    if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
+        ++failures;
+        return 0;
+    }
+    ThreadContext ctx;
+    const Result rc = svcGetThreadContext3(&ctx, h);
+    svcSetThreadActivity(h, ThreadActivity_Runnable);
+    if (R_FAILED(rc)) {
+        ++failures;
+        return 0;
+    }
+    hist.add(ctx.pc.x);
+    return ctx.pc.x;
+}
+
+uint64_t thread_ticks(Handle h) {
+    u64 v = 0;
+    if (h == INVALID_HANDLE || R_FAILED(svcGetInfo(&v, InfoType_ThreadTickCount, h, ~0ull))) return 0;
+    return v;
+}
+
+void write_window(Profiler& p, uint64_t swap) {
+    const uint64_t now = armGetSystemTick();
+    const uint64_t freq = armGetSystemTickFreq();
+    const uint64_t gt = thread_ticks(guest_thread_handle()), rt = thread_ticks(render_thread_handle());
+    std::FILE* f = std::fopen("sdmc:/nxport/prof.tsv", "a");
+    if (f != nullptr) {
+        const auto ms = [&](uint64_t t) { return static_cast<unsigned long long>(t * 1000 / freq); };
+        std::fprintf(f, "#window %llu %llu %llu %llu base=0x%llx failures=%llu\n", static_cast<unsigned long long>(swap),
+                     static_cast<unsigned long long>(p.guest.samples()), static_cast<unsigned long long>(p.render.samples()),
+                     p.last_dump_tick ? ms(now - p.last_dump_tick) : 0ull,
+                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&__start__)),
+                     static_cast<unsigned long long>(p.pause_failures));
+        std::fprintf(f, "#ticks guest %llu\n#ticks render %llu\n", p.guest_ticks ? ms(gt - p.guest_ticks) : 0ull,
+                     p.render_ticks ? ms(rt - p.render_ticks) : 0ull);
+        const uint64_t base = reinterpret_cast<uintptr_t>(&__start__);
+        prof::write_rows(f, "guest", p.guest, base, 200);
+        prof::write_rows(f, "render", p.render, base, 100);
+        std::fclose(f);
+    }
+    log("nxbest3: prof window swap=%llu guest_samples=%llu render_samples=%llu failures=%llu (sdmc:/nxport/prof.tsv)",
+        static_cast<unsigned long long>(swap), static_cast<unsigned long long>(p.guest.samples()),
+        static_cast<unsigned long long>(p.render.samples()), static_cast<unsigned long long>(p.pause_failures));
+    p.guest.clear();
+    p.render.clear();
+    p.guest_ticks = gt;
+    p.render_ticks = rt;
+    p.last_dump_tick = now;
+}
+
+void prof_main(void* arg) {
+    auto& p = *static_cast<Profiler*>(arg);
+    // never on the guest's core: the guest must not be preempted by its own profiler except for the pause itself
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
+    uint64_t next = armGetSystemTick();
+    const uint64_t step = armGetSystemTickFreq() * p.period_ns / 1'000'000'000ull;
+    while (!p.stop.load(std::memory_order_relaxed)) {
+        sample(guest_thread_handle(), p.guest, p.pause_failures);
+        sample(render_thread_handle(), p.render, p.pause_failures);
+        if (const uint64_t s = p.dump_swap.exchange(0)) write_window(p, s);
+        next += step;  // absolute deadlines: a late sample does not shift the grid
+        const uint64_t now = armGetSystemTick();
+        if (next > now) svcSleepThread(static_cast<s64>((next - now) * 1'000'000'000ull / armGetSystemTickFreq()));
+        else next = now;
+    }
+}
+}  // namespace
+
+void prof_start() {
+    if (!prof::enabled(std::getenv("NWIIU_NX_PROF")) || g_prof != nullptr) return;
+    auto* p = new Profiler;
+    p->period_ns = 1'000'000'000u / prof::sample_hz(std::getenv("NWIIU_NX_PROF_HZ"));
+    p->every = prof::every_swaps(std::getenv("NWIIU_NX_PROF_EVERY"));
+    std::remove("sdmc:/nxport/prof.tsv");
+    const Result rc = threadCreate(&p->thread, prof_main, p, nullptr, 0x10000, threadplan::kProfiler, 2);
+    if (R_SUCCEEDED(rc) && R_SUCCEEDED(threadStart(&p->thread))) {
+        p->started = true;
+        g_prof = p;
+        log("nxbest3: profiler on: %u Hz, window every %u swaps, prio 0x%X core 2, base=%p", 1'000'000'000u / p->period_ns,
+            p->every, threadplan::kProfiler, static_cast<void*>(&__start__));
+    } else {
+        log("nxbest3: profiler thread failed rc=0x%x", rc);
+        delete p;
+    }
+}
+
+void prof_swap(uint64_t swap) {
+    static uint64_t last_window = 0;  // the caller may skip present counts: a window per crossed multiple
+    if (g_prof == nullptr || swap / g_prof->every <= last_window) return;
+    last_window = swap / g_prof->every;
+    g_prof->dump_swap.store(swap);
+}
+}  // namespace nwii::nx

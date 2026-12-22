@@ -82,7 +82,13 @@ public:
             if (hle_wait_parking_enabled()) {
                 locked_.wait(true, std::memory_order_relaxed);
             } else {
+#if defined(NWIIU_PLATFORM_SWITCH)
+                // nxbest3: a Horizon yield only runs threads of the same priority on this core; the owner may be
+                // a lower-priority thread here, so sleep 10 us (the "-nx" ports' bounded-spin rule).
+                std::this_thread::sleep_for(std::chrono::microseconds(10));
+#else
                 std::this_thread::yield();
+#endif
             }
         }
         hle_time_profile::acquired();

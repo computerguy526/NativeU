@@ -59,6 +59,16 @@ void alloc_track_enable();
 // nxspeed: pin host threads by role (runtime/thread_role.h) from NWIIU_NX_CORES ("G,R,W", default "0,1,2",
 // "off" = leave every thread on the default core 0). Installs the hook; returns false when pinning is off.
 bool install_thread_roles();
+// nxbest3: the role/core/mask/priority table (logged at the first swap and at swap 300), the guest's priority step
+// after the first swap (NWIIU_NX_GUEST_PRIO, nx/thread_plan.h), and the handles the profiler samples.
+void log_thread_table(const char* when);
+void promote_guest_after_first_swap();
+uint32_t guest_thread_handle();
+uint32_t render_thread_handle();
+// nxbest3: on-console sampling profiler (NWIIU_NX_PROF=1, nx_prof.cpp): start once the threads exist; prof_swap(n)
+// per present asks for a prof.tsv window every NWIIU_NX_PROF_EVERY swaps.
+void prof_start();
+void prof_swap(uint64_t swap);
 void alloc_track_dump(int top_sites);
 
 }  // namespace nwii::nx
