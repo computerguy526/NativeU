@@ -3,6 +3,7 @@
 
 namespace nwii::runtime::pin {
 std::atomic<GuestMemory*> g_memory{nullptr};
+bool g_table_pinned = false;  // nxcode: see indirect_target
 
 #define NWII_PIN_COLD [[gnu::cold, gnu::noinline]]
 NWII_PIN_COLD uint8_t slow_read8(uint32_t address, uint32_t pc) {

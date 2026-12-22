@@ -1037,6 +1037,10 @@ ProjectSummary generate_native_project(
                       (options.chain_blocks
                            ? ", &" + translated[index].symbol
                            : std::string{}) +
+                      // --pinned-args: the pinned body too (NWIIU_PINNED_ENTRY).
+                      (options.pinned_args
+                           ? ", &" + translated[index].symbol + "_p"
+                           : std::string{}) +
                       ");\n";
         }
         source += "}\n";
