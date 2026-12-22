@@ -7870,17 +7870,43 @@ private:
                          state.last_draw.instances);
         }
     }
+    static bool so_trace_ranged() {
+        const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE");
+        return v != nullptr && std::strchr(v, '-') != nullptr;
+    }
+    static bool so_trace_window(uint64_t swap) {
+        static const std::pair<uint64_t, uint64_t> range = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE");
+            if (v == nullptr || std::strchr(v, '-') == nullptr) return std::pair<uint64_t, uint64_t>{1, 0};
+            return std::pair<uint64_t, uint64_t>{std::strtoull(v, nullptr, 10),
+                                                 std::strtoull(std::strchr(v, '-') + 1, nullptr, 10)};
+        }();
+        return swap >= range.first && swap <= range.second;
+    }
     void run_stream_out(const Gx2State& state) {
         static const bool on = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT");
             return v == nullptr || v[0] != '0';
         }();
         const auto& so = state.stream_out;
-        if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) return;
-        if (state.last_draw.indexed) { note_stream_out("indexed-draw-unsupported", state); return; }
-        if (state.last_draw.instances > 1) { note_stream_out("instanced-draw-unsupported", state); return; }
+        // yoshiroll2: NWIIU_STREAM_OUT_TRACE=<lo>-<hi> traces every stream-out draw of those
+        // swaps (skips included) with its inputs and checksums; =1 keeps the first-32 trace.
+        const bool swap_trace = so.draw_mask != 0 && so_trace_window(swap_count_);
+        const auto skip = [&](const char* why) {
+            if (swap_trace)
+                std::fprintf(stderr, "STREAM-OUT-T swap=%llu d=%llu vs=%08X skip=%s\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.vertex_shader_address, why);
+        };
+        if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) {
+            skip("off-or-no-fetch-shader");
+            return;
+        }
+        if (state.last_draw.indexed) { skip("indexed"); note_stream_out("indexed-draw-unsupported", state); return; }
+        if (state.last_draw.instances > 1) { skip("instanced"); note_stream_out("instanced-draw-unsupported", state); return; }
         const uint32_t vertices = so.draw_vertices;
-        if (vertices == 0) return;
+        if (vertices == 0) { skip("no-room-or-vertices"); return; }
         const auto owned = read_shader_input(state);
         uint64_t key = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
         key = so_fnv(owned.fs.data(), owned.fs.size(), key);
@@ -7906,7 +7932,7 @@ private:
             it = so_kernels_.emplace(key, std::move(k)).first;
         }
         const StreamOutKernel& k = it->second;
-        if (!k.error.empty()) return;
+        if (!k.error.empty()) { skip("kernel-error"); return; }
         // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
         const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
         const uint32_t first = state.last_draw.offset;
@@ -7935,6 +7961,7 @@ private:
             uniforms = gpu_uniforms(state.uniforms.vertex(), state.vertex_uniform_blocks,
                                     k.program.uniform_blocks, k.program.fetch_blocks);
         } catch (const std::exception& e) {
+            skip("uniforms-failed");
             note_stream_out("uniforms-failed", state);
             return;
         }
@@ -7955,6 +7982,7 @@ private:
             std::fprintf(stderr, "STREAM-OUT run vs=%08X failed: %s\n",
                          state.vertex_shader_address, e.what());
             so_kernels_[key].error = e.what();
+            skip("run-failed");
             return;
         }
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
@@ -7966,7 +7994,46 @@ private:
                                            so.draw_address[b] + so.draw_bytes[b]);
         }
         ++so_draws_;
-        if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && so_traced_ < 32) {
+        if (swap_trace) {
+            std::string t;
+            char part[192];
+            std::snprintf(part, sizeof(part),
+                          "STREAM-OUT-T swap=%llu d=%llu vs=%08X key=%016llx verts=%u first=%u mode=%u",
+                          static_cast<unsigned long long>(swap_count_),
+                          static_cast<unsigned long long>(state.draw_count),
+                          state.vertex_shader_address, static_cast<unsigned long long>(key),
+                          vertices, first, state.last_draw.mode);
+            t += part;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                std::snprintf(part, sizeof(part), " so%u=%08X+%u(base=%08X size=%u off=%u stride=%u)", b,
+                              so.draw_address[b], so.draw_bytes[b], so.base[b], so.size[b],
+                              so.offset[b], so.draw_stride[b]);
+                t += part;
+            }
+            for (uint32_t slot = 0; slot < slots; ++slot) {
+                const auto& in = k.inputs[slot];
+                const bool okb = in.buffer < state.attribute_buffers.size();
+                const auto* src = okb ? &state.attribute_buffers[in.buffer] : nullptr;
+                std::snprintf(part, sizeof(part), " in%u=b%u@%08X/%u/s%u+%u f%X e%u v%u", slot, in.buffer,
+                              src ? src->address : 0u, src ? src->size : 0u, src ? src->stride : 0u,
+                              in.offset, in.data_format, in.endian, src && src->valid ? 1u : 0u);
+                t += part;
+            }
+            std::snprintf(part, sizeof(part), " in_fnv=%016llx uni_fnv=%016llx uni_words=%zu out_fnv=%016llx out=",
+                          static_cast<unsigned long long>(so_fnv(input.data(), input.size(), 0xcbf29ce484222325ull)),
+                          static_cast<unsigned long long>(so_fnv(uniforms.data(), uniforms.size() * 4, 0xcbf29ce484222325ull)),
+                          uniforms.size(),
+                          static_cast<unsigned long long>(so_fnv(out.data(), out.size() * 4, 0xcbf29ce484222325ull)));
+            t += part;
+            for (uint32_t i = 0; i < 6 && i < out.size(); ++i) {
+                std::snprintf(part, sizeof(part), "%s%08X", i ? "," : "", out[i]);
+                t += part;
+            }
+            std::fprintf(stderr, "%s fb=%zu ub=%zu\n", t.c_str(), k.program.fetch_blocks.size(),
+                         k.program.uniform_blocks.size());
+        }
+        if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && !so_trace_ranged() && so_traced_ < 32) {
             ++so_traced_;
             std::fprintf(stderr, "STREAM-OUT draw#%llu vs=%08X verts=%u mask=%X buf0=%08X+%u",
                          static_cast<unsigned long long>(state.draw_count),
