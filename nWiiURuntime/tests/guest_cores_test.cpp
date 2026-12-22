@@ -389,7 +389,7 @@ void test_mp_task_queue() {
     func.op(0x7D6802A6);  // mflr r11
     func.bl(kMark);
     func.op(0x7D6803A6);  // mtlr r11
-    func.op(addi(12, 0, 2000));
+    func.op(addi(12, 0, 20000));  // long enough that one host thread cannot drain the queue alone
     {
         const uint32_t spin = func.here();
         func.op(addic_dot(12, 12, -1));
