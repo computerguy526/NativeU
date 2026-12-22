@@ -1581,6 +1581,19 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const auto result =
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
+        if (NWII_CACHED_GETENV("NWIIU_FS_STATS") != nullptr) {
+            static uint64_t opens = 0;
+            if ((++opens & 63) == 0) {
+                std::fprintf(stderr,
+                             "FS-RESOLVE-STATS opens=%llu probes=%llu fast=%llu slow=%llu cache_hits=%llu stat_hits=%llu\n",
+                             static_cast<unsigned long long>(opens),
+                             static_cast<unsigned long long>(stats_.probes),
+                             static_cast<unsigned long long>(stats_.fast),
+                             static_cast<unsigned long long>(stats_.slow),
+                             static_cast<unsigned long long>(stats_.cache_hits),
+                             static_cast<unsigned long long>(stats_.stat_hits));
+            }
+        }
         pad_script_marker("file", path->c_str());  // nxspeed2 progress markers (no-op without @ lines)
         loadblock::note_fs_open(*path, *mode, result);  // yoshiload load signal
         if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
