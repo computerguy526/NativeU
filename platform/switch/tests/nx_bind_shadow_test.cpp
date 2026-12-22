@@ -110,6 +110,26 @@ static void test_bytes() {
             "zero fill rule");
 }
 
+static void test_trim() {
+    uint32_t a[64] = {};
+    require(trimmed_length(a, sizeof a) == 16, "all zero keeps one vec4");
+    a[5] = 1;  // vec4 index 1
+    require(trimmed_length(a, sizeof a) == 32, "trailing zero vec4s dropped");
+    a[63] = 7;
+    require(trimmed_length(a, sizeof a) == 256, "last vec4 live: nothing dropped");
+    a[63] = 0; a[40] = 3;  // vec4 index 10
+    require(trimmed_length(a, sizeof a) == 176, "last non-zero vec4 10 -> 11 vec4");
+    require(trimmed_length(a, 24) == 24, "ragged length untouched");
+    require(trimmed_length(a, 16) == 16, "one vec4");
+    // equal trimmed pushes are byte-equal pushes
+    ByteShadow b;
+    b.record(0, 0, a, trimmed_length(a, sizeof a));
+    uint32_t c[64] = {}; c[5] = 1; c[40] = 3;
+    require(b.same_as_last(0, 0, c, trimmed_length(c, sizeof c)), "same live range equal after trim");
+    c[0] = 9;
+    require(!b.same_as_last(0, 0, c, trimmed_length(c, sizeof c)), "live word change differs");
+}
+
 // Random stream: passes of binds + draws; the shadowed emit stream reproduces the plain stream's GPU state at every draw.
 static void test_random_equivalence() {
     std::mt19937 rng(12345);
@@ -161,6 +181,7 @@ int main() {
     test_pass_viewport();
     test_tex_windows();
     test_bytes();
+    test_trim();
     test_random_equivalence();
     std::puts("nx_bind_shadow_test ok");
     return 0;

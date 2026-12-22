@@ -129,6 +129,22 @@ private:
     Entry slot_[3][4];
 };
 
+// nxdraw NWIIU_NX_UNIFORM_TRIM: length of `data[0..len)` without its all-zero trailing vec4s (minimum one vec4).
+// The Yoshi stage images carry the fetch-block copies zero-padded to 1536 vec4 (24 KiB per block) behind a few KiB
+// of constants; a constant-buffer read past the bound size returns zero on Maxwell (hardware bounds check), so
+// binding the shorter range reads the same values. Words are scanned from the end, 16-byte granularity.
+inline uint32_t trimmed_length(const void* data, uint32_t len) {
+    const auto* w = static_cast<const uint32_t*>(data);
+    uint32_t vec = len / 16;  // whole vec4s; a ragged tail (len % 16) is kept as is
+    if (len % 16 != 0) return len;
+    while (vec > 1) {
+        const uint32_t* v = w + (vec - 1) * 4;
+        if (v[0] | v[1] | v[2] | v[3]) break;
+        --vec;
+    }
+    return vec * 16;
+}
+
 // Bytes of the padded ring slot actually written: the legacy rule zero-fills up to the 256 byte alignment; the
 // short rule only to the next vec4 (a shader never reads past its declared block).
 constexpr uint32_t zero_fill_to(uint32_t length, uint32_t padded, bool short_pad) {

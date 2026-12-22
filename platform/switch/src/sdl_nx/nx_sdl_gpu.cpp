@@ -64,6 +64,7 @@ bool nx_env_on(const char* name) {
 }
 const bool g_bind_shadow = nx_env_on("NWIIU_NX_BIND_SHADOW");
 const bool g_uniform_skip = nx_env_on("NWIIU_NX_UNIFORM_SKIP");
+const bool g_uniform_trim = nx_env_on("NWIIU_NX_UNIFORM_TRIM");
 const bool g_nolock = nx_env_on("NWIIU_NX_NOLOCK");
 
 void set_error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -418,6 +419,13 @@ void full_barrier(SDL_GPUCommandBuffer* cb) {
 
 bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* data, uint32_t length) {
     if (slot >= 4) return false;
+    if (g_uniform_trim && stage < 2 && length > 16) {  // nxdraw: graphics stages only (see trimmed_length)
+        const uint32_t t = nwii::nx::shadow::trimmed_length(data, length);
+        nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(
+            align_up32(length, DK_UNIFORM_BUF_ALIGNMENT) - align_up32(std::max<uint32_t>(t, 16), DK_UNIFORM_BUF_ALIGNMENT),
+            std::memory_order_relaxed);
+        length = t;
+    }
     const uint32_t size = align_up32(std::max<uint32_t>(length, 16), DK_UNIFORM_BUF_ALIGNMENT);
     if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
     // nxdraw: byte-equal to the previous push of this binding: the old address still holds these bytes and is still
