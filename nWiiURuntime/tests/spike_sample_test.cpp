@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <cstdio>
 #include <string>
 
 namespace ss = nwii::runtime::spikesample;
@@ -42,14 +44,16 @@ int main() {
     a.add({0x5000, 0, 0, 9, 0xC0005E30, 0x02001000});
     test::require(a.close_frame(24.0) && a.spike_frames() == 1 && a.spike_samples() == 3 && a.all_samples() == 5,
                   "spike frame: both");
-    test::require(a.spike().at({0x1000, 0x2000, 0x3000, 7, 0, 0}) == 2 && a.all().at({0x1000, 0x2000, 0x3000, 7, 0, 0}) == 3,
+    test::require(a.spike().at({0x1000, 0x2000, 0x3000, 7, 0, 0, 2}) == 2 && a.all().at({0x1000, 0x2000, 0x3000, 7, 0, 0, 0}) == 3,
                   "histogram keys");
     test::require(!a.close_frame(20.0), "threshold is strict (> thresh)");
     const std::string r = a.report(0x1000, 1000);
     test::require(r.find("# spikesample slide=1000 us=1000 thresh_ms=20.0 frames=3 spike_frames=1") == 0, "header: " + r);
-    test::require(r.find("\nS 0 1000 2000 00000007 2 00000000 00000000\n") != std::string::npos, "unslid spike row: " + r);
-    test::require(r.find("\nS 4000 0 0 00000009 1 C0005E30 02001000\n") != std::string::npos, "zero lr stays 0: " + r);
+    test::require(r.find("\nS 0 1000 2000 00000007 2 00000000 00000000 2\n") != std::string::npos, "unslid spike row: " + r);
+    test::require(r.find("\nS 4000 0 0 00000009 1 C0005E30 02001000 2\n") != std::string::npos, "zero lr stays 0: " + r);
     test::require(count_rows(r, 'S') == 2 && count_rows(r, 'A') == 3, "row counts: " + r);
+    test::require(r.find("\nF 2 24.00\n") != std::string::npos && count_rows(r, 'F') == 1, "spike frame list: " + r);
+    test::require(r.find("\nA 0 1000 2000 00000007 3 00000000 00000000 0\n") != std::string::npos, "all rows: frame 0");
     for (int i = 0; i < 5000; ++i) a.add({1, 0, 0, 1});
     a.close_frame(30.0);
     test::require(a.dropped() == 5000 - 4096, "open-frame cap");
@@ -66,18 +70,38 @@ int main() {
     spin_ms(40); ss::on_guest_swap();  // spike frame (40 ms)
     ss::on_slice(0);
     spin_ms(30); ss::on_guest_swap();  // spike but no guest slice: no samples
+    {  // a wait inside libsystem: the in-image frame that waits is recorded as ret
+        ss::on_slice(0x5678, &gpc, &glr);
+        struct timespec ts{0, 30'000'000};
+        nanosleep(&ts, nullptr);
+        ss::on_slice(0);
+    }
+    spin_ms(1); ss::on_guest_swap();   // spike frame (31 ms) holding the sleep samples
     const std::string live = ss::report_now();
-    test::require(live.find("frames=3 spike_frames=2") != std::string::npos, "live frames: " + live.substr(0, 200));
+    test::require(live.find("frames=4 spike_frames=3") != std::string::npos, "live frames: " + live.substr(0, 200));
     const auto field = [&](const char* name) {
         const size_t p = live.find(name);
         return p == std::string::npos ? 0ull : std::strtoull(live.c_str() + p + std::strlen(name), nullptr, 10);
     };
     const auto all = field(" samples="), spike = field(" spike_samples=");
     // 200 us over 50 ms of marked slices: ~250 samples; allow a loaded CI box
-    test::require(all >= 40 && spike >= 30 && spike < all && all <= 400,
+    test::require(all >= 40 && spike >= 30 && spike < all && all <= 600,
                   "live sample counts all=" + std::to_string(all) + " spike=" + std::to_string(spike));
     test::require(live.find(" 00001234 ") != std::string::npos, "samples tagged with the guest thread");
-    test::require(live.find(" C00052A0 02BBD7FC\n") != std::string::npos, "import pc/lr read from the context");
+    test::require(live.find(" C00052A0 02BBD7FC ") != std::string::npos, "import pc/lr read from the context");
+    {  // every sleep sample (thread 5678) has a non-zero in-image ret
+        size_t pos = 0, rows = 0, with_ret = 0;
+        while ((pos = live.find(" 00005678 ", pos)) != std::string::npos) {
+            const size_t bol = live.rfind('\n', pos) + 1;
+            unsigned long long pc = 0, lr = 0, ret = 0;
+            char tag = 0;
+            std::sscanf(live.c_str() + bol, "%c %llx %llx %llx", &tag, &pc, &lr, &ret);
+            ++rows;
+            with_ret += ret != 0;
+            ++pos;
+        }
+        test::require(rows > 0 && with_ret == rows, "sleep samples carry an in-image return address");
+    }
 #else
     test::require(!ss::configured(), "off where mach sampling is unavailable");
 #endif

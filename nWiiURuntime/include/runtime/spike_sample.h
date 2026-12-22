@@ -11,7 +11,7 @@
 // NWIIU_PC_SAMPLE, which needs per-dispatch publication and halves the guest speed).
 // Output (NWIIU_SPIKE_SAMPLE_FILE, default $NWIIU_USER_DIR/spike_sample.txt) is rewritten every 600 guest
 // frames and at exit: "# spikesample slide= frames= spike_frames= ..." then rows
-// "<S|A> <pc> <lr> <ret> <guest thread> <count> <import pc> <import lr>" with unslid host addresses; map them offline with
+// "<S|A> <pc> <lr> <ret> <guest thread> <count> <import pc> <import lr> <spike frame>", "F <frame> <ms>" per spike frame with unslid host addresses; map them offline with
 // tools/spike_sample_report.py (nm: recomp_<guest addr> = recompiled guest code; other symbols = runtime).
 // macOS only (mach thread_suspend/get_state); a no-op elsewhere. Backend-independent: no renderer code.
 
@@ -36,9 +36,10 @@ struct Sample {
 struct Key {
     uint64_t pc, lr, ret;
     uint32_t guest_thread, import_pc, import_lr;
+    uint32_t frame = 0;  // spike rows: index of the spike frame (F line); all-frame rows: 0
     bool operator<(const Key& o) const {
-        return std::tie(pc, lr, ret, guest_thread, import_pc, import_lr) <
-               std::tie(o.pc, o.lr, o.ret, o.guest_thread, o.import_pc, o.import_lr);
+        return std::tie(pc, lr, ret, guest_thread, import_pc, import_lr, frame) <
+               std::tie(o.pc, o.lr, o.ret, o.guest_thread, o.import_pc, o.import_lr, o.frame);
     }
 };
 
@@ -65,12 +66,24 @@ public:
         if (frame_ms <= 0.0) return false;
         const bool spike = frame_ms > thresh_ms_;
         ++frames_;
-        if (spike) { ++spike_frames_; spike_ms_ += frame_ms; } else normal_ms_ += frame_ms;
+        if (spike) {
+            ++spike_frames_;
+            spike_ms_ += frame_ms;
+            if (spike_list_.size() < kMaxSpikeFrames) spike_list_.push_back({frames_, frame_ms});
+        } else {
+            normal_ms_ += frame_ms;
+        }
+        const bool keep_frame = spike && spike_list_.size() < kMaxSpikeFrames + 1 &&
+                                !spike_list_.empty() && spike_list_.back().first == frames_;
         for (const Sample& s : taken) {
-            const Key k{s.pc, s.lr, s.ret, s.guest_thread, s.import_pc, s.import_lr};
+            Key k{s.pc, s.lr, s.ret, s.guest_thread, s.import_pc, s.import_lr, 0};
             ++all_[k];
             ++all_samples_;
-            if (spike) { ++spike_[k]; ++spike_samples_; }
+            if (spike) {
+                k.frame = keep_frame ? static_cast<uint32_t>(frames_) : 0;
+                ++spike_[k];
+                ++spike_samples_;
+            }
         }
         return spike;
     }
@@ -96,14 +109,18 @@ public:
         out += b;
         const auto rows = [&](char tag, const std::map<Key, uint64_t>& h) {
             for (const auto& [k, n] : h) {
-                std::snprintf(b, sizeof b, "%c %llx %llx %llx %08X %llu %08X %08X\n", tag,
+                std::snprintf(b, sizeof b, "%c %llx %llx %llx %08X %llu %08X %08X %u\n", tag,
                               static_cast<unsigned long long>(k.pc ? k.pc - slide : 0),
                               static_cast<unsigned long long>(k.lr ? k.lr - slide : 0),
                               static_cast<unsigned long long>(k.ret ? k.ret - slide : 0), k.guest_thread,
-                              static_cast<unsigned long long>(n), k.import_pc, k.import_lr);
+                              static_cast<unsigned long long>(n), k.import_pc, k.import_lr, k.frame);
                 out += b;
             }
         };
+        for (const auto& [frame, ms] : spike_list_) {
+            std::snprintf(b, sizeof b, "F %llu %.2f\n", static_cast<unsigned long long>(frame), ms);
+            out += b;
+        }
         rows('S', spike_);
         rows('A', all_);
         return out;
@@ -111,6 +128,8 @@ public:
 
 private:
     static constexpr size_t kMaxOpen = 4096;  // a 4 s frame at 1 ms
+    static constexpr size_t kMaxSpikeFrames = 4096;  // per-frame rows beyond this fold into frame 0
+    std::vector<std::pair<uint64_t, double>> spike_list_;  // (frame index, ms)
     double thresh_ms_;
     std::mutex mu_;
     std::vector<Sample> open_;

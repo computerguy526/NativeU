@@ -8,6 +8,8 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/thread_act.h>
+#include <mach-o/loader.h>
+#include <cstring>
 #define NWII_SPIKE_SAMPLE_MACH 1
 #else
 #define NWII_SPIKE_SAMPLE_MACH 0
@@ -28,6 +30,7 @@ struct State {
     bool have_swap = false;
 #if NWII_SPIKE_SAMPLE_MACH
     std::atomic<thread_act_t> target{MACH_PORT_NULL};
+    uint64_t image_lo = 0, image_hi = 0;  // runner image __TEXT (slid)
 #endif
     State(uint32_t u, const char* f, double thresh) : us(u), acc(thresh) {
         if (f != nullptr && f[0] != '\0') file = f;
@@ -85,15 +88,21 @@ void sampler_loop(State* s) {
         if (kr == KERN_SUCCESS) {
             sm.pc = arm_thread_state64_get_pc(st);
             sm.lr = arm_thread_state64_get_lr(st);
-            const uint64_t fp = arm_thread_state64_get_fp(st);
-            // frame record {prev fp, ret}: a stack read of a suspended thread of this process
-            if (fp != 0 && (fp & 7) == 0) {
+            // Frame-record walk {prev fp, ret} (stack reads of a suspended thread of this process, no locks):
+            // ret = the first return address inside the runner image. A wait inside the system libraries
+            // (condvar, semaphore) then still names the runtime function that waits.
+            uint64_t fp = arm_thread_state64_get_fp(st);
+            for (int depth = 0; depth < 24 && fp != 0 && (fp & 7) == 0; ++depth) {
                 vm_size_t got = 0;
                 uint64_t rec[2] = {0, 0};
                 if (vm_read_overwrite(mach_task_self(), static_cast<vm_address_t>(fp), sizeof rec,
-                                      reinterpret_cast<vm_address_t>(rec), &got) == KERN_SUCCESS &&
-                    got == sizeof rec)
-                    sm.ret = rec[1];
+                                      reinterpret_cast<vm_address_t>(rec), &got) != KERN_SUCCESS ||
+                    got != sizeof rec)
+                    break;
+                const uint64_t ra = rec[1] & 0x0000FFFFFFFFFFFFull;  // strip a PAC signature
+                if (ra >= s->image_lo && ra < s->image_hi) { sm.ret = ra; break; }
+                if (rec[0] <= fp) break;  // the stack grows down: caller frames are higher
+                fp = rec[0];
             }
             sm.guest_thread = guest_now;
             const uint32_t* gp = s->guest_pc.load(std::memory_order_relaxed);
@@ -123,6 +132,20 @@ void on_slice(uint32_t guest_thread, const uint32_t* pc, const uint32_t* lr) {
     if (s->target.load(std::memory_order_relaxed) == MACH_PORT_NULL) {
         static std::once_flag once;
         std::call_once(once, [s] {
+            // __TEXT range of the main image, read once here (no dyld calls while the target is suspended)
+            const auto* mh = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
+            const auto slide = static_cast<uint64_t>(_dyld_get_image_vmaddr_slide(0));
+            const auto* lc = reinterpret_cast<const load_command*>(mh + 1);
+            for (uint32_t i = 0; i < mh->ncmds; ++i) {
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const auto* seg = reinterpret_cast<const segment_command_64*>(lc);
+                    if (std::string(seg->segname, strnlen(seg->segname, 16)) == "__TEXT") {
+                        s->image_lo = seg->vmaddr + slide;
+                        s->image_hi = seg->vmaddr + seg->vmsize + slide;
+                    }
+                }
+                lc = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(lc) + lc->cmdsize);
+            }
             s->target.store(mach_thread_self(), std::memory_order_release);
             s->sampler = std::thread(sampler_loop, s);
             s->sampler.detach();
