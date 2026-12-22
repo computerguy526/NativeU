@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace nwii::runtime {
@@ -80,6 +81,12 @@ public:
         uint64_t stat_hits{};   // FSGetStat(File) served from the cache
     };
     const ResolveStats& resolve_stats() const { return stats_; }
+    // Content is read-only at run time; call this if something changes the
+    // content tree under a live filesystem (tests, mod tools).
+    void invalidate_content_cache() {
+        resolve_cache_.clear();
+        stat_cache_.clear();
+    }
 
     CafeLocale locale() const { return locale_; }
 
@@ -225,5 +232,19 @@ private:
     AsyncPost async_post_;
     AsyncCallback async_callback_;
     mutable ResolveStats stats_;
+    // nxload: content is read-only, so a successful (or definitively
+    // not-found) content resolve is reusable; capped, cleared when full.
+    struct ResolveEntry {
+        int32_t detail{};
+        ResolvedPath resolved;
+        bool ok{};
+    };
+    mutable std::unordered_map<std::string, ResolveEntry> resolve_cache_;
+    struct StatEntry {
+        uint32_t flags{};
+        uint32_t size{};
+    };
+    std::unordered_map<std::string, StatEntry> stat_cache_;
+    static constexpr size_t kResolveCacheMax = 4096;
 };
 } // namespace nwii::runtime

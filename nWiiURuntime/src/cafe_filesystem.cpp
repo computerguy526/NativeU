@@ -562,6 +562,40 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
         return std::nullopt;
     };
     try {
+        // nxload: second and later opens/stats of the same content path.
+        static const bool cache_on = []() {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FS_RESOLVE_CACHE");
+            return !(v && v[0] == '0');
+        }();
+        const bool cacheable = cache_on && !wua_ && !allow_missing;
+        std::string cache_key;
+        if (cacheable) {
+            cache_key.assign(relative);
+            const auto hit = resolve_cache_.find(cache_key);
+            if (hit != resolve_cache_.end()) {
+                ++stats_.cache_hits;
+                detail = hit->second.detail;
+                if (hit->second.ok) {
+                    return hit->second.resolved;
+                }
+                return std::nullopt;
+            }
+        }
+        const auto remember = [&](const std::optional<ResolvedPath>& value) {
+            if (!cacheable || (!value && detail != kErrorNotFound)) {
+                return;
+            }
+            if (resolve_cache_.size() >= kResolveCacheMax) {
+                resolve_cache_.clear();
+            }
+            ResolveEntry entry;
+            entry.detail = detail;
+            entry.ok = value.has_value();
+            if (value) {
+                entry.resolved = *value;
+            }
+            resolve_cache_.emplace(std::move(cache_key), std::move(entry));
+        };
         auto path = resolve(relative);
         if (!path && !allow_missing && detail == kErrorNotFound) {
             const auto alias = cafe_localized_alias(title_id_, relative, locale_);
@@ -575,6 +609,7 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
                 }
             }
         }
+        remember(path);
         return path;
     } catch (...) {
         detail = kErrorInvalidPath;
@@ -771,9 +806,31 @@ void CafeFilesystem::write_stat(uint32_t address,
         }
     }
     std::error_code error;
+    // nxload: read-only content stats repeat (FSGetStat then FSGetStatFile,
+    // reopen); each is up to four FAT lookups plus a header read on the SD.
+    std::string stat_key;
+    const bool stat_cacheable = !writable && !wua_;
+    if (stat_cacheable) {
+        stat_key.reserve(path.native().size() + 2);
+        stat_key += g_stat_raw_lz ? 'r' : 'd';
+        stat_key += path.native();
+        const auto hit = stat_cache_.find(stat_key);
+        if (hit != stat_cache_.end()) {
+            ++stats_.stat_hits;
+            abi::write_u32(memory_, address, 0x00, hit->second.flags, pc);
+            abi::write_u32(memory_, address, 0x04,
+                           (hit->second.flags & kStatDirectory) ? 0555U : 0444U, pc);
+            abi::write_u32(memory_, address, 0x10, hit->second.size, pc);
+            abi::write_u32(memory_, address, 0x14, hit->second.size, pc);
+            return;
+        }
+    }
+    ++stats_.probes;
     const auto link_status = std::filesystem::symlink_status(path, error);
     const bool link = !error && std::filesystem::is_symlink(link_status);
-    const auto status = std::filesystem::status(path, error);
+    // not a link: status() would return the same answer, skip the second lookup
+    const auto status = (!error && !link) ? link_status
+                                          : std::filesystem::status(path, error);
     const bool directory = !error && std::filesystem::is_directory(status);
     const bool file = !error && std::filesystem::is_regular_file(status);
     uint32_t flags = directory ? kStatDirectory : (file ? kStatFile : 0);
@@ -791,6 +848,12 @@ void CafeFilesystem::write_stat(uint32_t address,
                     host_size, std::numeric_limits<uint32_t>::max()));
             }
         }
+    }
+    if (stat_cacheable && (directory || file)) {
+        if (stat_cache_.size() >= kResolveCacheMax) {
+            stat_cache_.clear();
+        }
+        stat_cache_.emplace(std::move(stat_key), StatEntry{flags, size});
     }
     abi::write_u32(memory_, address, 0x00, flags, pc);
     abi::write_u32(memory_, address, 0x04,

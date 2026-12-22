@@ -941,6 +941,56 @@ void test_content_open_probe_count() {
     }
 }
 
+// nxload: repeat opens / stats of read-only content come from the caches
+// (zero filesystem probes) and give the same results as the first time.
+void test_content_resolve_and_stat_cache() {
+    TempTree tree;
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    fixture.string(kMode, "rb");
+    const auto open_close = [&](std::string_view path) {
+        fixture.string(kPath, path);
+        const auto result = fixture.call(
+            "FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors});
+        if (result == kOk) {
+            fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+        }
+        return result;
+    };
+    test::require(open_close("/vol/content/Common/test.bin") == kOk, "first open");
+    const auto first = fixture.filesystem.resolve_stats();
+    test::require(open_close("/vol/content/Common/test.bin") == kOk, "second open");
+    const auto second = fixture.filesystem.resolve_stats();
+    test::require(second.cache_hits == first.cache_hits + 1 && second.probes == first.probes,
+                  "second open of the same path makes no filesystem probe");
+
+    // not found is remembered too, and still not found
+    test::require(open_close("/vol/content/Common/none.bin") == kNotFound, "miss");
+    const auto miss1 = fixture.filesystem.resolve_stats();
+    test::require(open_close("/vol/content/Common/none.bin") == kNotFound, "miss again");
+    const auto miss2 = fixture.filesystem.resolve_stats();
+    test::require(miss2.cache_hits == miss1.cache_hits + 1 && miss2.probes == miss1.probes,
+                  "repeat miss is served from the cache");
+
+    // FSGetStat: first call computes, second is a stat-cache hit with identical bytes
+    fixture.string(kPath, "/vol/content/Common/test.bin");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "stat 1");
+    require_stat(fixture, kStat, 0x01000000, 0444, 6, "stat 1 values");
+    const auto before = fixture.filesystem.resolve_stats();
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "stat 2");
+    require_stat(fixture, kStat, 0x01000000, 0444, 6, "stat 2 values equal stat 1");
+    const auto after = fixture.filesystem.resolve_stats();
+    test::require(after.stat_hits == before.stat_hits + 1 && after.probes == before.probes,
+                  "second stat is a cache hit");
+
+    // directory stat is cached with the directory flag and 0555
+    fixture.string(kPath, "/vol/content/Common");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "dir stat 1");
+    require_stat(fixture, kStat, 0x80000000, 0555, 0, "dir stat 1");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "dir stat 2");
+    require_stat(fixture, kStat, 0x80000000, 0555, 0, "dir stat 2 (cached)");
+}
+
 void test_title_locale() {
     using nwii::runtime::cafe_locale;
     const auto defaults = cafe_locale(0, nullptr, nullptr, nullptr);
@@ -993,6 +1043,7 @@ void test_title_locale() {
                       !localized.filesystem.resolve_content_path(us_path),
                   "Color Splash language aliases never cross regional editions");
     TempTree::write(dir / "BootBg.EUR_", "exact");
+    localized.filesystem.invalidate_content_cache();  // nxload: content changed under a live fs
     test::require(localized.filesystem.resolve_content_path(path).value_or("").filename() == "BootBg.EUR_",
                   "exact names win before any language fallback");
 }
@@ -1209,6 +1260,7 @@ void test_wua_backend_matches_folder() {
 
 int main() {
     test_content_open_probe_count();
+    test_content_resolve_and_stat_cache();
     test_title_locale();
     test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
