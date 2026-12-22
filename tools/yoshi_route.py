@@ -157,7 +157,7 @@ def main():
     ap.add_argument("--gate", help="gate walk, e.g. UP:40,RIGHT:15,DOWN:10 (World 1 -> 1-1)")
     ap.add_argument("--hops", help="node hops after the gate walk, e.g. LEFT,UP (1-1 -> 1-2 -> 1-4)")
     ap.add_argument("--taps", help="wp16 clean tap route, e.g. UP:25,RIGHT:25 (gate walk + node hops); ignores --gate/--hops")
-    ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander", "rightrun"])
+    ap.add_argument("--style", default=None, choices=["plain", "flutter", "wander", "rightrun"])
     ap.add_argument("--door-every", type=int, default=0, help="rightrun: tap UP alone every N swaps (enter doors)")
     ap.add_argument("--hop-gap", type=int, default=100,
                     help="swaps between node hops; nucps1: 100 drops the 2nd UP of LEFT,UP,UP (lands on 1-4, not 1-7)")
@@ -166,9 +166,11 @@ def main():
     ap.add_argument("--steps", help="file with the map-walk + enter lines (replaces the plain A presses)")
     a = ap.parse_args()
     if a.taps is not None:
+        # tap_route only walks in the level for style "wander"; a default of "plain" would leave Yoshi standing still
         with open(a.out, "w") as f:
-            f.write("\n".join(tap_route(a.taps, a.end, style=a.style)) + "\n")
+            f.write("\n".join(tap_route(a.taps, a.end, style=a.style or "wander")) + "\n")
         return
+    a.style = a.style or "plain"
     steps = open(a.steps).read().splitlines() if a.steps else None
     if a.gate is not None:
         gate = [(x.split(":")[0], int(x.split(":")[1])) for x in a.gate.split(",") if x]

@@ -9,6 +9,16 @@ COV = W16 + "/cov.json"
 cov = json.load(open(COV)) if os.path.exists(COV) else {}
 def save(): json.dump(cov, open(COV, "w"), indent=1)
 def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+GAME_PAT = "[Y]oshi5.app/Contents/MacOS/wiiu-native"  # bracket: the pgrep shell's own command line does not match
+def game_pid(): return sh("pgrep -f \"%s\" | head -1" % GAME_PAT).strip()
+def kill_group(p):
+    # yrun10.sh is a wrapper: killing only it leaves the game (and the GUI slot) running; it leads its own session
+    try: os.killpg(p.pid, 15)
+    except ProcessLookupError: pass
+    try: p.wait(10)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, 9)
+        except ProcessLookupError: pass
 def run(world, word, tag, end=11500, cap=300):
     while True:  # b1 GUI busy (another lane's game, yrun10 gave up after 20 min): not a route failure, wait and retry
         r = run1(world, word, tag, end, cap)
@@ -22,7 +32,7 @@ def run1(world, word, tag, end=11500, cap=300):
     sh("rm -rf %s" % O)
     env = dict(os.environ, SEED_SAVE=W10 + "/" + seed, PAD=W16 + "/pad_%s.txt" % tag, EXIT_SWAP=str(end), GAP="8", CARRY="1", YAPP=os.path.expanduser("~/fast/yoshi/wp12/Yoshi5.app"))
     p = subprocess.Popen([W10 + "/yrun10.sh", tag, str(cap), "NWIIU_FS_TRACE=1", "NWIIU_FRAME_DUMP_FROM=99999999"], cwd=W10, env=env,
-                         stdout=open(W16 + "/%s.out" % tag, "w"), stderr=subprocess.STDOUT)
+                         stdout=open(W16 + "/%s.out" % tag, "w"), stderr=subprocess.STDOUT, start_new_session=True)
     log = O + "/home/latest.log"; m = None; killed = False; t0 = time.time()
     while p.poll() is None:
         time.sleep(3)
@@ -31,13 +41,13 @@ def run1(world, word, tag, end=11500, cap=300):
             if mm:
                 m = mm[0]
                 if cov.get(m, {}).get("harvested"):
-                    pid = sh("pgrep -f \"%s\" | head -1" % "Yoshi5.app/Contents/MacOS/wiiu-native").strip()
+                    pid = game_pid()
                     if pid: sh("kill %s" % pid); killed = True
         if m is None and time.time() - t0 > 170:
-            pid = sh("pgrep -f Yoshi5.app/Contents/MacOS/wiiu-native | head -1").strip()
+            pid = game_pid()
             if pid: sh("kill %s" % pid)
         if time.time() - t0 > cap + 60:
-            p.kill(); break
+            kill_group(p); break
     p.wait()
     out = open(W16 + "/%s.out" % tag).read()
     if "busy 20 min" in out: return "busy"
@@ -52,21 +62,26 @@ def run1(world, word, tag, end=11500, cap=300):
     open(W16 + "/results3.txt", "a").write("%s w%d word=%s map=%s %s gain=%s %s\n" % (time.strftime("%H:%M"), world, "".join(x[0] for x in word) or "-", m, status, gain[-1] if gain else None, tag))
     sh("rm -rf %s/frames" % O)
     return m, killed
-for world in map(int, sys.argv[1:]):
-    seen = {}  # map -> word that reaches it
-    queue = [[]]; tried = 0
-    while queue and tried < 40:
-        word = queue.pop(0)
-        tag = "w16_d%d_%s" % (world, "".join(x[0] for x in word) or "0")
-        m, killed = run(world, word, tag)
-        if m is None and word:  # route failure (menu stall): one retry, logged as route-fail in results3
-            m, killed = run(world, word, tag + "r")
-        tried += 1
-        if m is None and word: continue
-        if m in seen: continue
-        seen[m] = word
-        if len(word) < 3:
-            OPP = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
-            for d in ("UP", "RIGHT", "DOWN", "LEFT"):
-                if word and OPP[word[-1]] == d: continue
-                queue.append(word + [d])
+def main():
+  for world in map(int, sys.argv[1:]):
+      seen = {}  # map -> word that reaches it
+      queue = [[]]; tried = 0
+      while queue and tried < 40:
+          word = queue.pop(0)
+          tag = "w16_d%d_%s" % (world, "".join(x[0] for x in word) or "0")
+          m, killed = run(world, word, tag)
+          if m is None and word:  # route failure (menu stall): one retry, logged as route-fail in results3
+              m, killed = run(world, word, tag + "r")
+          tried += 1
+          if m is None and word: continue
+          if m in seen: continue
+          seen[m] = word
+          if len(word) < 3:
+              OPP = {"UP": "DOWN", "DOWN": "UP", "LEFT": "RIGHT", "RIGHT": "LEFT"}
+              for d in ("UP", "RIGHT", "DOWN", "LEFT"):
+                  if word and OPP[word[-1]] == d: continue
+                  queue.append(word + [d])
+
+
+if __name__ == "__main__":
+    main()

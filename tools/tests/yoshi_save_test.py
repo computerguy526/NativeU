@@ -201,6 +201,34 @@ class Cli(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("YOSHI_SAVE"), "local only: set YOSHI_SAVE=<savedata.dat>")
 class LocalSave(unittest.TestCase):
+    def test_only_out_of_range_rejected_and_buffer_untouched(self):
+        # --only 70 used to write 32-byte records past the 55-entry table into the neighbouring slot fields
+        for bad in (55, 60, 70, -1):
+            b = started_file()
+            ref = bytes(b)
+            with self.assertRaises(Y.SaveError):
+                Y.edit(b, 0, clear=True, only=[3, bad])
+            self.assertEqual(bytes(b)[Y.slot_off(0) + 0x82C:], ref[Y.slot_off(0) + 0x82C:])
+
+    def test_parse_course_errors(self):
+        self.assertEqual(Y.parse_course("W3-4"), 20)
+        self.assertEqual(Y.parse_course(" 7 "), 7)
+        with self.assertRaises(Y.SaveError):
+            Y.parse_course("W9-9")
+
+    def test_cli_refuses_alias_of_input_and_bad_course(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "a.dat"); alias = os.path.join(d, "b.dat")
+            open(src, "wb").write(started_file())
+            os.symlink(src, alias)
+            before = open(src, "rb").read()
+            for argv in (["edit", src, alias, "--clear-all"], ["edit", src, os.path.join(d, "o.dat"), "--only", "W9-9"]):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(Y.SaveError):
+                        Y.main(argv)
+            self.assertEqual(open(src, "rb").read(), before)
+            self.assertFalse(os.path.exists(os.path.join(d, "o.dat.tmp")))
+
     def test_roundtrip_real_save(self):
         raw = open(os.environ["YOSHI_SAVE"], "rb").read()
         b = bytearray(raw)

@@ -31,6 +31,33 @@ class TapRouteTest(unittest.TestCase):
         self.assertEqual([x for x in r if x[0] >= 3300 and x[1] == "A"][0][0], 3600)
 
 
+class CliTapsTest(unittest.TestCase):
+    def test_taps_cli_default_style_walks_in_level(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "r.txt")
+            subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "yoshi_route.py"), out, "--taps", "UP:25",
+                            "--end", "6000"], check=True, capture_output=True)
+            r = parse(open(out).read().split("\n")[:-1])
+            self.assertTrue(any(x[1] == "RIGHT" and x[0] > 4000 for x in r))  # walk after the card presses
+
+
+class DriveHelpersTest(unittest.TestCase):
+    def test_pgrep_pattern_does_not_match_own_shell(self):
+        import subprocess, signal, time
+        pat = "[Y]oshi5.app/Contents/MacOS/wiiu-native"
+        sh = subprocess.run("pgrep -f \"%s\" | head -1" % pat, shell=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(sh, "")
+        # the pattern still matches a real process whose command line carries the literal path
+        p = subprocess.Popen(["sh", "-c", "sleep 30; :", "/x/Yoshi5.app/Contents/MacOS/wiiu-native"])
+        try:
+            time.sleep(0.3)
+            got = subprocess.run("pgrep -f \"%s\" | head -1" % pat, shell=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(got, str(p.pid))
+        finally:
+            p.kill(); p.wait()
+
+
 class RouteTest(unittest.TestCase):
     def test_boot_spam_then_walk(self):
         r = parse(R.route(end=4000))

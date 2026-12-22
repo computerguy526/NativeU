@@ -33,7 +33,7 @@ Format (mapped from the game's own load/save code, EU v16 pj023.rpx; see WP8 in 
 
 Course ids: (world-1)*9 + (course-1) for worlds 1-6, courses 1-9 (9 = the secret course), 54 = W0 special.
 """
-import argparse, json, struct, sys
+import argparse, json, os, struct, sys
 
 FILE_SIZE = 0x6000
 VERSION = 0x16
@@ -79,6 +79,17 @@ def course_id(world, course):
     if not (1 <= world <= 6 and 1 <= course <= 9):
         raise ValueError("world 1-6, course 1-9 (or world 0)")
     return (world - 1) * 9 + (course - 1)
+
+
+def parse_course(tok):
+    names = {x["name"]: x["id"] for x in warp_list()}
+    tok = tok.strip()
+    if tok in names:
+        return names[tok]
+    try:
+        return int(tok)
+    except ValueError:
+        raise SaveError("unknown course %r (use W3-4, W1-S, W0-S or an id 0..54)" % tok)
 
 
 def course_name(cid):
@@ -225,6 +236,9 @@ def edit(buf, slot=0, clear=False, collectibles=False, beads=None, events_seen=F
         return buf
     ensure_courses(buf, slot)
     ids = range(NCOURSES) if only is None else sorted(set(only))
+    for i in ids:  # ids index the 55-record table; anything else would write into the neighbouring slot fields
+        if not 0 <= i < NCOURSES:
+            raise SaveError("course id %d out of range 0..%d" % (i, NCOURSES - 1))
     for i in ids:
         r = rec_off(slot, i)
         if open_nodes:
@@ -293,17 +307,18 @@ def main(argv=None):
         return 0
     only = None
     if a.only:
-        names = {x["name"]: x["id"] for x in warp_list()}
-        only = [names[t] if t in names else int(t) for t in a.only.split(",")]
+        only = [parse_course(t) for t in a.only.split(",")]
     at = None
     if a.at:
-        names = {x["name"]: x["id"] for x in warp_list()}
-        at = names[a.at] if a.at in names else int(a.at)
-    if a.out == a.save:
+        at = parse_course(a.at)
+    if os.path.exists(a.out) and os.path.samefile(a.out, a.save):
         raise SaveError("refusing to overwrite the input; write a copy")
     edit(buf, a.slot, a.clear_all, a.collectibles, a.beads, a.events_seen, only, at)
     check(buf)
-    open(a.out, "wb").write(buf)
+    tmp = a.out + ".tmp"  # write whole, then rename: a failed write never leaves a truncated save
+    with open(tmp, "wb") as f:
+        f.write(buf)
+    os.replace(tmp, a.out)
     o = dump(buf)["slots"][a.slot]
     print("slot %d: %d courses, %d open, %d cleared, %d perfect, beads %d -> %s"
           % (a.slot, o["course_count"], o["open"], o["cleared"], o["perfect"], o["beads"], a.out))
