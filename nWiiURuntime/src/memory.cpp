@@ -449,7 +449,7 @@ int GuestMemory::miss_class(uint32_t address, uint32_t width, bool write) const 
     if ((address & (kPageSize - 1)) + width > kPageSize) return 4;
     if (arena_ != nullptr && (attr & kTouched) == 0) return 1;
     if ((attr & (write ? kFastWrite : kFastRead)) == 0) return 2;
-    if ((attr & (write ? kSpanWrite : kSpanRead)) == 0) return 3;
+    // 3 (fast page, no span bit) only before the in-page fallback of fast_span_ok; kept for old logs.
     return 0;
 }
 

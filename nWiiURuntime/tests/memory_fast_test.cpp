@@ -528,7 +528,9 @@ void test_read_touch_and_miss_class() {
     }
     test::require(plain.miss_class(0x30000010, 4, false) == 1, "reads do not touch without the word");
     test::require(touch.miss_class(0x30000010, 4, false) == 0, "read-touched page pair takes the inline path");
-    test::require(touch.miss_class(0x30001010, 4, false) == 3, "last page: fast, no span (next page not fast)");
+    test::require(touch.miss_class(0x30001010, 4, false) == 0 && touch.fast_span_ok<uint32_t>(0x30001010, false) &&
+                      !touch.fast_span_ok<uint32_t>(0x30001FFE, false),
+                  "last fast page: in-page accesses inline, crossing ones not");
     test::require(touch.miss_class(0x30000010, 4, true) == 0, "read-touch sets the write bit of a writable page");
     test::require(run([&] { return uint64_t{touch.read32(0x30002000, 1)}; }) ==
                       run([&] { return uint64_t{plain.read32(0x30002000, 1)}; }), "no-access page still faults");

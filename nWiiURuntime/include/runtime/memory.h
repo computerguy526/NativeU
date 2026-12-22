@@ -138,22 +138,30 @@ public:
     // an access and leaves the block on a miss (the access then folds to the plain fast path: no call, no frame).
     // nxguest: why an inline access of `width` bytes at address misses (bail diagnostics, NWIIU_EXIT_CAUSES):
     // 0 inline path would take it, 1 page never touched, 2 touched but no fast bit (permissions / partial page),
-    // 3 fast page without the span bit (next page not fast), 4 crosses into the next page.
+    // 3 unused since the in-page fallback (was: fast page without the span bit), 4 crosses into the next page.
     int miss_class(uint32_t address, uint32_t width, bool write) const;
+    // The span bit (page and next page fast) alone, or (only tested when it is clear) a fast page with the access
+    // inside it: the last fast page of a mapping (stack tops, heap ends) stays on the inline path.
     template <class T>
     NWII_FORCE_INLINE bool fast_span_ok(uint32_t address, bool write) const {
-        return (fast_attr_[address >> 12] & span_bit<T>(write)) != 0;
+        const uint8_t attr = fast_attr_[address >> 12];
+        if (attr & span_bit<T>(write)) [[likely]] return true;
+        if constexpr (sizeof(T) == 1) {
+            return false;
+        } else {
+            return (attr & (write ? kFastWrite : kFastRead)) != 0 && (address & 0xFFFu) <= 0x1000u - sizeof(T);
+        }
     }
     template <class T>
     NWII_FORCE_INLINE T load_hot(uint32_t address, uint32_t pc) const {
-        if (fast_attr_[address >> 12] & span_bit<T>(false)) [[likely]] {
+        if (fast_span_ok<T>(address, false)) [[likely]] {
             return swap_bytes<T>(*reinterpret_cast<const unaligned_t<T>*>(fast_attr_ + kAttrBytes + address));
         }
         return load_miss<T>(address, pc);
     }
     template <class T>
     NWII_FORCE_INLINE void store_hot(uint32_t address, T value, uint32_t pc) {
-        if (fast_attr_[address >> 12] & span_bit<T>(true)) [[likely]] {
+        if (fast_span_ok<T>(address, true)) [[likely]] {
             *reinterpret_cast<unaligned_t<T>*>(fast_attr_ + kAttrBytes + address) = swap_bytes<T>(value);
             return;
         }
