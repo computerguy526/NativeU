@@ -6,6 +6,7 @@
 
 #include "runtime/frame_log.h"
 #include "runtime/draw_input_extra.h"
+#include "runtime/gpu_written.h"
 #include "runtime/native_movie.h"
 #include "runtime/gpu_time.h"
 #include "runtime/env_cache.h"
@@ -10079,6 +10080,7 @@ private:
             if (first.valid && (first.stride == 8 || first.stride == 32))
                 ranges.emplace_back(first.address, first.size);
             for (const auto& [begin, bytes] : ranges) {
+                if (so_live_range(begin, bytes)) continue;  // NWIIU_STREAM_OUT_LIVE
                 snapshot.add(begin, bytes);
                 if (traffic) traffic->add(SnapshotTraffic::vertices, begin, bytes,
                                           snapshot.page_shift);
@@ -10090,6 +10092,35 @@ private:
     }
 
     SharedShaderCaptures shared_shader_captures_; // guest thread only
+
+    // yoshiroll2 NWIIU_STREAM_OUT_LIVE (runtime/gpu_written.h): stream-out targets of queued
+    // draws are read live at execute time, never copied at queue time. Guest thread only.
+    gpuwritten::GpuWrittenRanges so_written_;
+    const bool so_live_{envparse::flag(NWII_CACHED_GETENV("NWIIU_STREAM_OUT_LIVE"))};
+    uint64_t so_live_skipped_{};
+    uint64_t so_guest_swaps_{};
+    void note_stream_out_targets(Gx2Event event, const Gx2State& state) {
+        if (!so_live_) return;
+        if (event == Gx2Event::swap_scan_buffers) {
+            if (++so_guest_swaps_ % 600 == 0)
+                std::fprintf(stderr, "STREAM-OUT-LIVE swap=%llu ranges=%zu noted=%llu skipped=%llu\n",
+                             static_cast<unsigned long long>(so_guest_swaps_), so_written_.size(),
+                             static_cast<unsigned long long>(so_written_.noted()),
+                             static_cast<unsigned long long>(so_live_skipped_));
+            return;
+        }
+        if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((state.stream_out.draw_mask & (1u << b)) != 0 && state.stream_out.draw_bytes[b] != 0)
+                so_written_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b],
+                                 so_guest_swaps_);
+        }
+    }
+    bool so_live_range(uint32_t address, uint64_t size) {
+        if (!so_live_ || !so_written_.overlaps(address, size)) return false;
+        ++so_live_skipped_;
+        return true;
+    }
 
     SharedBufferCaptures shared_vertex_captures_{512, 64u << 20, 4u << 20};
 
@@ -10161,8 +10192,10 @@ private:
                        CaptureProfile* profile = nullptr,
                        SnapshotTraffic* traffic = nullptr) {
         auto& memory = image_.memory;
+        note_stream_out_targets(event, state);
         const auto capture_range = [&](SnapshotTraffic::Kind kind,
                                        uint32_t address, uint64_t bytes) {
+            if (so_live_range(address, bytes)) return;  // read live (NWIIU_STREAM_OUT_LIVE)
             snap.add(address, bytes);
             if (traffic) traffic->add(kind, address, bytes, snap.page_shift);
         };
@@ -10775,6 +10808,7 @@ private:
             if (live_shadow_ && command.verified) live_shadow_capture(command, state);
         }
         if (event == Gx2Event::swap_scan_buffers) {
+            note_stream_out_targets(event, state);  // swap count + periodic log
 #if defined(__APPLE__)
             if (live_snap_ticks_) {
                 const auto ticks = std::exchange(snap_elapsed_ticks_, 0);
@@ -10868,8 +10902,10 @@ private:
         const size_t desc_first = command.snaps.size();
         uint64_t planned_bytes = 0;
         // plan a range (copied at the next flush)
+        note_stream_out_targets(event, state);
         const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
             if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
+            if (so_live_range(address, size)) return;  // read live (NWIIU_STREAM_OUT_LIVE)
             if (live_desc_ && kind <= rthread::kSnapSampler &&
                 size <= rthread::DescCache::kStride &&
                 live_desc_add(command, desc_first, address, static_cast<uint32_t>(size),

@@ -239,6 +239,10 @@ add_executable(draw_input_extra_test tests/draw_input_extra_test.cpp)
 target_include_directories(draw_input_extra_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME draw_input_extra_test COMMAND draw_input_extra_test)
 
+add_executable(gpu_written_test tests/gpu_written_test.cpp)
+target_include_directories(gpu_written_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME gpu_written_test COMMAND gpu_written_test)
+
 add_executable(idle_skip_test tests/idle_skip_test.cpp)
 target_include_directories(idle_skip_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME idle_skip_test COMMAND idle_skip_test)
