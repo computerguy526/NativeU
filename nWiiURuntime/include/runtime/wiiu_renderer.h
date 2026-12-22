@@ -32,6 +32,7 @@
 #include "runtime/cp_prof.h"
 #include "runtime/so_batch.h"
 #include "runtime/so_cpu.h"
+#include "runtime/so_spirv.h"
 #include "runtime/dd_fast.h"
 #include "runtime/so_guest.h"
 #include "runtime/memory_watch.h"
@@ -8112,7 +8113,7 @@ private:
             k.key = key;
             try {
                 k.inputs = latte_vertex_inputs(owned.fs, owned.vs_regs);
-                k.program = translate_streamout_compute(owned.vs, owned.vs_regs, k.inputs);
+                k.program = translate_streamout_compute(owned.vs, owned.vs_regs, k.inputs, so_spirv_mode_ != 1);
                 for (const auto& in : k.inputs) {
                     if (!drawprep::supported_format(in.data_format)) {
                         throw std::runtime_error("unsupported vertex format " +
@@ -8147,6 +8148,12 @@ private:
                                  static_cast<unsigned long long>(key), k.cpu.error.c_str());
                 }
             }
+            // lock60c NWIIU_SO_SPIRV_LAZY: a kernel the CPU runs keeps only its text; others get their
+            // SPIR-V now (disk or compile), verify compares the in-line compile with the stored copy.
+            if (so_spirv_mode_ == 1 && k.error.empty() && !(so_cpu_mode_ == 1 && k.cpu.ok())) so_spirv_ensure(k);
+            else if (so_spirv_mode_ == 2 && k.error.empty())
+                sospirv::verify(k.program.glsl, k.program.spirv, so_spirv_dir(), so_spirv_stats_);
+            if (so_spirv_mode_ == 1 && k.program.spirv.empty()) ++so_spirv_stats_.lazy_skipped;
             it = so_kernels_.emplace(key, std::move(k)).first;
         }
         const StreamOutKernel& k = it->second;
@@ -8295,6 +8302,7 @@ private:
             cpu_landed = so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
         if (cpu_landed && so_fast_mode_ == 2) so_fast_compare(k, out, vertices, params);
         if (cpu_landed) so_inline_compare(k, out, vertices, params);
+        if (!cpu_landed && k.program.spirv.empty()) so_spirv_ensure(it->second);  // lock60c: GPU fallback
         if (!cpu_landed && so_batching() && !(cpu_kernel && so_cpu_mode_ == 2)) {
             // yoshidraw NWIIU_SO_BATCH: queue; the results are written when a
             // reader, a non-draw command or render-thread idle needs them.
@@ -8804,7 +8812,25 @@ private:
             }
         }
     }
+    // lock60c NWIIU_SO_SPIRV_LAZY (runtime/so_spirv.h)
+    std::string so_spirv_dir() const {
+        const char* d = std::getenv("NWIIU_SHADER_CACHE_DIR");
+        return d != nullptr ? std::string(d) : std::string();
+    }
+    void so_spirv_ensure(StreamOutKernel& k) {
+        if (!k.program.spirv.empty() || !k.error.empty()) return;
+        k.program.spirv = sospirv::get(k.program.glsl, so_spirv_dir(), latte_streamout_spirv, so_spirv_stats_);
+    }
     void so_cpu_report(unsigned long long swap) {
+        if (so_spirv_mode_ != 0) {
+            const auto& z = so_spirv_stats_;
+            framelog::print("SO-SPIRV swap=%llu mode=%d lazy_skipped=%llu compiled=%llu disk_hits=%llu disk_stores=%llu "
+                            "verified=%llu mismatches=%llu\n",
+                            swap, so_spirv_mode_, static_cast<unsigned long long>(z.lazy_skipped),
+                            static_cast<unsigned long long>(z.compiled), static_cast<unsigned long long>(z.disk_hits),
+                            static_cast<unsigned long long>(z.disk_stores), static_cast<unsigned long long>(z.verified),
+                            static_cast<unsigned long long>(z.mismatches));
+        }
         auto& s = so_cpu_stats_;
         framelog::print("SO-CPU swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f us_per_job=%.2f job_total_us=%.0f gpu_jobs=%llu "
                         "refused=%llu partial=%llu kernels_ok=%llu kernels_rejected=%llu\n",
@@ -12078,7 +12104,7 @@ private:
             try {
                 if (!owned) owned.emplace(read_owned());
                 nk.inputs = latte_vertex_inputs(owned->fs, owned->vs_regs);
-                nk.program = translate_streamout_compute(owned->vs, owned->vs_regs, nk.inputs);
+                nk.program = translate_streamout_compute(owned->vs, owned->vs_regs, nk.inputs, so_spirv_mode_ != 1);
                 bool formats = true;
                 for (const auto& in : nk.inputs) formats = formats && drawprep::supported_format(in.data_format);
                 if (formats) {
@@ -13487,6 +13513,8 @@ private:
     std::unordered_map<uint64_t, StreamOutKernel> so_kernels_;
     // socpu NWIIU_SO_CPU=1 (CPU result lands) / =2 (verify against the GPU path)
     int so_cpu_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_CPU"))};
+    int so_spirv_mode_{sospirv::parse_mode(std::getenv("NWIIU_SO_SPIRV_LAZY"))};
+    sospirv::Stats so_spirv_stats_;
     struct SoCpuStats {
         uint64_t jobs{}, vertices{}, ns{}, total_ns{}, gpu_jobs{}, refused_jobs{}, partial_jobs{};
         uint64_t kernels_ok{}, kernels_rejected{};  // cumulative
