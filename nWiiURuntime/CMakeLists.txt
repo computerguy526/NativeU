@@ -38,7 +38,10 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
-                                  src/gpu_time_metal.cpp)
+                                  src/gpu_time_metal.cpp src/so_cpu.cpp)
+# socpu: stream-out kernels on the CPU must round like the kernel text says, on
+# every host (Mac and Switch): no FMA contraction, no fast-math.
+set_source_files_properties(src/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_executable(dynamic_rpl_test tests/dynamic_rpl_test.cpp)
@@ -926,6 +929,11 @@ add_executable(so_batch_test tests/so_batch_test.cpp)
 target_link_libraries(so_batch_test PRIVATE nwiiu_runtime)
 target_include_directories(so_batch_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME so_batch_test COMMAND so_batch_test)
+add_executable(so_cpu_test tests/so_cpu_test.cpp)
+target_link_libraries(so_cpu_test PRIVATE nwiiu_runtime)
+target_include_directories(so_cpu_test PRIVATE ../nWiiUAnalyzer/tests)
+set_source_files_properties(tests/so_cpu_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+add_test(NAME so_cpu_test COMMAND so_cpu_test)
 add_executable(so_gpu_test tests/so_gpu_test.cpp)
 target_link_libraries(so_gpu_test PRIVATE nwiiu_runtime)
 target_include_directories(so_gpu_test PRIVATE ../nWiiUAnalyzer/tests)

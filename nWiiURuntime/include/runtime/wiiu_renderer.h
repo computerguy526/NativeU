@@ -30,6 +30,7 @@
 #include "runtime/frame_cost.h"
 #include "runtime/cp_prof.h"
 #include "runtime/so_batch.h"
+#include "runtime/so_cpu.h"
 #include "runtime/so_guest.h"
 #include "runtime/memory_watch.h"
 #include "runtime/uniform_direct.h"
@@ -7897,6 +7898,7 @@ private:
         std::vector<LatteVertexInput> inputs;
         std::string error;
         uint64_t key{};
+        socpu::Program cpu;  // socpu NWIIU_SO_CPU: accepted when cpu.ok()
     };
     static uint64_t so_fnv(const void* data, size_t bytes, uint64_t h) {
         const auto* p = static_cast<const uint8_t*>(data);
@@ -7984,10 +7986,27 @@ private:
                 } catch (const std::exception&) {
                 }
             }
+            // socpu NWIIU_SO_CPU: the same kernel text as a CPU program; any
+            // unmatched line keeps this kernel on the GPU path (logged once).
+            if (so_cpu_mode_ != 0 && k.error.empty()) {
+                k.cpu = socpu::compile(k.program.glsl);
+                if (k.cpu.ok()) {
+                    ++so_cpu_stats_.kernels_ok;
+                } else {
+                    ++so_cpu_stats_.kernels_rejected;
+                    std::fprintf(stderr, "SO-CPU reject vs=%08X key=%016llx: %s\n", state.vertex_shader_address,
+                                 static_cast<unsigned long long>(key), k.cpu.error.c_str());
+                }
+            }
             it = so_kernels_.emplace(key, std::move(k)).first;
         }
         const StreamOutKernel& k = it->second;
         if (!k.error.empty()) { skip("kernel-error"); return false; }
+        // socpu: CPU kernels land synchronously in program order, so they are
+        // never hoisted ahead of their draw and never chained on the GPU.
+        const bool cpu_kernel = so_cpu_mode_ != 0 && k.cpu.ok();
+        if (cpu_kernel && hoisting) return false;
+        if (so_cpu_mode_ != 0 && !cpu_kernel) ++so_cpu_stats_.gpu_jobs;
         // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
         const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
         const uint32_t first = state.last_draw.offset;
@@ -8013,7 +8032,7 @@ private:
             for (const auto& ref : k.program.uniform_blocks) dep_block = dep_block || block_dep(ref.block);
             for (const uint32_t fb : k.program.fetch_blocks) dep_block = dep_block || block_dep(fb);
             dep = dep || dep_block;
-            if (dep && !hoisting && !dep_block && so_batch_gpu_ && so_gpu_active() &&
+            if (dep && !hoisting && !dep_block && !cpu_kernel && so_batch_gpu_ && so_gpu_active() &&
                 !so_batch_.full_for(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u,
                                     so_out_dwords(so, vertices))) {
                 dep = !so_chain_plan(state, k, first, vertices, slots, chain);
@@ -8024,6 +8043,17 @@ private:
                 if (hoisting) return false;
                 ++so_stats_.read_sites[0];
                 ++so_stats_.read_sites[dep_attr ? 6 : 7];
+                so_flush(sobatch::Read);
+            }
+        }
+        if (cpu_kernel && !so_batch_.empty()) {
+            // a pending (GPU) job writing this job's targets must land first
+            bool hit = false;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+                if ((so.draw_mask & (1u << b)) != 0 && so.draw_bytes[b] != 0)
+                    hit = hit || so_batch_.overlaps(so.draw_address[b], so.draw_bytes[b]);
+            if (hit) {
+                ++so_stats_.read_sites[0];
                 so_flush(sobatch::Read);
             }
         }
@@ -8067,7 +8097,11 @@ private:
             params[8 + b] = so.draw_stride[b] / 4u;
             out_dwords += vertices * (so.draw_stride[b] / 4u);
         }
-        if (so_batching()) {
+        std::vector<uint32_t> out;
+        bool cpu_landed = false;
+        if (cpu_kernel && so_cpu_mode_ == 1)
+            cpu_landed = so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
+        if (!cpu_landed && so_batching() && !(cpu_kernel && so_cpu_mode_ == 2)) {
             // yoshidraw NWIIU_SO_BATCH: queue; the results are written when a
             // reader, a non-draw command or render-thread idle needs them.
             if (so_batch_.full_for(input.size(), out_dwords)) so_flush(sobatch::Cap);
@@ -8104,19 +8138,22 @@ private:
             }
             return true;
         }
-        std::vector<uint32_t> out;
-        try {
-            cpprof::EventScope cp_so(cpprof::EvSo);
-            cpprof::count(cpprof::SoWaits);
-            out = gpu_->run_stream_out(k.key, k.program.spirv, uniforms,
-                                       std::span<const uint32_t, 12>(params), input,
-                                       vertices, out_dwords);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "STREAM-OUT run vs=%08X failed: %s\n",
-                         state.vertex_shader_address, e.what());
-            so_kernels_[key].error = e.what();
-            skip("run-failed");
-            return false;
+        if (!cpu_landed) {
+            try {
+                cpprof::EventScope cp_so(cpprof::EvSo);
+                cpprof::count(cpprof::SoWaits);
+                out = gpu_->run_stream_out(k.key, k.program.spirv, uniforms,
+                                           std::span<const uint32_t, 12>(params), input,
+                                           vertices, out_dwords);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "STREAM-OUT run vs=%08X failed: %s\n",
+                             state.vertex_shader_address, e.what());
+                so_kernels_[key].error = e.what();
+                skip("run-failed");
+                return false;
+            }
+            if (cpu_kernel && so_cpu_mode_ == 2)
+                so_cpu_verify(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
         }
         cpprof::count(cpprof::SoDraws);
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
@@ -8198,6 +8235,125 @@ private:
             std::fputc('\n', stderr);
         }
         return true;
+    }
+
+    // socpu NWIIU_SO_CPU (so_cpu.h): run an accepted kernel on the CPU into
+    // `out` (same layout as the GPU path's soOut). A record word the kernel
+    // does not write keeps the target's current bytes (hardware component
+    // mask; the GPU path leaves stale buffer words there). False = the job
+    // does not fit the program (counted, the caller takes the GPU path).
+    bool so_cpu_exec(const StreamOutKernel& k, const Gx2State& state, const std::vector<uint8_t>& input,
+                     uint32_t slots, const std::vector<uint32_t>& uniforms, const std::array<uint32_t, 12>& params,
+                     uint32_t vertices, uint32_t first, uint32_t out_dwords, std::vector<uint32_t>& out) {
+        cpprof::EventScope cp_so(cpprof::EvSo);
+        const uint64_t t0 = cpprof::now_ns();
+        const auto& so = state.stream_out;
+        out.assign(out_dwords, 0);
+        socpu::Job job;
+        job.input = reinterpret_cast<const uint32_t*>(input.data());
+        job.slots = slots;
+        job.uniforms = uniforms.data();
+        job.uniform_words = uniforms.size();
+        job.vertices = vertices;
+        job.first = first;
+        for (uint32_t b = 0; b < 4; ++b) {
+            job.base[b] = params[4 + b];
+            job.stride[b] = params[8 + b];
+        }
+        job.out = out.data();
+        job.out_words = out.size();
+        std::string why;
+        if (!socpu::run(k.cpu, job, &why)) {
+            ++so_cpu_stats_.refused_jobs;
+            if (so_notes_.insert("socpu-refused-" + why).second)
+                std::fprintf(stderr, "SO-CPU refused vs=%08X key=%016llx: %s (GPU path)\n",
+                             state.vertex_shader_address, static_cast<unsigned long long>(k.key), why.c_str());
+            out.clear();
+            return false;
+        }
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            if (socpu::covers(k.cpu, b, params[8 + b])) continue;
+            // keep the words the kernel does not export: copy the target in, then overlay
+            std::vector<uint32_t> keep(out.begin() + params[4 + b],
+                                       out.begin() + params[4 + b] + so.draw_bytes[b] / 4u);
+            image_.memory.read_bytes(so.draw_address[b],
+                                     std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data() + params[4 + b]),
+                                                        so.draw_bytes[b]), 0);
+            for (const auto& st : k.cpu.stores) {
+                if (st.buffer != b) continue;
+                for (uint32_t v = 0; v < vertices; ++v) {
+                    const size_t w = size_t{v} * params[8 + b] + st.offset;
+                    if (w < keep.size()) out[params[4 + b] + w] = keep[w];
+                }
+            }
+            ++so_cpu_stats_.partial_jobs;
+        }
+        ++so_cpu_stats_.jobs;
+        so_cpu_stats_.vertices += vertices;
+        so_cpu_stats_.ns += cpprof::now_ns() - t0;
+        return true;
+    }
+    // NWIIU_SO_CPU=2: the GPU result landed; compare the CPU result on the
+    // words the kernel writes, per kernel key (SO-CPU-VERIFY lines).
+    void so_cpu_verify(const StreamOutKernel& k, const Gx2State& state, const std::vector<uint8_t>& input,
+                       uint32_t slots, const std::vector<uint32_t>& uniforms, const std::array<uint32_t, 12>& params,
+                       uint32_t vertices, uint32_t first, uint32_t out_dwords, const std::vector<uint32_t>& gpu_out) {
+        std::vector<uint32_t> cpu_out;
+        if (!so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, cpu_out)) return;
+        auto& v = so_cpu_verify_[k.key];
+        v.vs = state.vertex_shader_address;
+        ++v.jobs;
+        const auto& so = state.stream_out;
+        for (const auto& st : k.cpu.stores) {
+            const uint32_t b = st.buffer;
+            if ((so.draw_mask & (1u << b)) == 0) continue;
+            for (uint32_t vtx = 0; vtx < vertices; ++vtx) {
+                const size_t rel = size_t{vtx} * params[8 + b] + st.offset;
+                if (rel * 4u >= so.draw_bytes[b]) break;
+                const size_t w = params[4 + b] + rel;
+                if (w >= gpu_out.size() || w >= cpu_out.size()) break;
+                ++v.words;
+                if (gpu_out[w] == cpu_out[w]) continue;
+                const uint32_t ulp = socpu::ulp_distance(gpu_out[w], cpu_out[w]);
+                if (ulp == 0) {
+                    ++v.zero_sign;  // +0 vs -0
+                    continue;
+                }
+                ++v.diff;
+                if (ulp > v.max_ulp) {
+                    v.max_ulp = ulp;
+                    v.first_vertex = vtx;
+                    v.first_offset = st.offset | (b << 16);
+                    v.gpu = gpu_out[w];
+                    v.cpu = cpu_out[w];
+                }
+            }
+        }
+    }
+    void so_cpu_report(unsigned long long swap) {
+        auto& s = so_cpu_stats_;
+        framelog::print("SO-CPU swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f us_per_job=%.2f gpu_jobs=%llu "
+                        "refused=%llu partial=%llu kernels_ok=%llu kernels_rejected=%llu\n",
+                        swap, so_cpu_mode_, static_cast<unsigned long long>(s.jobs),
+                        static_cast<unsigned long long>(s.vertices), s.ns / 1e3,
+                        s.jobs ? s.ns / 1e3 / static_cast<double>(s.jobs) : 0.0,
+                        static_cast<unsigned long long>(s.gpu_jobs), static_cast<unsigned long long>(s.refused_jobs),
+                        static_cast<unsigned long long>(s.partial_jobs), static_cast<unsigned long long>(s.kernels_ok),
+                        static_cast<unsigned long long>(s.kernels_rejected));
+        for (const auto& [key, v] : so_cpu_verify_) {
+            framelog::print("SO-CPU-VERIFY swap=%llu key=%016llx vs=%08X jobs=%llu words=%llu diff=%llu zero_sign=%llu "
+                            "max_ulp=%u first=v%u/b%u+%u gpu=%08X cpu=%08X\n",
+                            swap, static_cast<unsigned long long>(key), v.vs, static_cast<unsigned long long>(v.jobs),
+                            static_cast<unsigned long long>(v.words), static_cast<unsigned long long>(v.diff),
+                            static_cast<unsigned long long>(v.zero_sign), v.max_ulp, v.first_vertex,
+                            v.first_offset >> 16, v.first_offset & 0xFFFFu, v.gpu, v.cpu);
+        }
+        so_cpu_verify_.clear();
+        const uint64_t ok = s.kernels_ok, rejected = s.kernels_rejected;
+        s = {};
+        s.kernels_ok = ok;
+        s.kernels_rejected = rejected;
     }
 
     // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
@@ -10317,6 +10473,7 @@ private:
                         framelog::print("%s\n", line.c_str());
                 }
                 if (so_batch_mode_ != 0 && state.swap_count % 300 == 0) so_report(state.swap_count);
+                if (so_cpu_mode_ != 0 && state.swap_count % 300 == 0) so_cpu_report(state.swap_count);
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
                     report_live_caches();
@@ -12457,6 +12614,18 @@ private:
     bool census_on_{drawcensus::Census::env_enabled(std::getenv("NWIIU_DRAW_RUN_CENSUS"))};
     drawprep::StreamCache stream_cache_;
     std::unordered_map<uint64_t, StreamOutKernel> so_kernels_;
+    // socpu NWIIU_SO_CPU=1 (CPU result lands) / =2 (verify against the GPU path)
+    int so_cpu_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_CPU"))};
+    struct SoCpuStats {
+        uint64_t jobs{}, vertices{}, ns{}, gpu_jobs{}, refused_jobs{}, partial_jobs{};
+        uint64_t kernels_ok{}, kernels_rejected{};  // cumulative
+    } so_cpu_stats_;
+    struct SoCpuVerify {
+        uint32_t vs{};
+        uint64_t jobs{}, words{}, diff{}, zero_sign{};
+        uint32_t max_ulp{}, first_vertex{}, first_offset{}, gpu{}, cpu{};
+    };
+    std::map<uint64_t, SoCpuVerify> so_cpu_verify_;
     std::set<std::string> so_notes_;
     uint64_t so_draws_{};
     uint32_t so_traced_{};
