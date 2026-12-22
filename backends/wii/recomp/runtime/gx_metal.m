@@ -1017,8 +1017,9 @@ static unsigned read_texture(GxTexture *t, int width, int height, int smooth) {
     to_buffer(t->texture, width, height, reads[slot].buffer);
   } else {
     id<MTLTexture> small = small_texture(t->depth);
+    // Depth is never blended between pixels (the copy is R32F, so it goes through the color pipeline).
     copy_pass(t->texture, (MTLScissorRect){0, 0, (NSUInteger)t->width, (NSUInteger)t->height}, small, (MTLScissorRect){0, 0, (NSUInteger)width, (NSUInteger)height}, 0,
-              smooth, t->depth ? TARGET_R32F : TARGET_RGBA8);
+              smooth && !t->depth, t->depth ? TARGET_R32F : TARGET_RGBA8);
     to_buffer(small, width, height, reads[slot].buffer);
   }
   return reads[slot].ticket;

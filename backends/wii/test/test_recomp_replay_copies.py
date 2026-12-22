@@ -91,6 +91,18 @@ class CopiesInMemory(Played):
         self.assertEqual(data[:2], bytes([0xff, 0x12]))
         self.assertEqual(data[32:34], bytes([0x34, 0x56]))
 
+    def test_half_size_depth_is_never_blended(self):
+        # Depth 0x100000 up to x 31, 0x300000 from x 32; a halved copy's first box holds
+        # one of each. Read back, its depth is one of them, never a mean of the two.
+        state = textured_state()
+        state[0][0x40] = 1 << 4  # Depth written, so the clears reach it.
+        near, far = 0x100000, 0x300000
+        made = (bp_command(0x51, near) + copy_picture(TARGET + 0x10000, COPY_RGBA8 | CLEAR, stride=16 * 64)
+                + bp_command(0x51, far) + copy_picture(TARGET + 0x20000, COPY_RGBA8 | CLEAR, 32, 64, stride=8 * 64, x=32)
+                + bp_command(0x43, 3) + copy_picture(TARGET, COPY_RGBA8 | HALF, 8, 8, stride=64, x=31) + bp_command(0x43, 0))
+        data = self.memory([made], TARGET, 64, state=state)
+        self.assertIn(data[1] << 16 | data[32] << 8 | data[33], [near, far], list(data))
+
     def test_a_late_copy_stays_off_a_page_written_after_it(self):
         # Data just past the copy, on its last page, is touched, so that page is let go and
         # the copy lands a frame later. A write into the copy's bytes there in the meantime
