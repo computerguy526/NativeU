@@ -3902,6 +3902,17 @@ private:
                             : (r.complete() ? "write failed"
                                             : "deferred (prewarm cut short: the next launch scans again)"));
         };
+        // nxslow NWIIU_PREWARM_ALL_CORES (default on; =0 off): during the hold nothing else runs (the guest
+        // starts after it), so the prewarm threads may use every host core (Switch: the guest's core 0 too).
+        {
+            const char* all = NWII_CACHED_GETENV("NWIIU_PREWARM_ALL_CORES");
+            const bool loader = hold && !(all != nullptr && all[0] == '0');
+            cache->set_prewarm_loader(loader);
+            std::fprintf(stderr, "SHADER-PREWARM-THREADS n=%u host_cores=%u all_cores=%d\n",
+                         shcache::prewarm_thread_count(NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_THREADS"),
+                                                       threadrole::host_cores()),
+                         threadrole::host_cores(), loader ? 1 : 0);
+        }
         if (prio_mode) {
             // The job logs its own SHADER-PREWARM line: this function returns before it ends.
             prewarm_job_ = std::make_unique<shcache::PrewarmJob>(
@@ -3938,6 +3949,7 @@ private:
                     SDL_Delay(16);
                     continue;
                 }
+                const uint64_t card_t0 = SDL_GetTicks();
                 auto view = overlay.step(progress::read(), progress::now_ms());
                 if (view.mode != progress::Mode::Card) {
                     view.mode = progress::Mode::Card;  // job still starting
@@ -3950,9 +3962,13 @@ private:
                 }
                 if (!draw_audio_button()) fail("SDL audio button");
                 SDL_RenderPresent(renderer_);
-                SDL_Delay(16);
+                // nxslow: the card shares the cores with the prewarm threads; where drawing it is expensive
+                // (Switch: CPU canvas) redraw less often: at most a third of this thread's time on the card.
+                const uint64_t card_cost = SDL_GetTicks() - card_t0;
+                SDL_Delay(static_cast<uint32_t>(std::clamp<uint64_t>(card_cost * 2, 16, 100)));
             }
         }
+        cache->set_prewarm_loader(false);  // the hold is over: background tail threads go back to worker cores
         if (!prio_mode) {
             const auto r = prewarm_job_->wait();
             log_prewarm(r);
@@ -9192,6 +9208,7 @@ private:
     }
 
     void draw(const Gx2State& state) {
+        ++load_draws_;  // nxslow NWIIU_BOOT_CARD: draws since the previous swap
         framecost::Scope draw_cost(framecost::Draw);
         // yoshidraw NWIIU_SO_BATCH: pending stream-out records this draw (or
         // this stream-out draw's own inputs) read must be in memory first.
@@ -10619,6 +10636,8 @@ private:
         e.now_ms = progress::now_ms();
         e.fallback_draws = std::exchange(load_fallback_draws_, 0u);
         e.tv_scan_copied = std::exchange(load_tv_copied_, false);
+        e.draws = std::exchange(load_draws_, 0u);
+        const bool boot_was_open = load_det_.boot_open();
         {
             const uint64_t unpatched =
                 loadscreen::unpatched_binds().load(std::memory_order_relaxed);
@@ -10647,7 +10666,43 @@ private:
                          static_cast<unsigned long long>(load_det_.covered_swaps()));
         }
         load_was_shown_ = view.show;
+        if (boot_was_open && !load_det_.boot_open()) {
+            std::fprintf(stderr, "BOOT-CARD first picture swap=%llu draws=%u card_ms=%llu idle_redraws=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), e.draws,
+                         static_cast<unsigned long long>(load_boot_since_ms_ != 0 ? e.now_ms - load_boot_since_ms_ : 0),
+                         static_cast<unsigned long long>(load_boot_idle_frames_));
+        }
+        if (view.show) load_last_present_ms_ = e.now_ms;
         return view;
+    }
+
+    // nxslow NWIIU_BOOT_CARD: while the boot gate waits for the first real picture and no swap came for
+    // boot_idle_ms, redraw the card from the render thread (a blocking load with no swaps must not look
+    // like a frozen screen). Returns the service timeout, capped so the next redraw is on time.
+    int service_boot_card(int timeout_us) {
+        if (!load_det_.boot_open()) return timeout_us;
+        const uint64_t now = progress::now_ms();
+        if (load_boot_since_ms_ == 0) load_boot_since_ms_ = now;
+        if (load_det_.idle_card_due(now, load_last_present_ms_) &&
+            present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+            begin_progress_frame();
+            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+            SDL_RenderClear(renderer_);
+            loadscreen::View view;
+            view.show = true;
+            view.alpha = 1.0f;
+            view.reason = loadscreen::Reason::Boot;
+            view.shown_ms = now - load_boot_since_ms_;
+            draw_load_card(view);
+            SDL_RenderPresent(renderer_);
+            load_last_present_ms_ = now;
+            if (load_boot_idle_frames_++ == 0) {
+                std::fprintf(stderr, "BOOT-CARD idle redraw on (swap=%llu idle_ms=%llu)\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(load_det_.config().boot_idle_ms));
+            }
+        }
+        return std::min<int>(timeout_us, static_cast<int>(load_det_.config().boot_idle_ms * 1000));
     }
 
     // yoshiseam NWIIU_PRESENT_HOLD: true = skip this swap's present (window keeps the previous frame).
@@ -11799,6 +11854,10 @@ private:
     // predicate may have changed) or the timeout passes with nothing queued.
     // Threaded mode: a guest / host thread may be held behind the prewarm tail; this (presenting)
     // thread then draws the compile card from its idle service loop. Returns the timeout to use.
+    static bool tail_hold_now() {
+        auto* c = shcache::ShaderCache::instance();
+        return c != nullptr && c->tail_hold_active();
+    }
     int service_tail_hold_card(int timeout_us) {
         if (auto* c = shcache::ShaderCache::instance(); c != nullptr && c->tail_hold_active()) {
             c->service_tail_hold();
@@ -11809,6 +11868,7 @@ private:
 
     void async_service(int timeout_us) {
         timeout_us = service_tail_hold_card(timeout_us);
+        if (!tail_hold_now()) timeout_us = service_boot_card(timeout_us);
         std::unique_lock lock(async_mutex_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
@@ -13020,6 +13080,7 @@ private:
     // timeout passes with nothing queued.
     void live_service(int timeout_us) {
         timeout_us = service_tail_hold_card(timeout_us);
+        if (!tail_hold_now()) timeout_us = service_boot_card(timeout_us);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
         for (;;) {
@@ -14053,6 +14114,10 @@ private:
     loadscreen::Detector load_det_{loadscreen::config_from_env(
         [](const char* name) { return std::getenv(name); })};
     uint32_t load_fallback_draws_{};
+    uint32_t load_draws_{};               // nxslow boot gate
+    uint64_t load_last_present_ms_{};     // last swap/card present (boot idle redraw)
+    uint64_t load_boot_since_ms_{};
+    uint64_t load_boot_idle_frames_{};
     bool load_tv_copied_{};
     bool load_was_shown_{};
     uint64_t load_async_skipped_base_{};

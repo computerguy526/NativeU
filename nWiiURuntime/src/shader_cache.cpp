@@ -206,8 +206,9 @@ const char* unreadable_source_reason(uint32_t magic, const ShaderKey& key,
 }
 
 unsigned default_threads() {
+    // nxslow: host_cores(), not hardware_concurrency() (0 on the Switch: "auto" meant one thread there)
     return prewarm_thread_count(std::getenv("NWIIU_SHADER_PREWARM_THREADS"),
-                                std::thread::hardware_concurrency());
+                                ::nwii::runtime::threadrole::host_cores());
 }
 
 std::vector<uint8_t> record_bytes(const PipelineRecord& r) {
@@ -1415,12 +1416,16 @@ size_t PipelineJournal::known() const {
 
 PrewarmJob::PrewarmJob(std::function<PrewarmResult()> fn)
     : thread_([this, fn = std::move(fn)] {
+          // nxslow: off the guest's core (a Switch thread starts on core 0); prewarm() widens it during the hold
+          ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
           result_ = fn();
           done_.store(true, std::memory_order_release);
       }) {}
 
 PrewarmJob::PrewarmJob(std::function<PrewarmResult(const std::atomic<bool>*)> fn)
     : thread_([this, fn = std::move(fn)] {
+          // nxslow: off the guest's core (a Switch thread starts on core 0); prewarm() widens it during the hold
+          ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
           result_ = fn(&cancel_);
           done_.store(true, std::memory_order_release);
       }) {}
@@ -1961,7 +1966,16 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     const auto worker = [&] {
         const bool was_replay = progress::t_replay_thread;
         progress::t_replay_thread = true;
+        // nxslow: while the renderer holds the start behind the card (guest not running) the pool may use every
+        // core (Role::loader); once the hold ends each thread drops back to a worker before its next record.
+        bool loader = false;
         for (;;) {
+            const bool want_loader = prewarm_loader_.load(std::memory_order_acquire);
+            if (want_loader != loader) {
+                ::nwii::runtime::threadrole::apply(want_loader ? ::nwii::runtime::threadrole::Role::loader
+                                                               : ::nwii::runtime::threadrole::Role::worker);
+                loader = want_loader;
+            }
             const size_t i = next.fetch_add(1);
             if (i >= records.size()) {
                 progress::t_replay_thread = was_replay;

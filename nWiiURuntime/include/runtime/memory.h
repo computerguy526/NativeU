@@ -84,6 +84,10 @@ public:
     bool bulk_write_allowed() const {
         return arena_active() && !flat_base_ && !external() && !trace_on_;
     }
+    // nxslow: write_bytes_bulk only: the owned, untraced paged store (no arena) copies page by page.
+    bool bulk_write_paged_allowed() const {
+        return !arena_active() && !flat_base_ && !external() && !trace_on_;
+    }
     void map(uint32_t address, uint32_t size, MemoryPermissions permissions,
              std::span<const uint8_t> initial = {});
     // Conservative filter for speculative render captures only. A mixed

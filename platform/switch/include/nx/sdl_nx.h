@@ -35,6 +35,16 @@ struct NxGpuStats {
 
 NxGpuStats nx_sdl_gpu_stats();
 
+// nxslow: HID pad activity seen by the shim (SDL_UpdateGamepads): samples, button-set changes, first real input.
+struct NxPadActivity {
+    uint64_t samples{0}, changes{0}, buttons{0};
+    bool seen{false}, first_handheld{false};
+    uint64_t first_buttons{0};
+    int32_t first_lx{0}, first_ly{0};
+    uint32_t first_style{0};
+};
+NxPadActivity nx_sdl_pad_activity();
+
 // SDL_RenderPresent count and the last presented window picture (RGBA8 1280x720), for the self-capture.
 uint64_t nx_sdl_presents();
 bool nx_sdl_read_back(std::vector<uint8_t>& out);

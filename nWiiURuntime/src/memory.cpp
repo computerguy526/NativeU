@@ -1002,7 +1002,9 @@ bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
 
 bool GuestMemory::write_bytes_bulk(uint32_t address,
                                    std::span<const uint8_t> input, uint32_t pc) {
-    if (!bulk_write_allowed() ||
+    // nxslow: the paged store (no arena: a Switch NRO, which gets no memory window) copies page by page, the same
+    // bytes the byte loop writes; before this every FSReadFile byte went through the checked write8 slow path there.
+    if (!(bulk_write_allowed() || bulk_write_paged_allowed()) ||
         uint64_t{address} + input.size() > (uint64_t{1} << 32)) {
         return false;
     }
@@ -1014,6 +1016,16 @@ bool GuestMemory::write_bytes_bulk(uint32_t address,
                        MemoryAccess::write);
     } catch (const GuestFault&) {
         return false;  // the byte loop reproduces the partial write + fault
+    }
+    if (arena_ == nullptr) {
+        for (std::size_t copied = 0; copied < input.size();) {
+            const uint32_t current = address + static_cast<uint32_t>(copied);
+            const auto count = std::min<std::size_t>(
+                input.size() - copied, kPageSize - (current & (kPageSize - 1)));
+            std::memcpy(page(current), input.data() + copied, count);
+            copied += count;
+        }
+        return true;
     }
     mark_written(address, static_cast<uint32_t>(input.size()));
     std::memcpy(arena_ + kAttrBytes + address, input.data(), input.size());

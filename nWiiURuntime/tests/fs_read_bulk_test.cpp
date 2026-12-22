@@ -65,9 +65,10 @@ void test_same_bytes() {
     test::require(arena.write_bytes_bulk(kBase, data, 0), "arena memory takes the bulk path");
     GuestMemory legacy(GmemMode::legacy);
     legacy.map(kBase, kSize, {true, true, false});
-    test::require(!legacy.write_bytes_bulk(kBase, data, 0) && guest(legacy, kBase, 16) ==
-                      std::vector<uint8_t>(16, 0),
-                  "no arena: refused, nothing written");
+    // nxslow: the paged store (no arena, a Switch NRO) copies page by page too
+    test::require(legacy.write_bytes_bulk(kBase + 0x7FF, data, 0) &&
+                      guest(legacy, kBase + 0x7FF, static_cast<uint32_t>(data.size())) == data,
+                  "no arena: paged bulk copy writes the same bytes");
 }
 
 void test_fault_keeps_partial_write() {
@@ -75,23 +76,30 @@ void test_fault_keeps_partial_write() {
     const auto data = random_bytes(0x12000, 9);
     std::vector<std::optional<uint32_t>> faults;
     std::vector<std::vector<uint8_t>> images;
-    for (bool bulk : {false, true}) {
-        GuestMemory m(GmemMode::fast);
-        m.map(kBase, 0x10000, {true, true, false});
-        m.map(kBase + 0x10000, 0x10000, {true, false, false});
-        faults.push_back(copy(m, kBase + 0x100, data, bulk));
-        test::require(!m.write_bytes_bulk(kBase + 0x100, data, 0), "faulting range refused");
-        images.push_back(guest(m, kBase, 0x20000));
+    for (GmemMode mode : {GmemMode::fast, GmemMode::legacy}) {
+        faults.clear();
+        images.clear();
+        for (bool bulk : {false, true}) {
+            GuestMemory m(mode);
+            m.map(kBase, 0x10000, {true, true, false});
+            m.map(kBase + 0x10000, 0x10000, {true, false, false});
+            faults.push_back(copy(m, kBase + 0x100, data, bulk));
+            test::require(!m.write_bytes_bulk(kBase + 0x100, data, 0), "faulting range refused");
+            images.push_back(guest(m, kBase, 0x20000));
+        }
+        test::require(faults[0] && faults[1] && *faults[0] == *faults[1] && *faults[0] == kBase + 0x10000,
+                      "same fault address");
+        test::require(images[0] == images[1], "same prefix written before the fault");
     }
-    test::require(faults[0] && faults[1] && *faults[0] == *faults[1] && *faults[0] == kBase + 0x10000,
-                  "same fault address");
-    test::require(images[0] == images[1], "same prefix written before the fault");
 }
 
 void test_trace_env_falls_back() {
     setenv("NWIIU_FS_TRACE", "1", 1);
     GuestMemory traced(GmemMode::fast);
+    GuestMemory traced_paged(GmemMode::legacy);
     unsetenv("NWIIU_FS_TRACE");
+    traced_paged.map(kBase, kSize, {true, true, false});
+    test::require(!traced_paged.write_bytes_bulk(kBase, random_bytes(64, 1), 0), "trace env: paged refused too");
     traced.map(kBase, kSize, {true, true, false});
     const auto data = random_bytes(5000, 3);
     test::require(!traced.write_bytes_bulk(kBase, data, 0), "trace env: refused");

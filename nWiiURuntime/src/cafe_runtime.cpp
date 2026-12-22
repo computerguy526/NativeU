@@ -301,7 +301,7 @@ bool CafeRuntime::next_vpad_touch() {
 // script as the GamePad (VPADRead): buttons ORed, script sticks override the
 // host sticks while held, an analog LS:x:y line wins for the left stick.
 kpad_pro::Input CafeRuntime::kpad_pro_input() {
-    const bool script_only = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
+    const bool script_only = pad_script_only_value(NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY"));
     VpadInput host;
     if (!script_only) host = host_pad_sample();
     const uint32_t swap = gx2_.state().swap_count;
@@ -1209,7 +1209,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             constexpr uint32_t kVpadStatusSize = 0xAC;
             const uint32_t channel = cpu.gpr[3];
             const bool script_only =
-                NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
+                pad_script_only_value(NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY"));
             VpadInput host;
             if (channel == 0 && !script_only && cpu.gpr[5] != 0) {
                 host = host_pad_sample();  // lock-free: main sample + fast pad thread

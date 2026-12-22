@@ -333,18 +333,33 @@ MemoryTotals memory_totals() {
 // without this every pool thread competes with the guest on core 0.
 namespace {
 nwii::runtime::threadrole::Cores g_cores;
-std::atomic<int> g_role_logs[nwii::runtime::threadrole::kRoles];
+std::atomic<int> g_role_logs[nwii::runtime::threadrole::kRoles + 1];
 
 void role_hook(nwii::runtime::threadrole::Role role) {
     using nwii::runtime::threadrole::Role;
-    const int core = g_cores.core[static_cast<size_t>(role)];
+    const bool loader = role == Role::loader;
+    const int core = g_cores.core[static_cast<size_t>(loader ? Role::worker : role)];
     uint32_t mask = 1u << core;
     if (role == Role::worker) {
         // workers may use every application core but the guest's (ideal core = the worker core)
         mask = 0x7u & ~(1u << g_cores.core[static_cast<size_t>(Role::guest)]);
         mask |= 1u << core;
+    } else if (loader) {
+        mask = 0x7u;  // nxslow: before the guest runs (startup prewarm hold) the guest's core is free too
     }
     const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, mask);
+    // nxslow: loader threads one step below their own priority, so the render thread (the loading card) and the
+    // guest preempt them on wake-up instead of waiting for them to block.
+    // The thread's own priority is kept aside and restored when it leaves the loader role.
+    thread_local s32 saved_prio = -1;
+    if (loader) {
+        s32 prio = 0;
+        if (saved_prio < 0 && R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE))) saved_prio = prio;
+        if (saved_prio >= 0 && saved_prio < 0x3F) svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(saved_prio + 1));
+    } else if (saved_prio >= 0) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(saved_prio));
+        saved_prio = -1;
+    }
     if (g_role_logs[static_cast<size_t>(role)].fetch_add(1) < 2) {
         log("nxspeed: thread role %s -> core %d mask 0x%x rc=0x%x", nwii::runtime::threadrole::name(role), core,
             mask, rc);

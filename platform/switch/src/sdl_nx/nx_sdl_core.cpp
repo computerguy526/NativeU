@@ -2,6 +2,7 @@
 // time. Gamepad = libnx HID (nxm3, below); events and audio are inert here (audout comes later).
 #include "nx/hid_map.h"
 #include "nx/nx_platform.h"
+#include "nx/sdl_nx.h"
 
 #include <SDL3/SDL.h>
 #include <switch.h>
@@ -236,10 +237,17 @@ bool g_pad_ready = false;
 nwii::nx::SdlPadState g_pad_state;
 std::mutex g_pad_mutex;  // SDL_UpdateGamepads is called from the render and the fast pad threads
 
+nwii::nx::PadActivity g_pad_activity;      // under g_pad_mutex
+nwii::nx::HidPad g_pad_first;              // the first sample with input (for the boot log)
+uint32_t g_pad_first_style = 0, g_pad_first_handheld = 0;
+
 void pad_init_once() {
     if (g_pad_ready) return;
+    // Player 1 + handheld (padInitializeDefault), every standard style: Pro Controller / handheld / Joy-Con pair /
+    // single left or right Joy-Con. Touch is initialised too (harmless; the GamePad touch screen has no source yet).
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&g_pad);
+    hidInitializeTouchScreen();
     g_pad_ready = true;
 }
 
@@ -285,6 +293,11 @@ void SDL_UpdateGamepads(void) {
     const HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
     in.lx = l.x; in.ly = l.y; in.rx = r.x; in.ry = r.y;
     g_pad_state = nwii::nx::map_hid_to_sdl(in);
+    if (g_pad_activity.step(in)) {
+        g_pad_first = in;
+        g_pad_first_style = padGetStyleSet(&g_pad);
+        g_pad_first_handheld = padIsHandheld(&g_pad) ? 1u : 0u;
+    }
 }
 Sint16 SDL_GetGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis axis) {
     std::lock_guard<std::mutex> lock(g_pad_mutex);
@@ -300,10 +313,26 @@ bool SDL_GetGamepadButton(SDL_Gamepad*, SDL_GamepadButton button) {
     }
     return false;
 }
-SDL_GamepadAxis SDL_GetGamepadAxisFromString(const char*) { return SDL_GAMEPAD_AXIS_INVALID; }
-SDL_GamepadButton SDL_GetGamepadButtonFromString(const char*) { return SDL_GAMEPAD_BUTTON_INVALID; }
-const char* SDL_GetGamepadStringForAxis(SDL_GamepadAxis) { return nullptr; }
-const char* SDL_GetGamepadStringForButton(SDL_GamepadButton) { return nullptr; }
+// nxslow: real names. The input bindings resolve their defaults ("start", "dpup", "+lefttrigger", "-leftx" ...)
+// through these; returning INVALID left only A/B/X/Y bound on the Switch (no d-pad, +/-, L/R, ZL/ZR, sticks).
+SDL_GamepadAxis SDL_GetGamepadAxisFromString(const char* name) {
+    const int i = nwii::nx::pad_axis_from_name(name);
+    return i < 0 ? SDL_GAMEPAD_AXIS_INVALID : kAxisOrder[i];
+}
+SDL_GamepadButton SDL_GetGamepadButtonFromString(const char* name) {
+    const int i = nwii::nx::pad_button_from_name(name);
+    return i < 0 ? SDL_GAMEPAD_BUTTON_INVALID : kButtonOrder[i];
+}
+const char* SDL_GetGamepadStringForAxis(SDL_GamepadAxis axis) {
+    for (int i = 0; i < int(nwii::nx::PadAxis::Count); ++i)
+        if (kAxisOrder[i] == axis) return nwii::nx::kPadAxisNames[i];
+    return nullptr;
+}
+const char* SDL_GetGamepadStringForButton(SDL_GamepadButton button) {
+    for (int i = 0; i < int(nwii::nx::PadButton::Count); ++i)
+        if (kButtonOrder[i] == button) return nwii::nx::kPadButtonNames[i];
+    return nullptr;
+}
 const char* SDL_GetGamepadName(SDL_Gamepad*) { return "Switch HID pad"; }
 const char* SDL_GetGamepadNameForID(SDL_JoystickID) { return "Switch HID pad"; }
 SDL_GUID SDL_GetGamepadGUIDForID(SDL_JoystickID) { return SDL_GUID{}; }
@@ -312,3 +341,17 @@ void SDL_GUIDToString(SDL_GUID, char* out, int cb) {
 }
 
 }  // extern "C"
+
+NxPadActivity nx_sdl_pad_activity() {
+    std::lock_guard<std::mutex> lock(g_pad_mutex);
+    NxPadActivity a;
+    a.samples = g_pad_activity.samples;
+    a.changes = g_pad_activity.changes;
+    a.buttons = g_pad_activity.last_buttons;
+    a.seen = g_pad_activity.seen_input;
+    a.first_buttons = g_pad_first.buttons & 0xFFFFull;
+    a.first_lx = g_pad_first.lx; a.first_ly = g_pad_first.ly;
+    a.first_style = g_pad_first_style;
+    a.first_handheld = g_pad_first_handheld != 0;
+    return a;
+}

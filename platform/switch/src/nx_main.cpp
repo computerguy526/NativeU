@@ -24,6 +24,7 @@
 #include "nx/nx_present.h"
 #include "nx/soft_canvas.h"
 #include "nx/sdl_nx.h"
+#include "nx/clock_plan.h"
 
 #include <switch.h>
 #include <arpa/inet.h>
@@ -44,6 +45,77 @@ void register_recompiled_blocks(nwii::runtime::Executor& executor);
 
 // profile_target() / profile_hooks(), cut from the generated main.cpp at configure time.
 #include "nx_profile.inc"
+
+namespace {
+// nxslow: CPU clock words (nx/clock_plan.h). Session-wide rate via clkrst (pcv before 8.0.0), restored at exit;
+// boot-time boost mode via appletSetCpuBoostMode. Main thread + guest-loop thread only, no locking needed beyond
+// the one-writer pattern (the loop thread owns it once the title runs).
+struct CpuClock {
+    uint32_t want = 0, orig = 0;
+    bool open = false, pcv = false;
+    ClkrstSession session{};
+    bool get(uint32_t& hz) {
+        return R_SUCCEEDED(pcv ? pcvGetClockRate(PcvModule_CpuBus, &hz) : clkrstGetClockRate(&session, &hz));
+    }
+    Result set(uint32_t hz) { return pcv ? pcvSetClockRate(PcvModule_CpuBus, hz) : clkrstSetClockRate(&session, hz); }
+    void start(uint32_t hz) {
+        want = hz;
+        pcv = !hosversionAtLeast(8, 0, 0);
+        Result rc = pcv ? pcvInitialize() : clkrstInitialize();
+        if (R_SUCCEEDED(rc) && !pcv) rc = clkrstOpenSession(&session, PcvModuleId_CpuBus, 3);
+        if (R_FAILED(rc)) {
+            nwii::nx::boot_markf("cpu: clock service unavailable rc=0x%x (NWIIU_NX_CPU_MHZ ignored)", rc);
+            if (!pcv) clkrstExit(); else pcvExit();
+            want = 0;
+            return;
+        }
+        open = true;
+        get(orig);
+        const Result srate = set(want);
+        uint32_t now = 0;
+        get(now);
+        nwii::nx::boot_markf("cpu: clock %u -> %u MHz (asked %u, rc=0x%x, %s)", orig / 1000000u, now / 1000000u,
+                       want / 1000000u, srate, pcv ? "pcv" : "clkrst");
+    }
+    void reapply() {  // the system resets the rate on dock/undock and when boost mode ends
+        if (!open) return;
+        uint32_t now = 0;
+        if (get(now) && now != want) {
+            set(want);
+            static int logs = 0;
+            if (logs++ < 4) nwii::nx::boot_markf("cpu: clock was %u MHz, set %u again", now / 1000000u, want / 1000000u);
+        }
+    }
+    void stop() {
+        if (!open) return;
+        if (orig != 0) set(orig);
+        if (pcv) pcvExit(); else { clkrstCloseSession(&session); clkrstExit(); }
+        open = false;
+    }
+};
+CpuClock g_cpu_clock;
+nwii::nx::clockplan::BoostLoad g_boost;
+bool g_boost_hold = false;  // boost mode is on: clkrst waits
+
+void clocks_step(uint64_t draws_total) {
+    const int b = g_boost.step(draws_total);
+    if (b > 0) {
+        const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+        g_boost_hold = R_SUCCEEDED(rc);
+        nwii::nx::boot_markf("cpu: boost mode on for the start (CPU 1785 MHz, GPU minimum) rc=0x%x", rc);
+    } else if (b < 0) {
+        const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        g_boost_hold = false;
+        nwii::nx::boot_markf("cpu: boost mode off at draws=%llu rc=0x%x", static_cast<unsigned long long>(draws_total), rc);
+    }
+    if (!g_boost_hold) g_cpu_clock.reapply();
+}
+void clocks_stop() {
+    if (g_boost.active) appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+    g_boost.active = false;
+    g_cpu_clock.stop();
+}
+}  // namespace
 
 namespace {
 using namespace nwii;
@@ -303,6 +375,39 @@ void run_title(void*) {
                                                                  static_cast<unsigned long long>(sw));
                 boot_last_swap = sw;
             }
+            {   // nxslow: boost mode ends after the first real pictures; the session clock is re-applied if reset
+                static uint64_t clk_last_tick = 0;
+                const uint64_t t = armGetSystemTick();
+                if (t - clk_last_tick >= armNsToTicks(500'000'000ull)) {
+                    clk_last_tick = t;
+                    clocks_step(nx_sdl_gpu_stats().draws);
+                }
+            }
+            {   // nxslow: real pad on hardware: boot-log line on the first real input, button changes per 300 swaps
+                static bool pad_first_logged = false;
+                static uint64_t pad_last_swap = 0, pad_last_changes = 0, pad_last_samples = 0;
+                const uint64_t sw = swaps();
+                if (!pad_first_logged || sw >= pad_last_swap + 300) {
+                    const NxPadActivity pa = nx_sdl_pad_activity();
+                    if (!pad_first_logged && pa.seen) {
+                        pad_first_logged = true;
+                        nx::boot_markf("pad: first real input swap=%llu buttons=%04llx lstick=%d,%d style=%x handheld=%d",
+                                       static_cast<unsigned long long>(sw), static_cast<unsigned long long>(pa.first_buttons),
+                                       static_cast<int>(pa.first_lx), static_cast<int>(pa.first_ly), pa.first_style,
+                                       pa.first_handheld ? 1 : 0);
+                    }
+                    if (sw >= pad_last_swap + 300) {
+                        nx::boot_markf("pad: swaps %llu-%llu button_changes=%llu samples=%llu held=%04llx",
+                                       static_cast<unsigned long long>(pad_last_swap), static_cast<unsigned long long>(sw),
+                                       static_cast<unsigned long long>(pa.changes - pad_last_changes),
+                                       static_cast<unsigned long long>(pa.samples - pad_last_samples),
+                                       static_cast<unsigned long long>(pa.buttons));
+                        pad_last_swap = sw;
+                        pad_last_changes = pa.changes;
+                        pad_last_samples = pa.samples;
+                    }
+                }
+            }
             if (bench_file) {
                 bench_t_run += tk1 - tk0;
                 bench_t_present += armGetSystemTick() - tk1;
@@ -488,6 +593,15 @@ int main(int, char**) {
             static_cast<unsigned long long>(m.system_resource >> 10));
     nx::boot_mark("main: first log line written", true);
     nx::install_thread_roles();  // nxspeed: NWIIU_NX_CORES
+    {   // nxslow: CPU clock words
+        g_boost.requested = nwii::nx::clockplan::flag_on(std::getenv("NWIIU_NX_BOOST_LOAD"));
+        if (const uint32_t hz = nwii::nx::clockplan::parse_cpu_mhz(std::getenv("NWIIU_NX_CPU_MHZ")); hz != 0)
+            g_cpu_clock.start(hz);
+        else if (const char* v = std::getenv("NWIIU_NX_CPU_MHZ"); v != nullptr && v[0] != '\0')
+            nx::boot_markf("cpu: NWIIU_NX_CPU_MHZ=%s is not a stock rate (1020..1785): clock unchanged", v);
+        clocks_step(0);
+        std::atexit(clocks_stop);
+    }
     nx::boot_mark("main: thread roles installed; creating guest thread (16 MiB stack)");
     // The guest runs on its own thread with a large stack: recompiled code nests host calls deeply.
     Thread thread;
@@ -501,6 +615,7 @@ int main(int, char**) {
     nx::boot_mark("main: guest thread started");
     threadWaitForExit(&thread);
     threadClose(&thread);
+    clocks_stop();  // nxslow: the stock clock back before the process ends
     nx::log("nxm1: NXDONE exit=%d", g_exit_code.load());
     nx::boot_markf("main: NXDONE exit=%d", g_exit_code.load());
     nx::log_close();

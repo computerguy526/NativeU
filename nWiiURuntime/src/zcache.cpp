@@ -275,7 +275,7 @@ PackStats pack_tree(const std::filesystem::path& dir, int level, bool unpack, un
     PackStats total;
     std::mutex mu;
     std::atomic<size_t> next{0};
-    if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
+    if (threads == 0) threads = ::nwii::runtime::threadrole::host_cores();  // nxslow: 0 on the Switch
     const auto worker = [&] {
         PackStats s;
         for (size_t i; (i = next.fetch_add(1)) < files.size();) {
