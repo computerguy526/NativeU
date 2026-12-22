@@ -9,6 +9,7 @@
 #include "nwiiu/recomp/runner_cli.h"
 #include "runtime/latte_shader.h"
 #include "runtime/machine.h"
+#include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
 
 #include "nx/bench.h"
@@ -133,7 +134,9 @@ public:
                     static_cast<long long>(g.textures), static_cast<unsigned long long>(g.submits),
                     static_cast<unsigned long long>(g.queue_errors), static_cast<unsigned long long>(g.dispatches));
         }
-        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n)) {
+        // nxspeed2: + the pad script's progress-relative CAPTURE points (logged PAD-CAPTURE id=.. swap=n)
+        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n) ||
+            runtime::pad_script_capture_at(static_cast<uint32_t>(n)) >= 0) {
             std::vector<uint8_t> back;
             if (nx_sdl_read_back(back) && back.size() >= size_t{1280} * 720 * 4) {
                 char path[96];
@@ -308,6 +311,17 @@ void run_title(void*) {
                                 double(now.clear_skipped_px - last_soft.clear_skipped_px) / fr / 1000.0,
                                 double(gst.downloads - last_downloads) / fr, double(gst.draws - last_draws) / fr,
                                 run_wall_ms / fr, coop_ns != 0 ? 1 : 0);
+                        // nxspeed2: GPU round trips per frame (NWIIU_NX_ASYNC_SUBMIT)
+                        static NxGpuStats last_w{};
+                        nx::log("nxspeed2: %s swap=%llu submits_f=%.1f idle_waits_f=%.2f fence_waits_f=%.2f "
+                                "sdl_fence_waits_f=%.2f map_waits_f=%.2f inflight_max=%llu",
+                                bench_tag, static_cast<unsigned long long>(sw),
+                                double(gst.submits - last_w.submits) / fr, double(gst.idle_waits - last_w.idle_waits) / fr,
+                                double(gst.fence_waits - last_w.fence_waits) / fr,
+                                double(gst.sdl_fence_waits - last_w.sdl_fence_waits) / fr,
+                                double(gst.map_waits - last_w.map_waits) / fr,
+                                static_cast<unsigned long long>(gst.inflight_max));
+                        last_w = gst;
                         last_soft = now;
                         last_downloads = gst.downloads;
                         last_draws = gst.draws;

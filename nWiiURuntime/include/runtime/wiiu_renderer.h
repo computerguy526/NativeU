@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/thread_role.h"
+#include "runtime/pad_script.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
@@ -8266,6 +8267,10 @@ private:
     // skip-to-swap region otherwise dumps thousands of empty frames), and
     // NWIIU_FRAME_DUMP_CROP=x,y,w,h writes only that rectangle of the scan frame.
     static bool frame_dump_window_open(uint64_t swap) {
+        // nxspeed2 NWIIU_FRAME_DUMP_SCRIPT=1: dump only at the pad script's CAPTURE points (progress-relative,
+        // pad_script.h); use with NWIIU_FRAME_DUMP_INTERVAL=1.
+        static const bool script = envparse::flag(NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_SCRIPT"));
+        if (script) return pad_script_capture_at(static_cast<uint32_t>(swap)) >= 0;
         static const uint64_t from = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_FROM");
             return v ? std::strtoull(v, nullptr, 10) : uint64_t{0};
