@@ -74,7 +74,17 @@ bool paged_bulk_fill(GuestMemory& memory, uint32_t destination, uint32_t count, 
 // memmove semantics for any overlap: the source is read whole before anything is written.
 bool paged_bulk_move(GuestMemory& memory, uint32_t destination, uint32_t source, uint32_t count, uint32_t pc) {
     if (!memcpy_fast_on() || count == 0) return false;
-    std::vector<uint8_t> bytes(count);
+    // nxover: the title's ~142 OSBlockMove calls per frame are small; a stack buffer up to 1 KiB saves a heap
+    // allocation + zero fill per call (same bytes, same memmove order: the whole source is read first).
+    std::array<uint8_t, 1024> small;
+    std::vector<uint8_t> large;
+    std::span<uint8_t> bytes;
+    if (count <= small.size()) {
+        bytes = std::span(small.data(), count);
+    } else {
+        large.resize(count);
+        bytes = large;
+    }
     memory.read_bytes(source, bytes, pc);
     if (!memory.write_bytes_bulk(destination, bytes, pc)) return false;
     return true;
