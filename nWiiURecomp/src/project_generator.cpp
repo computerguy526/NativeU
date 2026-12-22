@@ -551,7 +551,8 @@ extern "C" const nwiiu_static_module* nwiiu_static_module_v1() {
     return output.str();
 }
 
-std::string program_cmake_source(size_t shard_count, const std::string& prefix) {
+std::string program_cmake_source(size_t shard_count, const std::string& prefix,
+                                 bool hot_layout = false, bool hot_order = false) {
     const std::string objects = prefix + "-recompiled";
     const std::string native = prefix + "-native";
     const std::string module = prefix + "-module";
@@ -581,6 +582,20 @@ std::string program_cmake_source(size_t shard_count, const std::string& prefix) 
            << module << ")\n"
            << "target_link_libraries(" << module
            << " PRIVATE nwiiu_recomp)\n";
+    // hotcold: both additions are absent without the options, so an export
+    // generated without them is byte-identical to before.
+    if (hot_layout) {
+        output << "target_compile_definitions(" << objects
+               << " PRIVATE NWII_HOT_LAYOUT=1)\n";
+    }
+    if (hot_order) {
+        output << "if(APPLE)\n"
+               << "    target_link_options(" << native << " PRIVATE\n"
+               << "        \"LINKER:-order_file,${CMAKE_CURRENT_LIST_DIR}/hot_order.txt\")\n"
+               << "    set_property(TARGET " << native << " APPEND PROPERTY LINK_DEPENDS\n"
+               << "        \"${CMAKE_CURRENT_LIST_DIR}/hot_order.txt\")\n"
+               << "endif()\n";
+    }
     return output.str();
 }
 
@@ -769,6 +784,15 @@ ProjectSummary generate_native_project(
     block_options.indirect_chain = options.fast_guard && options.indirect_chain;
     block_options.lean_pc = options.lean_pc;
     block_options.bail_miss = options.bail_miss;
+    // --hot-order: only recompiled block starts count (set below, once the
+    // translated set is known, the files are written; the mark needs the set
+    // before translation, so take every listed PC that starts a block).
+    if (!options.hot_order.empty()) {
+        std::set<uint32_t> starts;
+        for (const auto& block : blocks) starts.insert(block.start);
+        for (const uint32_t pc : options.hot_order)
+            if (starts.contains(pc)) block_options.hot_blocks.insert(pc);
+    }
     if (options.chain_blocks) {
         block_options.chain = true;
         const bool leaves = emit_leaf_chains();
@@ -1001,8 +1025,29 @@ ProjectSummary generate_native_project(
                                                        blocks_per_shard));
     files.emplace_back("main.cpp", runner_source(config));
     files.emplace_back("module.cpp", module_source(config));
+    // --hot-order: the listed order, reduced to blocks that were translated
+    // (a first mention wins; an empty result writes no order at all).
+    uint64_t hot_blocks = 0;
+    {
+        std::map<uint32_t, const std::string*> symbols;
+        for (const auto& block : translated) symbols.emplace(block.block.start, &block.symbol);
+        std::set<uint32_t> seen;
+        std::string macho, elf;
+        for (const uint32_t pc : options.hot_order) {
+            const auto found = symbols.find(pc);
+            if (found == symbols.end() || !seen.insert(pc).second) continue;
+            macho += "_" + *found->second + "\n";
+            elf += *found->second + "\n";
+            ++hot_blocks;
+        }
+        if (hot_blocks != 0) {
+            files.emplace_back("hot_order.txt", std::move(macho));
+            files.emplace_back("hot_order.elf.txt", std::move(elf));
+        }
+    }
     files.emplace_back("program.cmake",
-                       program_cmake_source(shard_count, prefix));
+                       program_cmake_source(shard_count, prefix, options.hot_layout,
+                                            hot_blocks != 0));
 
     if (!options.tar_path.empty()) {
         // --tar: the same files as one ustar stream; nothing on disk here.
@@ -1040,6 +1085,7 @@ ProjectSummary generate_native_project(
     summary.block_count = translated.size();
     summary.instrumented_entries = instrumented;
     summary.fused_entries = fused;
+    summary.hot_blocks = hot_blocks;
     summary.instruction_count = instruction_count;
     summary.shard_count = shard_count;
     summary.uncovered_hooks = std::move(uncovered_hooks);

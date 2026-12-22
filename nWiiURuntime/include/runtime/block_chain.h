@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/cpu_context.h"
+#include "runtime/hot_layout.h"
 #include "runtime/patch_guard.h"
 #include "runtime/hot_inline.h"
 
@@ -124,6 +125,19 @@ NWII_HOT_ATTR inline bool chain_ok_lean(const CPUContext& cpu, uint32_t target,
                           uint32_t instructions) {
     const uint64_t count = cpu.instruction_count;
     const uint64_t end = cpu.native_instruction_endpoint;
+#if NWII_HOT_LAYOUT
+    // Same decision as below, as predicted branches: budget and executor
+    // tests fall through, the patch bracket misses, the slow test is cold.
+    if (NWII_HL_UNLIKELY(cpu.native_executor == nullptr || !(count < end) ||
+                         instructions > end - count))
+        return false;
+    if (NWII_HL_LIKELY(static_cast<uint64_t>(target) +
+                               static_cast<uint64_t>(instructions) * 4 <=
+                           g_chain_gate.lo ||
+                       target > g_chain_gate.hi))
+        return true;
+    return !range_has_patch_slow(target, instructions);
+#else
     return cpu.native_executor != nullptr && count < end &&
            instructions <= end - count &&
            (static_cast<uint64_t>(target) +
@@ -131,5 +145,6 @@ NWII_HOT_ATTR inline bool chain_ok_lean(const CPUContext& cpu, uint32_t target,
                 g_chain_gate.lo ||
             target > g_chain_gate.hi ||
             !range_has_patch_slow(target, instructions));
+#endif
 }
 } // namespace nwii::runtime

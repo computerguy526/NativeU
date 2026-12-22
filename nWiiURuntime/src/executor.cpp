@@ -1549,6 +1549,8 @@ ExecutionSlice Executor::run_slice(
     } host_pc_thread{active_thread};
     // wwhd2 NWIIU_EXEC_PROFILE: per-PC dispatch counts (runtime/exec_profile.h).
     static execprofile::ExecProfile* const exec_profile = execprofile::global();
+    // hotcold NWIIU_EXEC_PROFILE_BLOCKS: one block per dispatch (complete counts).
+    static const bool profile_blocks = execprofile::per_block();
     // cschain F1: per-slice, so a test can flip the mode between slices.
     const bool lean = native_chain_ != 0 && !sample_scope.enabled &&
                       !profile_opening && exec_profile == nullptr;
@@ -1807,7 +1809,8 @@ ExecutionSlice Executor::run_slice(
             try {
                 // Apply the same guard at slice entry as at every successor.
                 const auto target = select_native_entry(
-                    lean && native_chain_ >= 2 && !trace_enabled_ &&
+                    ((lean && native_chain_ >= 2) || profile_blocks) &&
+                        !trace_enabled_ &&
                         !(cpu.pc & 3) && t_patch_bypass.cpu == nullptr,
                     cpu.pc, native->instruction_count, native->block,
                     native_patch_overlap, [&] { return native->thunk; });

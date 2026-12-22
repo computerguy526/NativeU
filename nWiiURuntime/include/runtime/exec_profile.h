@@ -118,4 +118,20 @@ inline const std::string& global_path() {
     return path;
 }
 
+
+// hotcold NWIIU_EXEC_PROFILE_BLOCKS=1 (with NWIIU_EXEC_PROFILE, diagnostic):
+// every recompiled block is entered from the executor, one block per
+// dispatch (no shard dispatcher loop, no chained tails, no lean loop), so the
+// profile holds the entry count of EVERY block that ran. Input of
+// tools/wiiu_hot_order.py / `nwiiu-recompile --hot-order`. Slow; never on in
+// a speed measurement.
+inline bool per_block_value(const char* value) {
+    return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
+}
+inline bool per_block() {
+    static const bool on = global() != nullptr &&
+                           per_block_value(std::getenv("NWIIU_EXEC_PROFILE_BLOCKS"));
+    return on;
+}
+
 }  // namespace nwii::runtime::execprofile
