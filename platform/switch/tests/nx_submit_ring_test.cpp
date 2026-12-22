@@ -111,6 +111,20 @@ int main() {
     require(e.run_ready() == 1 && chain == 1 && e.deferred_pending() == 1, "nested defer queued");
     e.seal();
     require(e.run_ready() == 1 && chain == 2, "nested defer runs next pass");
+    // transfer-buffer cycling: reuse an idle spare, allocate below the cap, else wait for the oldest
+    {
+        struct Spare { int mem; uint64_t serial; };
+        std::vector<Spare> sp;
+        auto done_upto = [](uint64_t c) { return [c](uint64_t s) { return s <= c; }; };
+        require(choose_spare(sp, done_upto(0)).kind == SpareChoice::allocate, "no spares: allocate");
+        sp = {{1, 5}, {2, 7}};
+        require(choose_spare(sp, done_upto(4)).kind == SpareChoice::allocate, "busy spares below cap: allocate");
+        const auto r = choose_spare(sp, done_upto(6));
+        require(r.kind == SpareChoice::reuse && r.index == 0, "spare 5 idle at 6: reuse it");
+        sp.push_back({3, 6});
+        const auto w = choose_spare(sp, done_upto(4));
+        require(w.kind == SpareChoice::wait_oldest && w.index == 0, "cap: wait for the oldest (5)");
+    }
     std::puts("nx_submit_ring_test: PASS");
     return 0;
 }

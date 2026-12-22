@@ -32,6 +32,26 @@ inline uint32_t depth_from_env(const char* v, uint32_t def) {
     return n > kMaxDepth ? kMaxDepth : static_cast<uint32_t>(n);
 }
 
+// SDL transfer-buffer cycling without allocation churn (async submit): a cycled buffer keeps up to kMaxSpares earlier
+// memories with the serial of the last submit that used them. Before allocating, cycling reuses an idle spare
+// (its serial completed); at the cap it waits for the oldest spare. Without this every cycle of a large upload
+// batch made a dedicated deko3d block and freed it later: the heap fragmented until dkMemBlockCreate aborted (f3).
+constexpr size_t kMaxSpares = 3;
+struct SpareChoice {
+    enum Kind { reuse, allocate, wait_oldest } kind;
+    size_t index;  // reuse / wait_oldest: the spare
+};
+template <class Spare, class Done>
+SpareChoice choose_spare(const std::vector<Spare>& spares, Done&& done) {
+    size_t oldest = 0;
+    for (size_t i = 0; i < spares.size(); ++i) {
+        if (done(spares[i].serial)) return {SpareChoice::reuse, i};
+        if (spares[i].serial < spares[oldest].serial) oldest = i;
+    }
+    if (spares.size() < kMaxSpares) return {SpareChoice::allocate, 0};
+    return {SpareChoice::wait_oldest, oldest};
+}
+
 template <class Item>
 class Ring {
 public:

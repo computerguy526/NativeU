@@ -240,6 +240,11 @@ struct SDL_GPUTransferBuffer {
     uint32_t size{};
     bool referenced{false};   // named by a command buffer that is still open (not yet submitted)
     uint64_t last_serial{0};  // nxspeed2: newest submit that names it (async: may still be in flight)
+    struct Spare {
+        Alloc mem;
+        uint64_t serial;
+    };
+    std::vector<Spare> spares;  // nxspeed2: earlier memories kept for cycling (submit_ring.h choose_spare)
 };
 
 struct SDL_GPUShader {
@@ -634,6 +639,7 @@ void SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t) {
     if (!t) return;
     d->ring.defer([d, t] {
         d->host.release(t->mem);
+        for (auto& sp : t->spares) d->host.release(sp.mem);
         delete t;
     });
     run_deferred(d);
@@ -642,7 +648,30 @@ void SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t) {
 void* SDL_MapGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t, bool cycle) {
     NX_LOCK;
     const bool pending = !d->ring.done(t->last_serial);  // async: a submit in flight still uses the bytes
-    if (cycle && (t->referenced || pending)) {
+    if (cycle && !t->referenced && pending) {
+        // nxspeed2: submitted copies still read the bytes: swap in an idle spare (or a new one, up to the cap).
+        using nwii::nx::submit::SpareChoice;
+        auto choice = nwii::nx::submit::choose_spare(t->spares, [d](uint64_t s) { return d->ring.done(s); });
+        if (choice.kind == SpareChoice::wait_oldest) {
+            ++d->stats.map_waits;
+            wait_serial(d, t->spares[choice.index].serial);
+            choice.kind = SpareChoice::reuse;
+        }
+        if (choice.kind == SpareChoice::reuse) {
+            std::swap(t->mem, t->spares[choice.index].mem);
+            t->spares[choice.index].serial = t->last_serial;
+        } else {
+            Alloc fresh = d->host.allocate(d->dev, std::max<uint32_t>(t->size, 4), 256);
+            if (!fresh) {
+                set_error("nx: out of transfer memory (cycle)");
+                return nullptr;
+            }
+            t->spares.push_back({t->mem, t->last_serial});
+            t->mem = fresh;
+            ++d->stats.cycle_allocs;
+        }
+        t->last_serial = 0;
+    } else if (cycle && (t->referenced || pending)) {
         // Recorded copies still read the old bytes: give the buffer fresh memory (SDL cycling).
         Alloc old = t->mem;
         d->ring.defer([d, old] { d->host.release(old); });
