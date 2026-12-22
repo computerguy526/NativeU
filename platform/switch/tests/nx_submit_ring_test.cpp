@@ -111,6 +111,43 @@ int main() {
     require(e.run_ready() == 1 && chain == 1 && e.deferred_pending() == 1, "nested defer queued");
     e.seal();
     require(e.run_ready() == 1 && chain == 2, "nested defer runs next pass");
+    // rv: queue work outside the ring (GPU-direct present copies the scan texture after submit S): a release sealed
+    // after it must not run when S completes, only after the next ring submit or an idle queue.
+    {
+        for (uint32_t depth : {0u, 4u}) {
+            Gpu x;
+            auto sig = [&](int id) { return x.finished.count(id) != 0; };
+            Ring<int> p(depth);
+            int gone = 0;
+            p.push(1);
+            if (depth == 0) p.all_idle(retire);  // legacy: the shim waits idle after the submit
+            else { x.finished = {1}; p.poll(sig, retire); }
+            p.external_submit();                // present: copy of texture T, no serial
+            p.defer([&] { ++gone; });           // T released
+            p.seal();
+            require(p.run_ready() == 0 && gone == 0, "release behind outside work: kept although S completed");
+            p.push(2);                          // next ring submit runs after the present copy
+            require(p.run_ready() == 0, "next submit in flight: kept");
+            if (depth == 0) p.all_idle(retire);
+            else { x.finished.insert(2); p.poll(sig, retire); }
+            require(p.run_ready() == 1 && gone == 1, "freed once the next submit completed");
+            // an idle queue also covers the outside work
+            p.external_submit();
+            p.defer([&] { ++gone; });
+            p.seal();
+            require(p.run_ready() == 0, "kept behind the second outside work");
+            p.all_idle(retire);
+            require(p.run_ready() == 1 && gone == 2, "idle queue: freed without another submit");
+            // a release sealed before the outside work is unaffected
+            p.push(3);
+            p.defer([&] { ++gone; });
+            p.seal();
+            p.external_submit();
+            if (depth == 0) p.all_idle(retire);
+            else { x.finished.insert(3); p.poll(sig, retire); }
+            require(p.run_ready() == 1 && gone == 3, "sealed before: freed at its own serial");
+        }
+    }
     // transfer-buffer cycling: reuse an idle spare, allocate below the cap, else wait for the oldest
     {
         struct Spare { int mem; uint64_t serial; };

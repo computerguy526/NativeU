@@ -63,6 +63,7 @@ public:
 
     // Records a submitted item and returns its serial (1, 2, ...). Serials complete in order (one queue).
     uint64_t push(Item it) {
+        external_ = false;  // this submit runs after any earlier queue work, so its fence covers that too
         inflight_.push_back({++submitted_, std::move(it)});
         if (inflight_.size() > max_inflight_) max_inflight_ = inflight_.size();
         return submitted_;
@@ -115,8 +116,17 @@ public:
             ++n;
         }
         completed_ = submitted_;
+        // the idle queue also finished any outside work: releases sealed behind it may run now
+        external_ = false;
+        for (auto& d : deferred_)
+            if (d.sealed && d.serial > submitted_) d.serial = submitted_;
         return n;
     }
+
+    // rv: queue work submitted outside the ring (the GPU-direct present copies an SDL texture with its own command
+    // list, nx_present.cpp) has no serial. A release sealed after it waits for the next ring submit (its fence
+    // comes after that work on the one queue) or for an idle queue (all_idle), never just for the serial before it.
+    void external_submit() { external_ = true; }
 
     // ---- deferred releases
     void defer(std::function<void()> fn) { deferred_.push_back({0, false, std::move(fn)}); }
@@ -125,7 +135,7 @@ public:
         for (auto& d : deferred_) {
             if (!d.sealed) {
                 d.sealed = true;
-                d.serial = submitted_;
+                d.serial = submitted_ + (external_ ? 1 : 0);
             }
         }
     }
@@ -170,6 +180,7 @@ private:
     uint32_t depth_;
     uint64_t submitted_{0}, completed_{0}, waits_{0};
     size_t max_inflight_{0};
+    bool external_{false};
     std::deque<Entry> inflight_;
     std::deque<Deferred> deferred_;
 };

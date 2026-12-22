@@ -343,6 +343,7 @@ bool SDL_RenderPresent(SDL_Renderer* r) {
         // nxpresent: the frame is still just the scan texture: GPU image -> swapchain, no readback, no CPU copy
         nx_gpu_lock();
         r->presenter->present_gpu_image(nx_gpu_texture_image(static_cast<const NxTexture*>(t)->gpu));
+        nx_gpu_note_external_submit();  // the copy reads the scan texture: a release must wait for it
         nx_gpu_unlock();
         ++r->presents;
         return true;

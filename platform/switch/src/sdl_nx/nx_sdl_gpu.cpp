@@ -1539,3 +1539,7 @@ void nx_gpu_native(void* device, void** dk_device, void** dk_queue) {
 const void* nx_gpu_texture_image(void* texture) { return &static_cast<SDL_GPUTexture*>(texture)->image; }
 void nx_gpu_lock() { g_mutex.lock(); }
 void nx_gpu_unlock() { g_mutex.unlock(); }
+void nx_gpu_note_external_submit() {
+    NX_LOCK;
+    if (g_device) g_device->ring.external_submit();
+}
