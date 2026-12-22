@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <string>
 
@@ -34,11 +35,17 @@ struct Sample {
     int64_t idle_ns = 0;          // guest idle sleep (nothing runnable)
     uint64_t cmds = 0;            // render commands executed
     uint64_t swap_ns = 0;         // last swap processing time (instantaneous, not monotonic)
+    uint64_t so_wait_ns = 0;      // yoshislow: render thread waiting on stream-out round trips (so_flush)
 };
 
 // Dominant cost of a flip interval: the frame's work = ms - pacing sleeps. "rt" = render thread busy covers
 // most of it, "gwait" = guest blocked on fences, "guest" = guest CPU (the rest), "idle" = mostly pacing.
-inline const char* dominant(double ms, const Sample& p, const Sample& c) {
+// yoshislow: vblank_ms > 0 adds the vsync-quantisation rule. A render thread
+// busier than one vblank cannot make that vblank, so the flip lands on the
+// next one: rt 21 ms -> a 33.3 ms interval at 60 Hz. The wait for that vblank
+// is not a published pacing sleep, so without this rule it was counted as
+// "guest" (USER draw2 log 12-22: rt 21 + gwait 14 on 33.4 ms flips read dom=guest).
+inline const char* dominant(double ms, const Sample& p, const Sample& c, double vblank_ms = 0.0) {
     const double rt = (c.rt_busy_ns - p.rt_busy_ns) / 1e6;
     const double gw = (c.guest_wait_ns - p.guest_wait_ns) / 1e6;
     const double sl = ((c.pace_ns - p.pace_ns) + (c.idle_ns - p.idle_ns)) / 1e6;
@@ -46,6 +53,8 @@ inline const char* dominant(double ms, const Sample& p, const Sample& c) {
     const double guest = work - gw;
     if (work < 0.5 * ms) return "idle";
     if (rt >= 0.8 * work) return "rt";
+    if (vblank_ms > 0.0 && rt > 0.9 * vblank_ms &&
+        ms <= std::ceil(rt / vblank_ms) * vblank_ms + 0.15 * vblank_ms) return "rt";
     if (gw >= guest && gw >= 0.25 * work) return "gwait";
     return "guest";
 }
@@ -78,7 +87,7 @@ inline std::string tags(const Sample& p, const Sample& c) {
 class Log {
 public:
     Log() = default;
-    Log(bool on, uint64_t thresh_ms) : on_(on), thresh_ms_(thresh_ms) {}
+    Log(bool on, uint64_t thresh_ms, double vblank_ms = 0.0) : on_(on), thresh_ms_(thresh_ms), vblank_ms_(vblank_ms) {}
     bool on() const { return on_; }
     // ms = wall ms since the previous swap. Returns the line to print ("" = none).
     std::string step(uint64_t swap, double ms, const Sample& cur) {
@@ -98,16 +107,17 @@ public:
                 const double gw = (cur.guest_wait_ns - prev_.guest_wait_ns) / 1e6;
                 const double pace = (cur.pace_ns - prev_.pace_ns) / 1e6;
                 const double idle = (cur.idle_ns - prev_.idle_ns) / 1e6;
-                const char* dom = dominant(ms, prev_, cur);
+                const char* dom = dominant(ms, prev_, cur, vblank_ms_);
                 if (dom[0] == 'r') ++dom_rt_; else if (dom[0] == 'g' && dom[1] == 'w') ++dom_gwait_;
                 else if (dom[0] == 'g') ++dom_guest_; else ++dom_idle_;
                 char b[320];
                 std::snprintf(b, sizeof(b),
                               "SPIKE swap=%llu ms=%.1f cause=%s rt=%.1f gwait=%.1f guest=%.1f pace=%.1f idle=%.1f "
-                              "cmds=%llu swap_ms=%.1f dom=%s",
+                              "cmds=%llu swap_ms=%.1f dom=%s so=%.1f",
                               static_cast<unsigned long long>(swap), ms, tg.c_str(), rt, gw,
                               ms - gw - pace - idle, pace, idle,
-                              static_cast<unsigned long long>(cur.cmds - prev_.cmds), cur.swap_ns / 1e6, dom);
+                              static_cast<unsigned long long>(cur.cmds - prev_.cmds), cur.swap_ns / 1e6, dom,
+                              (cur.so_wait_ns - prev_.so_wait_ns) / 1e6);
                 out = b;
             }
             if (frames_ >= kSummarySwaps) {
@@ -138,6 +148,7 @@ public:
 
 private:
     bool on_ = false, have_prev_ = false;
+    double vblank_ms_ = 0.0;
     uint64_t thresh_ms_ = 20, frames_ = 0, spikes_ = 0, by_async_ = 0, by_tex_ = 0, by_pipe_ = 0, by_hold_ = 0,
              unexplained_ = 0, dom_rt_ = 0, dom_gwait_ = 0, dom_guest_ = 0, dom_idle_ = 0;
     double window_ms_ = 0, worst_ = 0;

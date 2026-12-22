@@ -10001,7 +10001,10 @@ private:
         static const bool on = framespike::parse_enabled(NWII_CACHED_GETENV("NWIIU_SPIKE_LOG"));
         if (!on) return;
         if (!spike_log_.on()) {
-            spike_log_ = framespike::Log(true, framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_SPIKE_MS"), 20));
+            // yoshislow: vblank of the flip cap (NWIIU_FPS_CAP, default 60) for the vsync-quantisation rule.
+            const uint64_t cap = framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_FPS_CAP"), 60);
+            spike_log_ = framespike::Log(true, framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_SPIKE_MS"), 20),
+                                         1000.0 / static_cast<double>(cap));
         }
         const auto now = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(now - spike_last_).count();
@@ -10022,6 +10025,7 @@ private:
         c.pace_ns = framespike::g_pace_sleep_ns.load(std::memory_order_relaxed);
         c.idle_ns = framespike::g_idle_sleep_ns.load(std::memory_order_relaxed);
         c.swap_ns = last_swap_ns_;
+        c.so_wait_ns = so_stats_.wait_ns;  // yoshislow: same (render) thread as so_flush
         const std::string line = spike_log_.step(swap_count_, ms, c);
         if (!line.empty()) framelog::print("%s\n", line.c_str());
     }

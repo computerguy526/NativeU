@@ -48,5 +48,22 @@ int main() {
     const std::string s2 = l2.step(2, 33.4, q);
     test::require(s2.find("rt=30.0") != std::string::npos && s2.find("cmds=7") != std::string::npos &&
                       s2.find("dom=rt") != std::string::npos, "breakdown fields: " + s2);
+    // yoshislow: vsync quantisation. USER draw2 12-22 flip: 33.4 ms, rt 21.1, gwait 14.1 -> render-thread bound
+    // (rt > one vblank), was "guest". The game's own 30 fps lock (rt 8, gwait 1) stays "guest".
+    const double vb = 1000.0 / 60.0;
+    q = p0; q.rt_busy_ns = 21'100'000; q.guest_wait_ns = 14'100'000;
+    test::require(std::string(fs::dominant(33.4, p0, q)) == "guest", "legacy rule without vblank");
+    test::require(std::string(fs::dominant(33.4, p0, q, vb)) == "rt", "rt over one vblank = rt");
+    test::require(std::string(fs::dominant(35.7, p0, q, vb)) == "rt", "within the vblank tolerance");
+    test::require(std::string(fs::dominant(50.0, p0, q, vb)) == "guest", "a third vblank is not explained by rt");
+    q = p0; q.rt_busy_ns = 8'000'000; q.guest_wait_ns = 1'000'000;
+    test::require(std::string(fs::dominant(33.4, p0, q, vb)) == "guest", "game 30 lock stays guest");
+    q = p0; q.rt_busy_ns = 15'000'000; q.guest_wait_ns = 1'000'000;
+    test::require(std::string(fs::dominant(33.4, p0, q, vb)) == "guest", "rt under 0.9 vblank: no rule");
+    fs::Log l3(true, 20, vb);
+    l3.step(1, 16.0, p0);
+    q = p0; q.rt_busy_ns = 21'000'000; q.guest_wait_ns = 13'000'000; q.so_wait_ns = 14'200'000;
+    const std::string s3 = l3.step(2, 33.3, q);
+    test::require(s3.find("dom=rt so=14.2") != std::string::npos, "so field + rt: " + s3);
     return 0;
 }
