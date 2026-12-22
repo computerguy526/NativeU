@@ -890,6 +890,12 @@ if(TARGET SDL3::SDL3)
     add_test(NAME pad_stick_e2e_test COMMAND pad_stick_e2e_test)
     set_tests_properties(pad_stick_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(nx_input_chain_test tests/nx_input_chain_test.cpp)
+    target_link_libraries(nx_input_chain_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(nx_input_chain_test PRIVATE ../nWiiUAnalyzer/tests ../platform/switch/include)
+    add_test(NAME nx_input_chain_test COMMAND nx_input_chain_test)
+    set_tests_properties(nx_input_chain_test PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(sdl_present_geometry_test tests/sdl_present_geometry_test.cpp)
     target_link_libraries(sdl_present_geometry_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(sdl_present_geometry_test PRIVATE ../nWiiUAnalyzer/tests)

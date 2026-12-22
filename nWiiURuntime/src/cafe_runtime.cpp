@@ -1,3 +1,4 @@
+#include "runtime/pad_read_stats.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/gx2_command_handler.h"
 #include "runtime/startup_trace.h"
@@ -1290,6 +1291,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 memory.write32(cpu.gpr[4] + 0x0C + 4 * i, bits, cpu.pc);
                             }
                         }
+                        pad_stats::on_vpad(held, held & ~vpad_last_buttons_);  // nxinput
                         memory.write32(cpu.gpr[4] + 4,
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,

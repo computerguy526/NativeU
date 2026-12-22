@@ -7,6 +7,7 @@
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
+#include "runtime/pad_read_stats.h"
 #include "runtime/latte_shader.h"
 #include "runtime/machine.h"
 #include "runtime/pad_script.h"
@@ -447,6 +448,21 @@ void run_title(void*) {
                                        static_cast<unsigned long long>(pa.changes - pad_last_changes),
                                        static_cast<unsigned long long>(pa.samples - pad_last_samples),
                                        static_cast<unsigned long long>(pa.buttons));
+                        {   // nxinput: what the game itself received in the same window (VPADRead / KPADRead)
+                            auto& gc = nwii::runtime::pad_stats::counters();
+                            static uint64_t lr = 0, lh = 0, lt = 0, lk = 0, lf = 0;
+                            const uint64_t r = gc.vpad_reads.load(std::memory_order_relaxed);
+                            const uint64_t h = gc.vpad_held_reads.load(std::memory_order_relaxed);
+                            const uint64_t t = gc.vpad_trigger.load(std::memory_order_relaxed);
+                            const uint64_t k = gc.kpad_reads.load(std::memory_order_relaxed);
+                            const uint32_t o = gc.vpad_held_or.exchange(0, std::memory_order_relaxed);
+                            nx::boot_markf("pad: game vpad_reads=%llu held_reads=%llu presses=%llu held_or=%08x kpad_reads=%llu fake_samples=%llu",
+                                           static_cast<unsigned long long>(r - lr), static_cast<unsigned long long>(h - lh),
+                                           static_cast<unsigned long long>(t - lt), o,
+                                           static_cast<unsigned long long>(k - lk),
+                                           static_cast<unsigned long long>(pa.fake_samples - lf));
+                            lr = r; lh = h; lt = t; lk = k; lf = pa.fake_samples;
+                        }
                         pad_last_swap = sw;
                         pad_last_changes = pa.changes;
                         pad_last_samples = pa.samples;
