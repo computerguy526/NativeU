@@ -267,7 +267,14 @@ PackResult pack_dirs(const fs::path& base, const std::vector<std::string>& dirs,
             if (!it->is_regular_file(ec)) continue;
             const std::string name = it->path().filename().string();
             if (name.empty() || name[0] == '.') continue;  // ._ files, .DS_Store
-            items.push_back({fs::relative(it->path(), base).generic_string(), it->path()});
+            // lexically_relative, not fs::relative: fs::relative resolves symlinks, so a staging dir of symlinks
+            // (stage/dksh_fc -> m2/dksh_nx2, the REPACK layout) gave keys "../../m2/dksh_nx2/x" that no lookup matches.
+            std::string key = it->path().lexically_relative(base).generic_string();
+            if (key.empty() || key[0] == '/' || key.compare(0, 3, "../") == 0) {
+                res.error = "key outside the pack folder: " + key;
+                return res;
+            }
+            items.push_back({std::move(key), it->path()});
         }
     }
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.key < b.key; });

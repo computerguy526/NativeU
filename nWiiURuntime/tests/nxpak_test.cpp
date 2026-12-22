@@ -178,6 +178,28 @@ void test_zstd_store_from_pack_via_msl() {
     fs::remove_all(base);
 }
 
+// REPACK layout: the pack base holds symlinks named dksh_fc / shcache_fc pointing at the real set dirs elsewhere.
+// Keys must use the link names (what the runtime looks up), never the resolved target path.
+void test_symlinked_stage_keys() {
+    auto root = fresh_dir("stage");
+    const auto real = root / "m2" / "dksh_nx2";
+    write_raw(real / "abcd.frag.dksh", blob(3000, 9, true));
+    write_raw(root / "m2" / "shcache_nx2" / "tr" / "ff.nwtr", blob(2000, 10, true));
+    const auto stage = root / "nxpak" / "stage";
+    fs::create_directories(stage);
+    fs::create_directory_symlink(real, stage / "dksh_fc");
+    fs::create_directory_symlink(root / "m2" / "shcache_nx2", stage / "shcache_fc");
+    const auto out = root / "shaders.nxpak";
+    const auto r = nxpak::pack_dirs(stage, {"dksh_fc", "shcache_fc/tr"}, out, {});
+    test::require(r.ok, "pack through symlinked stage dirs");
+    auto rd = nxpak::Reader::open(out);
+    test::require(rd && rd->count() == 2, "two entries");
+    test::require(rd->key_of(0) == "dksh_fc/abcd.frag.dksh", "key uses the link name, not ../../m2/dksh_nx2");
+    test::require(rd->key_of(1) == "shcache_fc/tr/ff.nwtr", "nested key uses the link name");
+    test::require(rd->find("dksh_fc/abcd.frag.dksh") != nullptr, "runtime-style lookup hits");
+    fs::remove_all(root);
+}
+
 }  // namespace
 
 int main() {
@@ -187,6 +209,7 @@ int main() {
     test_damage_and_truncation();
     test_runtime_lookup_and_fallback();
     test_zstd_store_from_pack_via_msl();
+    test_symlinked_stage_keys();
     std::puts("nxpak_test: ok");
     return 0;
 }
