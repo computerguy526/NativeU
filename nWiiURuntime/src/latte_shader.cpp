@@ -108,10 +108,11 @@ std::vector<std::pair<uint32_t, uint32_t>> fetch_clauses(std::span<const uint8_t
         const uint32_t address = word(program, at, "fetch");
         const uint32_t cf = word(program, at + 4, "fetch");
         const uint32_t op = (cf >> 23) & 0x7Fu;
-        if (op == 0x14u) break;  // RETURN
         if (op != 3) {
+            // the first CF must be a VTX clause (legacy; the attribute-less RETURN-only
+            // shader is handled by the caller); later, RETURN or anything else ends the list
             if (i == 0) throw std::runtime_error(unsupported("fetch CF", 0, address, cf));
-            break;  // not a VTX clause: end of the fetch clauses
+            break;
         }
         out.emplace_back(address, ((cf >> 10) & 7u) + (((cf >> 19) & 1u) << 3) + 1);
         if (!all) break;
@@ -1606,6 +1607,7 @@ std::vector<LatteFetchRate> latte_fetch_rates(std::span<const uint8_t> program) 
 
 uint32_t latte_fetch_clause_count(std::span<const uint8_t> program) {
     if (program.size() < 16) return 0;
+    if (((word(program, 4, "fetch") >> 23) & 0x7Fu) == 0x14u) return 0;  // RETURN only
     try {
         return static_cast<uint32_t>(fetch_clauses(program, true).size());
     } catch (const std::exception&) {
