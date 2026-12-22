@@ -8031,8 +8031,26 @@ private:
                 std::snprintf(part, sizeof(part), "%s%08X", i ? "," : "", out[i]);
                 t += part;
             }
-            std::fprintf(stderr, "%s fb=%zu ub=%zu\n", t.c_str(), k.program.fetch_blocks.size(),
-                         k.program.uniform_blocks.size());
+            // the referenced uniform vectors (they follow the register words) + block addresses
+            const size_t refs = k.program.uniform_blocks.size();
+            t += " ub=";
+            for (size_t r = 0; r < refs; ++r) {
+                const auto& ref = k.program.uniform_blocks[r];
+                const bool vb = ref.block < state.vertex_uniform_blocks.size() &&
+                                state.vertex_uniform_blocks[ref.block].valid;
+                std::snprintf(part, sizeof(part), "%s%u.%u@%08X", r ? "," : "", ref.block, ref.vector,
+                              vb ? state.vertex_uniform_blocks[ref.block].address : 0u);
+                t += part;
+            }
+            t += " vec=";
+            const size_t first_ref = uniforms.size() >= refs * 4 ? uniforms.size() - refs * 4 : 0;
+            for (size_t w = first_ref; w < uniforms.size() && w < first_ref + 16; ++w) {
+                float f;
+                std::memcpy(&f, &uniforms[w], 4);
+                std::snprintf(part, sizeof(part), "%s%.4g", w != first_ref ? "," : "", f);
+                t += part;
+            }
+            std::fprintf(stderr, "%s fb=%zu\n", t.c_str(), k.program.fetch_blocks.size());
         }
         if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && !so_trace_ranged() && so_traced_ < 32) {
             ++so_traced_;
