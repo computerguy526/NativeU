@@ -1,3 +1,4 @@
+#include "runtime/memory_watch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/frame_log.h"
 #include "runtime/gx2_clear_fill.h"
@@ -5627,6 +5628,7 @@ runtime.register_handler(
                 // accept a range that is not mapped, e.g. a texture whose
                 // image pointer is still null. Nothing to make coherent then.
                 try {
+                    const WatchQuiet quiet;  // sogpu: coherency hint, no data (memory_watch.h)
                     memory_.validate_range(buffer, size, cpu.pc,
                                            MemoryAccess::read);
                 } catch (const GuestFault&) {

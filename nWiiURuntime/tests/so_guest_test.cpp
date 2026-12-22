@@ -95,7 +95,15 @@ void test_watch() {
         std::array<uint8_t, 16> buf{};
         m.read_bytes(0x20FF8, buf, 0);  // crosses into the unwatched page
         test::require(h.reads == 3, "byte copy over a watched page hooked");
-        test::require(m.read32(0x30010, 0) == 0x22222222u && h.reads == 3, "other pages stay fast");
+        {
+            const WatchQuiet quiet;  // cache-maintenance preflight
+            m.validate_range(0x20000, 0x100, 0, MemoryAccess::read);
+            (void)m.read32(0x20010, 0);
+        }
+        test::require(h.reads == 3, "nothing hooked inside a WatchQuiet scope");
+        m.validate_range(0x20000, 0x100, 0, MemoryAccess::read);
+        test::require(h.reads == 4, "hooked again after the scope");
+        test::require(m.read32(0x30010, 0) == 0x22222222u && h.reads == 4, "other pages stay fast");
         m.write32(0x21000, 1u, 0);  // first touch of an unwatched page
         test::require(h.writes == 1, "unwatched store not hooked");
         GuestMemory fresh(mode);

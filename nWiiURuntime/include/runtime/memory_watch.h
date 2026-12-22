@@ -24,6 +24,18 @@ using GuestAccessWatchFn = void (*)(void* ctx, uint32_t address, uint32_t size, 
 // Process-wide hook (nullptr = off). Set before the first watched page.
 void set_guest_access_watch(GuestAccessWatchFn fn, void* ctx);
 
+// Cache-maintenance preflights (DCFlushRange / DCInvalidateRange / DCStoreRange,
+// GX2Invalidate) validate a range but move no data: inside a WatchQuiet scope on
+// this thread the watch function is not called. The user playtest of
+// NWIIU_SO_GUEST_SYNC (12-22) waited on every one of them (~11 ms per frame).
+void set_guest_watch_quiet(bool quiet);
+struct WatchQuiet {
+    WatchQuiet() { set_guest_watch_quiet(true); }
+    ~WatchQuiet() { set_guest_watch_quiet(false); }
+    WatchQuiet(const WatchQuiet&) = delete;
+    WatchQuiet& operator=(const WatchQuiet&) = delete;
+};
+
 // Tag: memory.visit_bytes(address, size, 0, WatchPages{}) marks the pages of
 // [address, address + size) watched (fn is not called with bytes). Returns
 // false when the memory cannot watch (no arena, flat or callback-backed).

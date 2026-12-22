@@ -1,3 +1,4 @@
+#include "runtime/memory_watch.h"
 #include "runtime/cafe_capture_policy.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_cores.h"
@@ -3946,6 +3947,7 @@ runtime.register_handler(
     const auto flush_range = [](CPUContext& cpu, GuestMemory& memory) {
         // The host runtime has unified CPU/GPU memory and no emulated data
         // cache, so Cafe cache range operations only preflight their source.
+        const WatchQuiet quiet;  // sogpu: no data moves (memory_watch.h)
         memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                               MemoryAccess::read);
         return HleAction::return_to_lr;

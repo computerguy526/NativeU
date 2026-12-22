@@ -22,8 +22,9 @@ constexpr uint8_t kWatchPage = 0x10;
 GuestAccessWatchFn g_watch_fn = nullptr;
 void* g_watch_ctx = nullptr;
 // attr = the arena's attribute table (one byte per 4 KiB page).
+thread_local bool t_watch_quiet = false;
 inline void watch_hit(const uint8_t* attr, uint32_t address, uint64_t size, uint32_t pc, MemoryAccess access) {
-    if (attr == nullptr || size == 0 || access == MemoryAccess::execute) return;
+    if (attr == nullptr || size == 0 || access == MemoryAccess::execute || t_watch_quiet) return;
     const uint64_t last = (uint64_t{address} + size - 1) >> 12;
     for (uint64_t pg = address >> 12; pg <= last; ++pg) {
         if (__atomic_load_n(&attr[pg], __ATOMIC_RELAXED) & kWatchPage) {
@@ -434,6 +435,8 @@ const uint8_t* GuestMemory::page(uint32_t address) const {
     }
     return base + (address & (kPageSize - 1));
 }
+
+void set_guest_watch_quiet(bool quiet) { t_watch_quiet = quiet; }
 
 void set_guest_access_watch(GuestAccessWatchFn fn, void* ctx) {
     g_watch_ctx = ctx;

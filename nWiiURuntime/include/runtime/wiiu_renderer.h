@@ -11185,6 +11185,17 @@ private:
                              static_cast<unsigned long long>(st.host), static_cast<unsigned long long>(st.waits),
                              st.wait_ns / 1e6, static_cast<unsigned long long>(st.rounds),
                              static_cast<unsigned long long>(st.stuck), so_targets_.size());
+                std::string pcs;
+                for (const auto& [pc, n] : so_guest_pcs_) {
+                    if (pcs.size() > 600) break;
+                    char t[64];
+                    std::snprintf(t, sizeof t, " %08X=%llu/%llu", pc, static_cast<unsigned long long>(n[0]),
+                                  static_cast<unsigned long long>(n[1]));
+                    pcs += t;
+                }
+                if (!pcs.empty()) std::fprintf(stderr, "SO-GUEST-PCS swap=%llu (accesses/pending)%s\n",
+                                               static_cast<unsigned long long>(state.swap_count), pcs.c_str());
+                so_guest_pcs_.clear();
                 so_guest_stats_ = {};
             }
             return;
@@ -11212,6 +11223,11 @@ private:
         const uint64_t pm = so_pending_min_.load(std::memory_order_seq_cst);
         const bool pending = !soguest::landed(t, c, pm);
         if (pending) ++(write ? st.pending_writes : st.pending_reads);
+        if (so_guest_pcs_.size() < 64 || so_guest_pcs_.count(pc)) {
+            auto& n = so_guest_pcs_[pc];
+            ++n[0];
+            n[1] += pending;
+        }
         if (so_guest_logged_ < 400 && (pending || so_guest_logged_ < 40)) {
             ++so_guest_logged_;
             const auto* r = so_targets_.find(address, size);
@@ -12467,6 +12483,7 @@ private:
     soguest::Stats so_guest_stats_;            // guest thread only
     uint32_t so_guest_logged_{};
     uint64_t so_guest_swap_{};                 // guest thread
+    std::map<uint32_t, std::array<uint64_t, 2>> so_guest_pcs_;  // guest thread: pc -> {accesses, pending}
     std::thread::id so_guest_tid_{};
     bool so_in_record_{};                      // guest thread: inside live_record
     std::atomic<uint64_t> so_pending_min_{0};  // render: ticket of the oldest pending job
