@@ -61,12 +61,13 @@ def main(argv):
     frames, sframes = int(h.get("frames", 0)), int(h.get("spike_frames", 0))
     # --max-ms M: leave spike frames longer than M out of the S tables (one huge load frame can dominate)
     max_ms = float(opts["--max-ms"])
+    nframes = max(1, frames - sframes)  # normal frames: never includes the left-out spike frames
     if max_ms > 0 and fms:
         drop = {f for f, v in fms.items() if v > max_ms}
-        rows = [r for r in rows if not (r[0] == "S" and r[8] in drop)]
+        # their samples leave S and A alike (tag D = subtract from A)
+        rows = [r if not (r[0] == "S" and r[8] in drop) else ("D",) + r[1:] for r in rows]
         sframes -= len(drop)
         print("left out %d spike frames > %.0f ms: %s" % (len(drop), max_ms, " ".join("%.0f" % fms[f] for f in sorted(drop))))
-    nframes = max(1, frames - sframes)
     addrs, names = load_nm(exe, path + ".nm")
     # nm addresses are unslid (vmaddr); samples were written minus the slide -> same space
     text_end = (addrs[-1] + (1 << 20)) if addrs else 0
@@ -84,7 +85,8 @@ def main(argv):
             if len(p) >= 3: imports[int(p[0], 16)] = p[2]
     funcs = []
     if opts["--funcs"]:
-        funcs = sorted(int(l.split()[0], 16) for l in open(opts["--funcs"]) if l.strip())
+        with open(opts["--funcs"]) as f:
+            funcs = sorted(int(l.split()[0], 16) for l in f if l.strip())
     labels = []
     if opts["--labels"]:
         for line in open(opts["--labels"]):
@@ -123,6 +125,10 @@ def main(argv):
                     where = ps if ps != "syslib" else "syslib<-" + host_sym(ret)
                     key = "runtime:%s" % where.lstrip("_")[:70]; cls = "runtime"; blk = None
         if tag == "S" and fr: per_frame[fr][key] += n
+        if tag == "D":
+            A[key] -= n; AT["%08X" % thr] -= n; cls_a[cls] -= n
+            if blk: AB["%s %s" % (blk, key)] -= n
+            continue
         tgt, tb, tt, tc = (S, SB, ST, cls_s) if tag == "S" else (A, AB, AT, cls_a)
         tgt[key] += n; tt["%08X" % thr] += n; tc[cls] += n
         if blk: tb["%s %s" % (blk, key)] += n
