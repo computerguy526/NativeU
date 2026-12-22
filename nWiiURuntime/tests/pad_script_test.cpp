@@ -89,6 +89,17 @@ int main() {
         assert(!m.segment_base(2, b));
         assert(m.note("file", "vol/content/env/WorldMap/x.bfres") == 2);
         assert(m.mask(777) == 0x2000 && m.buttons(777) == 0x2000 && m.buttons(779) == 0);
+        // segment 1's lines stop once marker 2 fired (B at title+30 would be at 530; a late one would be cut)
+        assert(m.buttons(778) == 0x2000 && (m.mask(778) & 0x4000) == 0);
+        {
+            PadScript c;
+            assert(c.add_line("0 A 1000\n"));               // absolute A held from 0
+            assert(c.add_line("@file:title\n"));
+            assert(c.add_line("0 B 10\n"));
+            assert(c.buttons(5) == 0x8000);
+            assert(c.note("file", "x/title.arc") == 1);
+            assert(c.buttons(20) == 0x4000);                  // A cut at the marker (base 20), B starts
+        }
         // a copy (the runtime keeps a static) shares the progress
         PadScript copy = m;
         assert(copy.buttons(778) == 0x2000);

@@ -13,7 +13,8 @@
 //
 // nxspeed2 progress markers (route = game state, not host speed): a line "@<kind>:<text>" starts a segment;
 // the swaps of the lines after it count from the swap at which that marker fired (the first pad read after the
-// event). Markers fire in order: segment k is armed only once segment k-1 has fired. Kinds: "file" = the game
+// event). Markers fire in order: segment k is armed only once segment k-1 has fired, and a segment's lines stop
+// once the next marker has fired (so "A every 60" can wait for the next screen). Kinds: "file" = the game
 // opened a file whose path contains <text> (FSOpenFile, pad_script_marker). Lines before the first marker are
 // absolute. "<swap> CAPTURE <id>" asks the frame dumpers (Switch NWIIU_NX_CAPTURE path, Mac NWIIU_FRAME_DUMP with
 // NWIIU_FRAME_DUMP_SCRIPT=1) for a frame at that (relative) swap, logged as PAD-CAPTURE id=<id> swap=<abs>, so
@@ -290,9 +291,12 @@ private:
         state_->base = std::move(base);  // load time only (before any note/resolve)
         return true;
     }
+    // A segment's lines stop once the next marker has fired ("press A every 60 until the next screen loads").
     bool active(const Entry& e, uint32_t swap) const {
         uint32_t base = 0;
         if (!segment_base(e.seg, base)) return false;
+        uint32_t next = 0;
+        if (e.seg < markers_.size() && segment_base(e.seg + 1, next) && swap >= next) return false;
         const uint64_t at = uint64_t{base} + e.swap;
         return swap >= at && swap < at + e.frames;
     }
