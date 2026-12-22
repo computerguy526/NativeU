@@ -379,7 +379,14 @@ void bind_attrib_buffer(GuestMemory& memory, uint32_t index, uint32_t size,
         buffers[index] = {};
         return;
     }
-    memory.validate_range(address, size, pc, MemoryAccess::read);
+    {
+        // sogpu: binding a vertex buffer is a GPU read (the draw fetches it on the
+        // render thread, ordered after the SO job that wrote it), not guest CPU data
+        // access. Replayed display lists (GX2DirectCallDisplayList, pc C00052A0) bind
+        // stream-out outputs this way right after the SO draw (memory_watch.h).
+        const WatchQuiet quiet;
+        memory.validate_range(address, size, pc, MemoryAccess::read);
+    }
     buffers[index] = {true, address, size, stride};
 }
 void bind_shader(GuestMemory& memory, uint32_t address, uint32_t bytes,
