@@ -7945,6 +7945,7 @@ private:
                              static_cast<unsigned long long>(state.draw_count),
                              state.vertex_shader_address, why);
         };
+        const uint64_t so_t0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;  // socpu: whole-job cost
         if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) {
             skip("off-or-no-fetch-shader");
             return false;
@@ -8167,6 +8168,7 @@ private:
                                          so.draw_address[b], bytes, so.draw_bytes[b]);
         }
         ++so_draws_;
+        if (cpu_landed) so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
         if (swap_trace) {
             std::string t;
             char part[192];
@@ -8333,11 +8335,11 @@ private:
     }
     void so_cpu_report(unsigned long long swap) {
         auto& s = so_cpu_stats_;
-        framelog::print("SO-CPU swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f us_per_job=%.2f gpu_jobs=%llu "
+        framelog::print("SO-CPU swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f us_per_job=%.2f job_total_us=%.0f gpu_jobs=%llu "
                         "refused=%llu partial=%llu kernels_ok=%llu kernels_rejected=%llu\n",
                         swap, so_cpu_mode_, static_cast<unsigned long long>(s.jobs),
                         static_cast<unsigned long long>(s.vertices), s.ns / 1e3,
-                        s.jobs ? s.ns / 1e3 / static_cast<double>(s.jobs) : 0.0,
+                        s.jobs ? s.ns / 1e3 / static_cast<double>(s.jobs) : 0.0, s.total_ns / 1e3,
                         static_cast<unsigned long long>(s.gpu_jobs), static_cast<unsigned long long>(s.refused_jobs),
                         static_cast<unsigned long long>(s.partial_jobs), static_cast<unsigned long long>(s.kernels_ok),
                         static_cast<unsigned long long>(s.kernels_rejected));
@@ -12617,7 +12619,7 @@ private:
     // socpu NWIIU_SO_CPU=1 (CPU result lands) / =2 (verify against the GPU path)
     int so_cpu_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_CPU"))};
     struct SoCpuStats {
-        uint64_t jobs{}, vertices{}, ns{}, gpu_jobs{}, refused_jobs{}, partial_jobs{};
+        uint64_t jobs{}, vertices{}, ns{}, total_ns{}, gpu_jobs{}, refused_jobs{}, partial_jobs{};
         uint64_t kernels_ok{}, kernels_rejected{};  // cumulative
     } so_cpu_stats_;
     struct SoCpuVerify {
