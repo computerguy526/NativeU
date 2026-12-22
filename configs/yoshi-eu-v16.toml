@@ -69,6 +69,12 @@ NWIIU_SPECIAL_STATE = "1"
 # the final buffer collapsed (the whole sheet vanished for 1-2 frames every ~13). 1 = stream-out
 # targets are read live at execute time, in order. runtime/gpu_written.h.
 NWIIU_STREAM_OUT_LIVE = "1"
+# yoshiroll2 2026-12-21: the paper-roll stream-out passes fetch 16 attributes in one VTX clause and
+# 2 more (the 8th blend key) in a second clause; only the first clause was parsed, so the 8th key of
+# each pass never loaded and the frame whose whole weight sat on it collapsed the sheet (one frame
+# every 12). 1 = parse every VTX clause up to RETURN; cache keys change only for multi-clause fetch
+# shaders. runtime/latte_shader.h latte_fetch_clauses_enabled.
+NWIIU_FETCH_CLAUSES = "1"
 # Pacing: the console runs levels at 60 fps and the world map/hub at 30 fps
 # (Digital Foundry); forcing 60 on the hub doubles game speed (Cemu reports).
 # SWAP_PACE paces to the game's own GX2 swap interval on the 59.94 Hz grid
