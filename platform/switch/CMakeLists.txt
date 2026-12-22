@@ -174,6 +174,6 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(${NX_TITLE_NRO}_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(${NX_TITLE_NRO}_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(${NX_TITLE_NRO}_interp PRIVATE nwiiu_sdl_nx)
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTY COMPILE_DEFINITIONS
         "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"" "NWIIU_NX_RPX_NAME=\"${NWIIU_NX_RPX}\"")
 endif()
