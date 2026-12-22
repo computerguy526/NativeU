@@ -38,6 +38,14 @@
 // (DMAE stub), occlusion results (polled, GX2QueryGetOcclusionResult),
 // sync surface requests / readbacks (already wait in live_surface_request).
 // The event-1 callback fires at DrawDone return, as at =1/=2.
+// Timestamps: upstream NativeU (kavsta/main 4fc67197) adds GX2WaitTimeStamp /
+// GX2GetLastSubmittedTimeStamp; its wait goes through the same
+// live_frame_fence(kFenceDrawDone) as GX2DrawDone, so it gets exactly the same
+// semantics at every mode (at =3: retired = the render thread has dequeued
+// everything submitted, guest-visible kinds executed). This is Cemu's model,
+// where GX2DrawDone IS GX2WaitTimeStamp(last submitted) and a timestamp
+// retires when the CP has parsed it. Keep both on the one fence after the
+// rebase (tests: test_timestamp_same_fence).
 //
 // Pure logic: tests/dd_fast_test.cpp.
 

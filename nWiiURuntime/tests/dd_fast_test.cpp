@@ -400,6 +400,29 @@ void test_mode3_no_idle_flush() {
     w.complete_next();  // ring empty -> Idle flush lands the records
     test::require(w.landed_value == 5, "records land at the render thread's own pace");
 }
+// GX2WaitTimeStamp(last submitted) (upstream 4fc67197) fences through the
+// same DrawDone path: at every mode it must leave the ring in the same state as
+// GX2DrawDone for the same history (one fence, one rule).
+void test_timestamp_same_fence() {
+    std::mt19937 rng(4242);
+    for (int mode = 0; mode <= 3; ++mode) {
+        for (int iter = 0; iter < 200; ++iter) {
+            Model a, b;
+            a.mode = b.mode = mode;
+            for (int i = 0; i < 40; ++i) {
+                const int r = static_cast<int>(rng() % 7) - 1;  // -1 plain, else a reason
+                const int q = r >= ddfast::kReasons ? -1 : r;
+                a.queue(q);
+                b.queue(q);
+                if (rng() % 3 == 0) { const auto n = rng() % 3; a.render(n); b.render(n); }
+            }
+            a.draw_done();  // GX2DrawDone
+            b.draw_done();  // GX2WaitTimeStamp(submitted): same live_frame_fence call
+            test::require(a.completed == b.completed && a.taken == b.taken, "timestamp wait == DrawDone");
+            if (mode == 3) test::require(b.taken == b.submitted(), "=3: timestamp retires once dequeued");
+        }
+    }
+}
 }  // namespace
 
 int main() {
@@ -414,6 +437,7 @@ int main() {
     test_mode3_plan();
     test_ring_take();
     test_mode3_no_idle_flush();
+    test_timestamp_same_fence();
     std::puts("dd_fast_test ok");
     return 0;
 }
