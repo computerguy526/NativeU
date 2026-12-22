@@ -8,6 +8,10 @@
 //   NWIIU_NX_FAKE_HID=A:20000:1200:120,PLUS:90000:0:200
 // Buttons: A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LSTICK RSTICK (case-insensitive). Bad entries are skipped
 // and counted in `rejected`.
+// Route segments (FakeHidRoute): ';' starts a new segment "@<file substring>|<presses>". The first segment runs from
+// the first poll; segment k takes over (its clock restarts) the first time the game opens a file whose path contains
+// its substring, after segment k-1 started. Same idea as the pad script's @file: markers, but below SDL.
+//   A:0:1200:120;@WORLDMAP_000|A:3000:1500:150,UP:15000:0:700,RIGHT:17000:0:300,DOWN:18000:0:200,A:19000:1500:150
 #pragma once
 
 #include "nx/hid_map.h"
@@ -92,6 +96,70 @@ struct FakeHid {
             if (phase < p.hold_ms) out |= p.bits;
         }
         return out;
+    }
+};
+
+struct FakeHidRoute {
+    static constexpr int kMaxSeg = 8;
+    FakeHid seg[kMaxSeg]{};
+    char marker[kMaxSeg][64]{};
+    int segs{0}, active{0}, presses{0}, rejected{0};
+    uint64_t t0{0};
+    bool started{false};
+
+    int parse(const char* v) {
+        segs = active = presses = rejected = 0;
+        started = false;
+        if (v == nullptr) return 0;
+        while (*v != '\0' && segs < kMaxSeg) {
+            const char* end = std::strchr(v, ';');
+            if (end == nullptr) end = v + std::strlen(v);
+            const char* body = v;
+            marker[segs][0] = '\0';
+            if (segs > 0) {
+                const char* bar = static_cast<const char*>(std::memchr(v, '|', size_t(end - v)));
+                if (*v != '@' || bar == nullptr || bar - v - 1 <= 0 || bar - v - 1 >= 64) {
+                    ++rejected;
+                    v = *end ? end + 1 : end;
+                    continue;
+                }
+                std::memcpy(marker[segs], v + 1, size_t(bar - v - 1));
+                marker[segs][bar - v - 1] = '\0';
+                body = bar + 1;
+            }
+            char buf[512];
+            const size_t n = size_t(end - body) < sizeof buf - 1 ? size_t(end - body) : sizeof buf - 1;
+            std::memcpy(buf, body, n);
+            buf[n] = '\0';
+            presses += seg[segs].parse(buf);
+            rejected += seg[segs].rejected;
+            ++segs;
+            v = *end ? end + 1 : end;
+        }
+        return presses;
+    }
+
+    // A game file open; true when it starts the next segment.
+    bool on_file(const char* path, uint64_t now_ms) {
+        if (path == nullptr) return false;
+        for (int k = active + 1; k < segs; ++k) {
+            if (std::strstr(path, marker[k]) != nullptr) {
+                active = k;
+                t0 = now_ms;
+                started = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint64_t buttons_at(uint64_t now_ms) {
+        if (segs == 0) return 0;
+        if (!started) {
+            started = true;
+            t0 = now_ms;
+        }
+        return seg[active].buttons_at(now_ms - t0);
     }
 };
 

@@ -30,6 +30,13 @@ inline void on_vpad(uint32_t held, uint32_t trigger) {
     c.vpad_held_or.fetch_or(held, std::memory_order_relaxed);
 }
 
+// nxinput: test hook for the Switch fake HID route (NWIIU_NX_FAKE_HID segments): every game file open.
+using FileEventHook = void (*)(const char* path);
+inline std::atomic<FileEventHook>& file_event_hook() {
+    static std::atomic<FileEventHook> hook{nullptr};
+    return hook;
+}
+
 inline void on_kpad() { counters().kpad_reads.fetch_add(1, std::memory_order_relaxed); }
 
 }  // namespace nwii::runtime::pad_stats
