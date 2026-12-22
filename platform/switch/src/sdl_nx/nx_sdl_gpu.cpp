@@ -3,6 +3,8 @@
 // after devkitPro's deko3d examples (Zlib licence). Functional first (M2):
 //   - every SDL command buffer is its own DkCmdBuf; submit = submit + wait idle (fences are always signalled),
 //     so transient memory (uniform rings, command memory) and deferred releases recycle after each submit;
+//     nxspeed2 NWIIU_NX_ASYNC_SUBMIT=N: up to N submits in flight, a fence each; command buffers, deferred
+//     releases and SDL fences follow the fences (nx/submit_ring.h), the CPU waits only for results it reads;
 //   - full barriers around copy passes and at each render pass start (no hazard tracking yet);
 //   - shaders: SDL_CreateGPUShader gets the SPIR-V the renderer built; the DKSH compiled offline from those
 //     exact bytes (nx_dksh_build --spv) is loaded by the code's FNV-1a hash. A miss dumps the SPIR-V to
@@ -14,6 +16,7 @@
 #include "nx/dk_map.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
+#include "nx/submit_ring.h"
 
 #include <SDL3/SDL.h>
 #include <deko3d.h>
@@ -201,7 +204,9 @@ struct SDL_GPUDevice {
               DK_SHADER_CODE_UNUSABLE_SIZE};
     Alloc image_desc, sampler_desc;
     IndexPool image_ids{kImageDescriptors}, sampler_ids{kSamplerDescriptors};
-    std::vector<std::function<void()>> deferred;  // run once no command buffer is open
+    // nxspeed2: submits in flight (fence per submit) + deferred releases, NWIIU_NX_ASYNC_SUBMIT (nx/submit_ring.h).
+    // Depth 0 = legacy: every submit waits for the queue to go idle.
+    nwii::nx::submit::Ring<SDL_GPUCommandBuffer*> ring;
     int open_cmdbufs{0};
     std::vector<SDL_GPUCommandBuffer*> idle_cmdbufs;
     std::unordered_map<uint64_t, SDL_GPUShader*> shaders;  // by code hash + stage
@@ -233,7 +238,8 @@ struct SDL_GPUBuffer {
 struct SDL_GPUTransferBuffer {
     Alloc mem;
     uint32_t size{};
-    bool referenced{false};
+    bool referenced{false};   // named by a command buffer that is still open (not yet submitted)
+    uint64_t last_serial{0};  // nxspeed2: newest submit that names it (async: may still be in flight)
 };
 
 struct SDL_GPUShader {
@@ -266,7 +272,7 @@ struct SDL_GPUComputePipeline {
 };
 
 struct SDL_GPUFence {
-    bool signalled{true};
+    uint64_t serial{0};  // nxspeed2: the submit it belongs to (signalled once the ring has completed it)
 };
 
 struct SDL_GPUCommandBuffer {
@@ -287,6 +293,7 @@ struct SDL_GPUCommandBuffer {
     } ubo[3][4];  // [vertex, fragment, compute][slot]
     std::vector<SDL_GPUTransferBuffer*> transfers;
     uint32_t draws{0};
+    DkFence fence{};  // nxspeed2: signalled when this submit has executed (async submit)
 };
 
 // Passes are views of their command buffer.
@@ -314,11 +321,25 @@ void cmd_add_mem(void* user, DkCmdBuf cmd, size_t min_size) {
     dkCmdBufAddMemory(cmd, a.block->mem, uint32_t(a.offset), uint32_t(a.size));
 }
 
+// nxspeed2: a finished command buffer goes back to the idle list (its command memory and uniform chunks are reused).
+void retire_cmdbuf(SDL_GPUCommandBuffer* cb) {
+    dkCmdBufClear(cb->cmd);
+    cb->device->idle_cmdbufs.push_back(cb);
+}
+bool cmdbuf_signalled(SDL_GPUCommandBuffer* cb) { return dkFenceWait(&cb->fence, 0) == DkResult_Success; }
+void cmdbuf_wait(SDL_GPUCommandBuffer* cb) { dkFenceWait(&cb->fence, -1); }
+
+// Deferred releases run once every submit that can name the object has completed (submit_ring.h seal/run_ready).
 void run_deferred(SDL_GPUDevice* d) {
-    if (d->open_cmdbufs != 0) return;
-    auto list = std::move(d->deferred);
-    d->deferred.clear();
-    for (auto& f : list) f();
+    if (d->open_cmdbufs == 0) d->ring.seal();
+    if (d->ring.async() && d->ring.in_flight() != 0) d->ring.poll(cmdbuf_signalled, retire_cmdbuf);
+    d->ring.run_ready();
+}
+
+void wait_serial(SDL_GPUDevice* d, uint64_t serial) {
+    if (d->ring.done(serial)) return;
+    d->ring.wait_for(serial, cmdbuf_wait, retire_cmdbuf);
+    run_deferred(d);
 }
 
 void write_image_descriptor(SDL_GPUDevice* d, SDL_GPUTexture* t) {
@@ -440,6 +461,8 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
         d->host.allocate(d->dev, kSamplerDescriptors * sizeof(DkSamplerDescriptor), DK_SAMPLER_DESCRIPTOR_ALIGNMENT);
     std::memset(d->image_desc.cpu(), 0, d->image_desc.size);
     std::memset(d->sampler_desc.cpu(), 0, d->sampler_desc.size);
+    d->ring.set_depth(nwii::nx::submit::depth_from_env(std::getenv("NWIIU_NX_ASYNC_SUBMIT"), 0));
+    nwii::nx::log("nxspeed2: async submit depth=%u (NWIIU_NX_ASYNC_SUBMIT, 0 = wait idle per submit)", d->ring.depth());
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
     d->dksh_dir = dir && dir[0] ? dir : "/switch/nxport-yoshi/dksh";
     mkdir("sdmc:/nxport/spv", 0777);
@@ -452,6 +475,7 @@ void SDL_DestroyGPUDevice(SDL_GPUDevice* device) {
     NX_LOCK;
     if (!device) return;
     dkQueueWaitIdle(device->queue);
+    device->ring.all_idle(retire_cmdbuf);
     run_deferred(device);
     // Process exit follows; the memblocks go with the process.
 }
@@ -480,6 +504,8 @@ bool SDL_GPUTextureSupportsFormat(SDL_GPUDevice*, SDL_GPUTextureFormat format, S
 bool SDL_WaitForGPUIdle(SDL_GPUDevice* device) {
     NX_LOCK;
     dkQueueWaitIdle(device->queue);
+    ++device->stats.idle_waits;
+    device->ring.all_idle(retire_cmdbuf);
     run_deferred(device);
     return true;
 }
@@ -537,7 +563,7 @@ void SDL_ReleaseGPUTexture(SDL_GPUDevice* d, SDL_GPUTexture* t) {
     NX_LOCK;
     if (!t) return;
     --d->stats.textures;
-    d->deferred.push_back([d, t] { release_texture_now(d, t); });
+    d->ring.defer([d, t] { release_texture_now(d, t); });
     run_deferred(d);
 }
 
@@ -560,7 +586,7 @@ SDL_GPUSampler* SDL_CreateGPUSampler(SDL_GPUDevice* d, const SDL_GPUSamplerCreat
 void SDL_ReleaseGPUSampler(SDL_GPUDevice* d, SDL_GPUSampler* s) {
     NX_LOCK;
     if (!s) return;
-    d->deferred.push_back([d, s] {
+    d->ring.defer([d, s] {
         d->sampler_ids.release(s->desc);
         delete s;
     });
@@ -583,7 +609,7 @@ SDL_GPUBuffer* SDL_CreateGPUBuffer(SDL_GPUDevice* d, const SDL_GPUBufferCreateIn
 void SDL_ReleaseGPUBuffer(SDL_GPUDevice* d, SDL_GPUBuffer* b) {
     NX_LOCK;
     if (!b) return;
-    d->deferred.push_back([d, b] {
+    d->ring.defer([d, b] {
         d->buffers.release(b->mem);
         delete b;
     });
@@ -606,7 +632,7 @@ SDL_GPUTransferBuffer* SDL_CreateGPUTransferBuffer(SDL_GPUDevice* d, const SDL_G
 void SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t) {
     NX_LOCK;
     if (!t) return;
-    d->deferred.push_back([d, t] {
+    d->ring.defer([d, t] {
         d->host.release(t->mem);
         delete t;
     });
@@ -615,16 +641,22 @@ void SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t) {
 
 void* SDL_MapGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t, bool cycle) {
     NX_LOCK;
-    if (cycle && t->referenced) {
+    const bool pending = !d->ring.done(t->last_serial);  // async: a submit in flight still uses the bytes
+    if (cycle && (t->referenced || pending)) {
         // Recorded copies still read the old bytes: give the buffer fresh memory (SDL cycling).
         Alloc old = t->mem;
-        d->deferred.push_back([d, old] { d->host.release(old); });
+        d->ring.defer([d, old] { d->host.release(old); });
         t->mem = d->host.allocate(d->dev, std::max<uint32_t>(t->size, 4), 256);
         t->referenced = false;
+        t->last_serial = 0;
         if (!t->mem) {
             set_error("nx: out of transfer memory (cycle)");
             return nullptr;
         }
+    } else if (pending) {
+        // nxspeed2: the CPU needs these bytes (download) or overwrites them (upload): wait for that submit only.
+        ++d->stats.map_waits;
+        wait_serial(d, t->last_serial);
     }
     return t->mem.cpu();
 }
@@ -826,7 +858,7 @@ SDL_GPUGraphicsPipeline* SDL_CreateGPUGraphicsPipeline(SDL_GPUDevice* d, const S
 void SDL_ReleaseGPUGraphicsPipeline(SDL_GPUDevice* d, SDL_GPUGraphicsPipeline* p) {
     NX_LOCK;
     if (!p) return;
-    d->deferred.push_back([p] {
+    d->ring.defer([p] {
         --p->vs->refs;
         --p->fs->refs;
         delete p;
@@ -858,6 +890,10 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     if (!d->idle_cmdbufs.empty()) {
         cb = d->idle_cmdbufs.back();
         d->idle_cmdbufs.pop_back();
+    } else if (d->ring.async() && d->ring.in_flight() != 0 &&
+               d->ring.poll(cmdbuf_signalled, retire_cmdbuf) != 0) {  // nxspeed2: recycle a finished one first
+        cb = d->idle_cmdbufs.back();
+        d->idle_cmdbufs.pop_back();
     } else {
         cb = new SDL_GPUCommandBuffer;
         cb->device = d;
@@ -884,19 +920,32 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     return cb;
 }
 
-static bool finish(SDL_GPUCommandBuffer* cb) {
+// Returns the submit's serial (SDL fences wait for it).
+static uint64_t finish(SDL_GPUCommandBuffer* cb) {
     SDL_GPUDevice* d = cb->device;
     const DkCmdList list = dkCmdBufFinishList(cb->cmd);
     dkQueueSubmitCommands(d->queue, list);
+    const bool async = d->ring.async();
+    if (async) dkQueueSignalFence(d->queue, &cb->fence, true);  // flush: the CPU may read results after the fence
     dkQueueFlush(d->queue);
-    dkQueueWaitIdle(d->queue);
-    const bool error = dkQueueIsInErrorState(d->queue);
-    dkCmdBufClear(cb->cmd);
-    for (auto* t : cb->transfers) t->referenced = false;
+    const uint64_t serial = d->ring.push(cb);
+    for (auto* t : cb->transfers) {
+        t->referenced = false;
+        t->last_serial = serial;
+    }
     d->stats.draws += cb->draws;
     ++d->stats.submits;
     --d->open_cmdbufs;
-    d->idle_cmdbufs.push_back(cb);
+    if (!async) {
+        dkQueueWaitIdle(d->queue);
+        ++d->stats.idle_waits;
+        d->ring.all_idle(retire_cmdbuf);
+    } else {
+        d->ring.throttle(cmdbuf_wait, retire_cmdbuf);  // at most NWIIU_NX_ASYNC_SUBMIT in flight
+    }
+    d->stats.fence_waits = d->ring.blocking_waits();
+    d->stats.inflight_max = d->ring.max_in_flight();
+    const bool error = dkQueueIsInErrorState(d->queue);
     run_deferred(d);
     if (error) {
         static bool logged = false;
@@ -905,31 +954,52 @@ static bool finish(SDL_GPUCommandBuffer* cb) {
         logged = true;
         ++d->stats.queue_errors;
     }
-    return true;
+    return serial;
 }
 
 bool SDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer* cb) {
     NX_LOCK;
-    return finish(cb);
+    finish(cb);
+    return true;
 }
 
 SDL_GPUFence* SDL_SubmitGPUCommandBufferAndAcquireFence(SDL_GPUCommandBuffer* cb) {
     NX_LOCK;
-    finish(cb);
-    return new SDL_GPUFence;
+    auto* f = new SDL_GPUFence;
+    f->serial = finish(cb);
+    return f;
 }
 
 bool SDL_CancelGPUCommandBuffer(SDL_GPUCommandBuffer* cb) {
     NX_LOCK;
     dkCmdBufClear(cb->cmd);
+    for (auto* t : cb->transfers) t->referenced = false;
     --cb->device->open_cmdbufs;
     cb->device->idle_cmdbufs.push_back(cb);
     run_deferred(cb->device);
     return true;
 }
 
-bool SDL_QueryGPUFence(SDL_GPUDevice*, SDL_GPUFence* f) { return f ? f->signalled : true; }
-bool SDL_WaitForGPUFences(SDL_GPUDevice*, bool, SDL_GPUFence* const*, Uint32) { return true; }
+bool SDL_QueryGPUFence(SDL_GPUDevice* d, SDL_GPUFence* f) {
+    NX_LOCK;
+    if (!f || d->ring.done(f->serial)) return true;
+    run_deferred(d);  // polls the in-flight fences
+    return d->ring.done(f->serial);
+}
+bool SDL_WaitForGPUFences(SDL_GPUDevice* d, bool wait_all, SDL_GPUFence* const* fences, Uint32 n) {
+    NX_LOCK;
+    uint64_t target = 0;
+    for (Uint32 i = 0; i < n; ++i) {
+        if (!fences[i]) continue;
+        const uint64_t s = fences[i]->serial;
+        target = (wait_all || target == 0) ? std::max(target, s) : std::min(target, s);
+    }
+    if (target != 0 && !d->ring.done(target)) {
+        ++d->stats.sdl_fence_waits;
+        wait_serial(d, target);
+    }
+    return true;
+}
 void SDL_ReleaseGPUFence(SDL_GPUDevice*, SDL_GPUFence* f) { delete f; }
 
 void SDL_PushGPUVertexUniformData(SDL_GPUCommandBuffer* cb, Uint32 slot, const void* data, Uint32 length) {
