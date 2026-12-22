@@ -2874,8 +2874,14 @@ private:
                                              desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
-                last_sample_src_ = TexSource::static_upload;
-                return found->second;
+                if (!layered_upload_stale(value)) {
+                    last_sample_src_ = TexSource::static_upload;
+                    return found->second;
+                }
+                gpu_->release(found->second);  // rewritten in place: upload again
+                gpu_cube_textures_.erase(found);
+            } else {
+                layered_upload_stale(value);  // record the first signature
             }
             const uint32_t slice = value.image_size / layers;
             std::vector<uint8_t> all;
@@ -2949,8 +2955,14 @@ private:
                                              desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
-                last_sample_src_ = TexSource::static_upload;
-                return found->second;
+                if (!layered_upload_stale(value)) {
+                    last_sample_src_ = TexSource::static_upload;
+                    return found->second;
+                }
+                gpu_->release(found->second);  // rewritten in place: upload again
+                gpu_cube_textures_.erase(found);
+            } else {
+                layered_upload_stale(value);  // record the first signature
             }
             auto slices = gx2_array_slices(value.image, value.image_size,
                                            desc_read32(descriptor + 0x0C),
@@ -3153,6 +3165,27 @@ private:
                          guest_mips, created.levels);
         }
         return created;
+    }
+
+    // textfix2: cube maps and 2D arrays (NWIIU_CUBE / NWIIU_TEX_ARRAY) are
+    // uploaded once and were cached by key with no content check, so an image
+    // the guest rewrites in place (a font sheet reused for the next banner:
+    // Yoshi "TIME'S UP!" sampled the previous text's glyphs) kept the first
+    // upload. Same once-per-swap sampled signature as 2D textures
+    // (refresh_gpu_texture); NWIIU_TEX_REVALIDATE=0 or
+    // NWIIU_TEX_LAYERED_REVALIDATE=0 restores the old behaviour.
+    bool layered_upload_stale(const Surface& value) {
+        static const bool layered_on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_LAYERED_REVALIDATE");
+            return v == nullptr || std::string_view(v) != "0";
+        }();
+        const auto key = texture_key(value);
+        if (snapshot_async()) {
+            return texture_revalidate_ && layered_on && current_async_ != nullptr &&
+                   current_async_->refresh.count(key) != 0;
+        }
+        return texture_upload_stale(texture_revalidate_ && layered_on, gpu_layered_sigs_[key],
+                                    swap_count_, [&] { return content_signature(mem_, value); });
     }
 
     // Content signature of a guest-memory image (bounded read, one span).
@@ -10681,6 +10714,7 @@ private:
         bool recheck_all = false) {
         if (!snapshot_async()) {
             invalidate_signatures(gpu_texture_sigs_, ranges, recheck_all);
+            invalidate_signatures(gpu_layered_sigs_, ranges, recheck_all);
         }
         if (ranges.empty()) {
             return;
@@ -13334,6 +13368,8 @@ private:
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    // textfix2: content signatures of the layered (cube / 2D array) uploads
+    std::map<TextureKey, TextureSignatureState> gpu_layered_sigs_;
     std::unique_ptr<TextureSampleMemo> live_tex_memo_{
         tex_sig_fast_sample() && prep_gate("NWIIU_TEX_LIVE_MEMO")
             ? std::make_unique<TextureSampleMemo>() : nullptr};

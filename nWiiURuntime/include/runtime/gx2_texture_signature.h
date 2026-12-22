@@ -254,4 +254,15 @@ TextureValidation validate_texture_signature(TextureSignatureState& state,
     return same ? TextureValidation::unchanged : TextureValidation::changed;
 }
 
+// textfix2: is a cached upload stale? Off (revalidate false) = never; else
+// the once-per-swap gate above, stale only when the content changed since
+// the recorded signature (the first check records it).
+template <typename Compute>
+bool texture_upload_stale(bool revalidate, TextureSignatureState& state,
+                          uint64_t swap, Compute&& compute) {
+    if (!revalidate) return false;
+    return validate_texture_signature(state, swap, compute) ==
+           TextureValidation::changed;
+}
+
 }  // namespace nwii::runtime
