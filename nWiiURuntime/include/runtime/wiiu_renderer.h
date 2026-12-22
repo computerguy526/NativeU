@@ -8140,6 +8140,7 @@ private:
             return true;
         }
         if (!cpu_landed) {
+            const uint64_t rt0 = cpprof::now_ns();
             try {
                 cpprof::EventScope cp_so(cpprof::EvSo);
                 cpprof::count(cpprof::SoWaits);
@@ -8153,6 +8154,7 @@ private:
                 skip("run-failed");
                 return false;
             }
+            so_spike_ns_ += cpprof::now_ns() - rt0;
             if (cpu_kernel && so_cpu_mode_ == 2)
                 so_cpu_verify(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
         }
@@ -8294,6 +8296,7 @@ private:
         ++so_cpu_stats_.jobs;
         so_cpu_stats_.vertices += vertices;
         so_cpu_stats_.ns += cpprof::now_ns() - t0;
+        so_spike_ns_ += cpprof::now_ns() - t0;
         return true;
     }
     // NWIIU_SO_CPU=2: the GPU result landed; compare the CPU result on the
@@ -8434,6 +8437,7 @@ private:
         ++so_stats_.flushes;
         ++so_stats_.reasons[why];
         so_stats_.wait_ns += cpprof::now_ns() - t0;
+        so_spike_ns_ += cpprof::now_ns() - t0;
         so_batch_.clear();
         so_pending_min_.store(0, std::memory_order_seq_cst);  // sogpu: records are in guest memory
         so_gpu_draw_ = false;
@@ -10025,7 +10029,7 @@ private:
         c.pace_ns = framespike::g_pace_sleep_ns.load(std::memory_order_relaxed);
         c.idle_ns = framespike::g_idle_sleep_ns.load(std::memory_order_relaxed);
         c.swap_ns = last_swap_ns_;
-        c.so_wait_ns = so_stats_.wait_ns;  // yoshislow: same (render) thread as so_flush
+        c.so_wait_ns = so_spike_ns_;  // yoshislow + socpu: monotonic SO ns (batch flush waits, unbatched round trips, CPU jobs)
         const std::string line = spike_log_.step(swap_count_, ms, c);
         if (!line.empty()) framelog::print("%s\n", line.c_str());
     }
@@ -12632,6 +12636,7 @@ private:
         uint32_t max_ulp{}, first_vertex{}, first_offset{}, gpu{}, cpu{};
     };
     std::map<uint64_t, SoCpuVerify> so_cpu_verify_;
+    uint64_t so_spike_ns_{};  // monotonic stream-out ns on the render thread (SPIKE so=)
     std::set<std::string> so_notes_;
     uint64_t so_draws_{};
     uint32_t so_traced_{};
