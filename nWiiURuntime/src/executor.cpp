@@ -7,6 +7,7 @@
 #include "runtime/gx2_lean.h"
 #include "runtime/frame_cost.h"
 #include "runtime/host_pc_sample.h"
+#include "runtime/spike_sample.h"
 #include "runtime/hle_time_profile.h"
 #include "runtime/lean_import.h"
 #include "runtime/patch_bypass.h"
@@ -1499,6 +1500,15 @@ ExecutionSlice Executor::run_slice(
             if (on) hostpc::current_guest_thread().store(0, std::memory_order_relaxed);
         }
     } host_pc_thread{active_thread};
+    struct SpikeSampleThread {  // lock60b NWIIU_SPIKE_SAMPLE: the guest thread this host thread runs
+        bool on;
+        SpikeSampleThread(uint32_t thread, const CPUContext& c) : on(spikesample::configured()) {
+            if (on) spikesample::on_slice(thread, &c.pc, &c.lr);
+        }
+        ~SpikeSampleThread() {
+            if (on) spikesample::on_slice(0);
+        }
+    } spike_sample_thread{active_thread, cpu};
     // wwhd2 NWIIU_EXEC_PROFILE: per-PC dispatch counts (runtime/exec_profile.h).
     static execprofile::ExecProfile* const exec_profile = execprofile::global();
     // cschain F1: per-slice, so a test can flip the mode between slices.

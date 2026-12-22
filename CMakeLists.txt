@@ -31,6 +31,8 @@ if(Python3_Interpreter_FOUND)
     if(UNIX AND Python3_VERSION VERSION_GREATER_EQUAL "3.11")
         add_test(NAME frame_timeline_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_frame_timeline.py")
+        add_test(NAME spike_sample_report_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spike_sample_report.py")
         add_test(NAME native_edge_profile_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_edges.py")
         add_test(NAME native_build_test
