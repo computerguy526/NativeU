@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,7 +69,13 @@ struct Program {
     uint32_t write_mask{};           // soBaseB declared
     std::array<uint32_t, 4> record_words{};  // max offset + 1 per buffer
     std::array<uint32_t, 4> written{};       // distinct offsets per buffer
+    // yarn2: input slots the vertex code loads (bit s = slot s; slots past 63
+    // all share bit 63) and the per-job scalars that are a latte_mul0 operand
+    // of vertex code (NWIIU_SO_SPEC classifies these per job).
+    uint64_t live_slots{};
+    std::vector<uint16_t> spec_slots;
     bool ok() const { return error.empty(); }
+    bool slot_live(uint32_t s) const { return (live_slots >> (s < 63 ? s : 63)) & 1u; }
 };
 
 Program compile(std::string_view glsl);
@@ -76,6 +83,11 @@ Program compile(std::string_view glsl);
 struct Job {
     const uint32_t* input{};   // vertices * slots * 4 words, host order (the GPU path's soIn)
     uint32_t slots{};
+    // yarn2 NWIIU_SO_FAST planar input (used when planes != nullptr, input is
+    // then ignored): slot s, vertex v, component c = planes[s][v * plane_words[s] + c];
+    // a null plane or c >= plane_words[s] reads 0 (same as the zero-filled soIn).
+    const uint32_t* const* planes{};
+    const uint32_t* plane_words{};
     const uint32_t* uniforms{};  // the GPU path's VsRegs image (gpu_uniforms)
     size_t uniform_words{};
     uint32_t vertices{};
@@ -90,6 +102,43 @@ struct Job {
 // the program: an input slot or uniform word past the given data, a record
 // offset past the stride, or a write past out_words; why gets the reason.
 bool run(const Program& program, const Job& job, std::string* why = nullptr);
+
+// ---- yarn2 NWIIU_SO_SPEC: value-specialised variants -----------------------
+// Per job, every scalar in Program::spec_slots is classed zero (+-0), one
+// (exactly 1.0f) or other (2 bits each, first 32 slots; the rest count as
+// other). A variant for that class key rewrites only exact identities:
+//   latte_mul0(x, +-0) -> +0 constant (latte_mul0 defines it for inf / NaN too)
+//   latte_mul0(x, 1.0) -> x + 0.0 (same bits for every x)
+//   x + 0.0 -> x when x is an arithmetic result that is never -0 (so already quiet)
+//   operations on constants only fold; operations on per-job scalars only move
+//   to the per-job scalar code. Plain IEEE multiplies are never specialised.
+// Then dead code (and the loads feeding it: live_slots) is removed.
+// NWIIU_SO_SPEC: 0 off, 1 on, 2 verify (generic lands, variant compared).
+inline int parse_spec_mode(const char* v) { return parse_mode(v); }
+
+// The per-job scalar values (constants, uniform loads, scalar code); false if
+// the uniform image is too short (run() would refuse the job).
+bool eval_scalars(const Program& program, const uint32_t* uniforms, size_t uniform_words,
+                  std::vector<uint32_t>& scalars);
+uint64_t spec_key(const Program& program, const uint32_t* scalars);
+// The variant of `program` for one class key (a complete Program; run() takes it).
+Program specialise(const Program& program, uint64_t key);
+
+// Small per-kernel variant cache (cap entries, the generic program beyond).
+class SpecCache {
+public:
+    explicit SpecCache(size_t cap = 16) : cap_(cap) {}
+    // Returns the variant for this key, or &generic when the cache is full.
+    const Program* get(const Program& generic, uint64_t key, bool* built = nullptr);
+    size_t size() const { return variants_.size(); }
+
+private:
+    size_t cap_;
+    std::deque<std::pair<uint64_t, Program>> variants_;  // stable addresses
+};
+
+// Vertex (column) instructions per 64-vertex chunk (stat).
+inline uint32_t vertex_ops(const Program& p) { return static_cast<uint32_t>(p.code.size()); }
 
 // Whether every dword of buffer b's record is written by the program (else the
 // caller keeps the target's old words, like hardware with a component mask).

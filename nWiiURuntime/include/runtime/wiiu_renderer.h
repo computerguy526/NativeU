@@ -7921,6 +7921,7 @@ private:
         std::string error;
         uint64_t key{};
         socpu::Program cpu;  // socpu NWIIU_SO_CPU: accepted when cpu.ok()
+        mutable socpu::SpecCache spec;  // yarn2 NWIIU_SO_SPEC variants of cpu
     };
     static uint64_t so_fnv(const void* data, size_t bytes, uint64_t h) {
         const auto* p = static_cast<const uint8_t*>(data);
@@ -7976,12 +7977,31 @@ private:
         if (state.last_draw.instances > 1) { skip("instanced"); note_stream_out("instanced-draw-unsupported", state); return false; }
         const uint32_t vertices = so.draw_vertices;
         if (vertices == 0) { skip("no-room-or-vertices"); return false; }
-        const auto owned = read_shader_input(state);
-        uint64_t key = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
-        key = so_fnv(owned.fs.data(), owned.fs.size(), key);
-        key = so_fnv(owned.vs_regs.data(), owned.vs_regs.size() * 4, key);
+        // yarn2 NWIIU_SO_FAST: the kernel key from a per-(vs, fs) memo (cheap
+        // fingerprint per draw, full key once per swap, GX2Invalidate shader
+        // mode drops it: the trust of NWIIU_SHADER_MEMO); =2 checks it.
+        const uint64_t ph_key0 = so_fast_mode_ != 0 ? cpprof::now_ns() : 0;
+        std::optional<OwnedShaderInput> owned_in;
+        uint64_t key = 0;
+        const bool key_hit = so_fast_mode_ != 0 && so_fast_key(state, key);
+        if (!key_hit || so_fast_mode_ == 2) {
+            owned_in.emplace(read_shader_input(state));
+            const auto& owned = *owned_in;
+            uint64_t full = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
+            full = so_fnv(owned.fs.data(), owned.fs.size(), full);
+            full = so_fnv(owned.vs_regs.data(), owned.vs_regs.size() * 4, full);
+            if (key_hit && full != key) ++so_yarn_.key_mismatch;
+            key = full;
+            if (so_fast_mode_ != 0 && !key_hit) so_fast_note(state, key);
+        }
+        if (so_fast_mode_ != 0) {
+            ++(key_hit ? so_yarn_.key_hits : so_yarn_.key_misses);
+            so_yarn_.ph_key_ns += cpprof::now_ns() - ph_key0;
+        }
         auto it = so_kernels_.find(key);
         if (it == so_kernels_.end()) {
+            if (!owned_in) owned_in.emplace(read_shader_input(state));
+            const auto& owned = *owned_in;
             StreamOutKernel k;
             k.key = key;
             try {
@@ -8080,6 +8100,47 @@ private:
                 so_flush(sobatch::Read);
             }
         }
+        // yarn2 NWIIU_SO_FAST=1: referenced uniform words only, live input
+        // slots only (one bulk copy per attribute buffer), straight to planes.
+        std::vector<uint32_t> out;
+        bool cpu_landed = false;
+        if (cpu_kernel && so_cpu_mode_ == 1 && so_fast_mode_ != 0) {
+            std::array<uint32_t, 12> fparams{vertices, slots, first, 0};
+            uint32_t fout_dwords = 0;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                fparams[4 + b] = fout_dwords;
+                fparams[8 + b] = so.draw_stride[b] / 4u;
+                fout_dwords += vertices * (so.draw_stride[b] / 4u);
+            }
+            const int r = so_cpu_fast(k, state, slots, first, vertices, fparams, fout_dwords, out);
+            if (r < 0) { skip("uniforms-failed"); note_stream_out("uniforms-failed", state); return false; }
+            if (r > 0 && so_fast_mode_ == 1) {
+                cpu_landed = true;
+                const uint64_t ph_land0 = cpprof::now_ns();
+                for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                    if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + fparams[4 + b]);
+                    image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+                    stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
+                }
+                cpprof::count(cpprof::SoDraws);
+                ++so_draws_;
+                so_yarn_.ph_land_ns += cpprof::now_ns() - ph_land0;
+                so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
+                ++so_yarn_.fast_jobs;
+                if (swap_trace)
+                    std::fprintf(stderr, "STREAM-OUT-T swap=%llu d=%llu vs=%08X key=%016llx verts=%u first=%u fast out_fnv=%016llx\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count), state.vertex_shader_address,
+                                 static_cast<unsigned long long>(key), vertices, first,
+                                 static_cast<unsigned long long>(so_fnv(out.data(), out.size() * 4, 0xcbf29ce484222325ull)));
+                return true;
+            }
+            if (r > 0) so_fast_out_ = std::move(out);  // =2: compared with the legacy result below
+            out.clear();
+        }
+        const uint64_t ph_in0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;
         std::vector<uint8_t> input(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u, 0);
         std::vector<uint8_t> decoded;
         for (uint32_t slot = 0; slot < slots; ++slot) {
@@ -8103,6 +8164,8 @@ private:
                             decoded.data() + size_t{v} * pitch, std::min<uint32_t>(pitch, 16u));
             }
         }
+        if (so_cpu_mode_ != 0) so_yarn_.ph_in_ns += cpprof::now_ns() - ph_in0;
+        const uint64_t ph_uni0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;
         std::vector<uint32_t> uniforms;
         try {
             uniforms = gpu_uniforms(state.uniforms.vertex(), state.vertex_uniform_blocks,
@@ -8112,6 +8175,7 @@ private:
             note_stream_out("uniforms-failed", state);
             return false;
         }
+        if (so_cpu_mode_ != 0) so_yarn_.ph_uni_ns += cpprof::now_ns() - ph_uni0;
         std::array<uint32_t, 12> params{vertices, slots, first, 0};
         uint32_t out_dwords = 0;
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
@@ -8120,10 +8184,9 @@ private:
             params[8 + b] = so.draw_stride[b] / 4u;
             out_dwords += vertices * (so.draw_stride[b] / 4u);
         }
-        std::vector<uint32_t> out;
-        bool cpu_landed = false;
         if (cpu_kernel && so_cpu_mode_ == 1)
             cpu_landed = so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
+        if (cpu_landed && so_fast_mode_ == 2) so_fast_compare(k, out, vertices, params);
         if (!cpu_landed && so_batching() && !(cpu_kernel && so_cpu_mode_ == 2)) {
             // yoshidraw NWIIU_SO_BATCH: queue; the results are written when a
             // reader, a non-draw command or render-thread idle needs them.
@@ -8181,6 +8244,7 @@ private:
                 so_cpu_verify(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
         }
         cpprof::count(cpprof::SoDraws);
+        const uint64_t ph_land0 = cpu_landed ? cpprof::now_ns() : 0;
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
             const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
@@ -8192,6 +8256,7 @@ private:
                                          so.draw_address[b], bytes, so.draw_bytes[b]);
         }
         ++so_draws_;
+        if (cpu_landed) so_yarn_.ph_land_ns += cpprof::now_ns() - ph_land0;
         if (cpu_landed) so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
         if (swap_trace) {
             std::string t;
@@ -8271,10 +8336,6 @@ private:
     bool so_cpu_exec(const StreamOutKernel& k, const Gx2State& state, const std::vector<uint8_t>& input,
                      uint32_t slots, const std::vector<uint32_t>& uniforms, const std::array<uint32_t, 12>& params,
                      uint32_t vertices, uint32_t first, uint32_t out_dwords, std::vector<uint32_t>& out) {
-        cpprof::EventScope cp_so(cpprof::EvSo);
-        const uint64_t t0 = cpprof::now_ns();
-        const auto& so = state.stream_out;
-        out.assign(out_dwords, 0);
         socpu::Job job;
         job.input = reinterpret_cast<const uint32_t*>(input.data());
         job.slots = slots;
@@ -8282,6 +8343,19 @@ private:
         job.uniform_words = uniforms.size();
         job.vertices = vertices;
         job.first = first;
+        const socpu::Program* p = so_spec_mode_ == 1 ? so_spec_pick(k, job) : &k.cpu;
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, out)) return false;
+        if (so_spec_mode_ == 2) so_spec_verify(k, state, job, params, vertices, out_dwords, out);
+        return true;
+    }
+    // Runs program p (k.cpu or a variant of it) for job into out; false = refused.
+    bool so_cpu_land(const socpu::Program& p, const StreamOutKernel& k, const Gx2State& state, socpu::Job job,
+                     const std::array<uint32_t, 12>& params, uint32_t vertices, uint32_t out_dwords,
+                     std::vector<uint32_t>& out) {
+        cpprof::EventScope cp_so(cpprof::EvSo);
+        const uint64_t t0 = cpprof::now_ns();
+        const auto& so = state.stream_out;
+        out.assign(out_dwords, 0);
         for (uint32_t b = 0; b < 4; ++b) {
             job.base[b] = params[4 + b];
             job.stride[b] = params[8 + b];
@@ -8289,7 +8363,7 @@ private:
         job.out = out.data();
         job.out_words = out.size();
         std::string why;
-        if (!socpu::run(k.cpu, job, &why)) {
+        if (!socpu::run(p, job, &why)) {
             ++so_cpu_stats_.refused_jobs;
             if (so_notes_.insert("socpu-refused-" + why).second)
                 std::fprintf(stderr, "SO-CPU refused vs=%08X key=%016llx: %s (GPU path)\n",
@@ -8299,14 +8373,14 @@ private:
         }
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
-            if (socpu::covers(k.cpu, b, params[8 + b])) continue;
+            if (socpu::covers(p, b, params[8 + b])) continue;
             // keep the words the kernel does not export: copy the target in, then overlay
             std::vector<uint32_t> keep(out.begin() + params[4 + b],
                                        out.begin() + params[4 + b] + so.draw_bytes[b] / 4u);
             image_.memory.read_bytes(so.draw_address[b],
                                      std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data() + params[4 + b]),
                                                         so.draw_bytes[b]), 0);
-            for (const auto& st : k.cpu.stores) {
+            for (const auto& st : p.stores) {
                 if (st.buffer != b) continue;
                 for (uint32_t v = 0; v < vertices; ++v) {
                     const size_t w = size_t{v} * params[8 + b] + st.offset;
@@ -8320,6 +8394,217 @@ private:
         so_cpu_stats_.ns += cpprof::now_ns() - t0;
         so_spike_ns_ += cpprof::now_ns() - t0;
         return true;
+    }
+
+    // ---- yarn2 NWIIU_SO_SPEC / NWIIU_SO_FAST (so_cpu.h) ------------------------
+    // The variant of k.cpu for this job's scalar classes (generic past the cache cap).
+    const socpu::Program* so_spec_pick(const StreamOutKernel& k, const socpu::Job& job) {
+        if (k.cpu.spec_slots.empty()) return &k.cpu;
+        if (!socpu::eval_scalars(k.cpu, job.uniforms, job.uniform_words, so_scalars_)) return &k.cpu;
+        bool built = false;
+        const socpu::Program* p = k.spec.get(k.cpu, socpu::spec_key(k.cpu, so_scalars_.data()), &built);
+        ++so_yarn_.spec_jobs;
+        so_yarn_.spec_built += built ? 1 : 0;
+        so_yarn_.spec_generic += p == &k.cpu ? 1 : 0;
+        so_yarn_.ops_generic += k.cpu.code.size();
+        so_yarn_.ops_run += p->code.size();
+        so_yarn_.slots_generic += static_cast<uint64_t>(std::popcount(k.cpu.live_slots));
+        so_yarn_.slots_run += static_cast<uint64_t>(std::popcount(p->live_slots));
+        return p;
+    }
+    // NWIIU_SO_SPEC=2: the generic result landed in out; run the variant and compare.
+    void so_spec_verify(const StreamOutKernel& k, const Gx2State& state, const socpu::Job& job,
+                        const std::array<uint32_t, 12>& params, uint32_t vertices, uint32_t out_dwords,
+                        const std::vector<uint32_t>& out) {
+        const socpu::Program* p = so_spec_pick(k, job);
+        if (p == &k.cpu) return;
+        std::vector<uint32_t> alt;
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, alt)) {
+            ++so_yarn_.verify_refused;
+            return;
+        }
+        // undo the double count of the second run
+        --so_cpu_stats_.jobs;
+        so_cpu_stats_.vertices -= vertices;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size() || w >= alt.size()) break;
+                ++so_yarn_.verify_words;
+                if (out[w] != alt[w]) {
+                    if (so_yarn_.verify_diff++ == 0)
+                        std::fprintf(stderr, "SO-SPEC differ key=%016llx v%u b%u+%u generic=%08X variant=%08X\n",
+                                     static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w], alt[w]);
+                }
+            }
+        }
+    }
+    // SO_FAST=2: the fast result (so_fast_out_) against the legacy CPU result that landed.
+    void so_fast_compare(const StreamOutKernel& k, const std::vector<uint32_t>& out, uint32_t vertices,
+                         const std::array<uint32_t, 12>& params) {
+        if (so_fast_out_.empty()) return;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size() || w >= so_fast_out_.size()) break;
+                ++so_yarn_.fast_words;
+                if (out[w] != so_fast_out_[w] && so_yarn_.fast_diff++ == 0)
+                    std::fprintf(stderr, "SO-FAST differ key=%016llx v%u b%u+%u legacy=%08X fast=%08X\n",
+                                 static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w],
+                                 so_fast_out_[w]);
+            }
+        }
+        so_fast_out_.clear();
+    }
+    // Kernel-key memo per (vs, fs) descriptor: fingerprint equal, same swap
+    // window (NWIIU_SHADER_MEMO_RECHECK, default 1), no GX2Invalidate shader
+    // mode since it was stored.
+    bool so_fast_key(const Gx2State& state, uint64_t& key) {
+        drawprep::drain_invalidates(
+            so_fast_seen_inv_, state.invalidate_seq, state.invalidate_ring,
+            [&](uint32_t mode, uint32_t, uint32_t) { if ((mode & 0x8u) != 0) so_fast_memo_.clear(); },
+            [&](uint32_t) { so_fast_memo_.clear(); },
+            [&](uint32_t mode) { if ((mode & 0x8u) != 0) so_fast_memo_.clear(); });
+        static const size_t recheck = envparse::count_at_least(std::getenv("NWIIU_SHADER_MEMO_RECHECK"), 1, 1);
+        const auto it = so_fast_memo_.find({state.vertex_shader_address, state.fetch_shader_address});
+        if (it == so_fast_memo_.end() || swap_count_ < it->second.swap || swap_count_ - it->second.swap >= recheck)
+            return false;
+        if (drawprep::shader_fingerprint(mem_, state.vertex_shader_address, drawprep::vs_layout) != it->second.fp_vs ||
+            drawprep::shader_fingerprint(mem_, state.fetch_shader_address, drawprep::fs_layout) != it->second.fp_fs)
+            return false;
+        key = it->second.key;
+        return true;
+    }
+    void so_fast_note(const Gx2State& state, uint64_t key) {
+        auto& e = so_fast_memo_[{state.vertex_shader_address, state.fetch_shader_address}];
+        e.fp_vs = drawprep::shader_fingerprint(mem_, state.vertex_shader_address, drawprep::vs_layout);
+        e.fp_fs = drawprep::shader_fingerprint(mem_, state.fetch_shader_address, drawprep::fs_layout);
+        e.swap = swap_count_;
+        e.key = key;
+    }
+    // One CPU job the fast way. 1 = ran (out holds the records), 0 = refused
+    // (caller takes the legacy path), -1 = the uniform read failed (caller skips,
+    // like the legacy path).
+    int so_cpu_fast(const StreamOutKernel& k, const Gx2State& state, uint32_t slots, uint32_t first,
+                    uint32_t vertices, const std::array<uint32_t, 12>& params, uint32_t out_dwords,
+                    std::vector<uint32_t>& out) {
+        // uniforms: only the words the program reads; the image size the legacy
+        // path would build decides refusals exactly as before
+        const uint64_t ph_uni0 = cpprof::now_ns();
+        const auto& refs = k.program.uniform_blocks;
+        const auto& fbs = k.program.fetch_blocks;
+        const uint32_t fv = latte_fetch_block_vectors(fbs.size());
+        const size_t ref_words = refs.empty() ? 4u : refs.size() * 4u;
+        const size_t image_words = 1024u + ref_words + fbs.size() * size_t{fv} * 4u;
+        so_uni_.assign(std::max<uint32_t>(1u, k.cpu.uniform_words), 0u);
+        const auto upload = [this](uint32_t address, std::span<uint32_t> words) {
+            if constexpr (std::endian::native == std::endian::little) {
+                if (const auto* bytes = mem_.captured_span(address, words.size_bytes())) {
+                    std::memcpy(words.data(), bytes, words.size_bytes());
+                    return;
+                }
+            }
+            for (size_t i = 0; i < words.size(); ++i)
+                words[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
+        };
+        try {
+            const auto& regs = state.uniforms.vertex();
+            int64_t loaded_ref = -1;
+            std::array<uint32_t, 4> vec{};
+            for (const auto& u : k.cpu.uniform_loads) {
+                const uint32_t w = u.word;
+                if (w >= image_words) continue;  // run() refuses (uniform words) before reading
+                uint32_t value = 0;
+                if (w < 1024u) {
+                    value = regs[w];
+                } else if (w < 1024u + ref_words) {
+                    const uint32_t r = (w - 1024u) / 4u;
+                    if (!refs.empty()) {
+                        if (loaded_ref != r) {
+                            vec = load_uniform_vector(state.vertex_uniform_blocks, refs[r], upload);
+                            loaded_ref = r;
+                        }
+                        value = vec[(w - 1024u) % 4u];
+                    }
+                } else {
+                    const size_t f = w - 1024u - ref_words;
+                    const size_t j = f / (size_t{fv} * 4u), o = f % (size_t{fv} * 4u);
+                    const uint32_t block = fbs[j];
+                    if (block < state.vertex_uniform_blocks.size() && state.vertex_uniform_blocks[block].valid &&
+                        o < std::min<size_t>(state.vertex_uniform_blocks[block].size / 4u, size_t{fv} * 4u)) {
+                        uint32_t one = 0;
+                        upload(state.vertex_uniform_blocks[block].address + static_cast<uint32_t>(o * 4u),
+                               std::span<uint32_t>(&one, 1));
+                        value = one;
+                    }
+                }
+                so_uni_[w] = value;
+            }
+        } catch (const std::exception&) {
+            return -1;
+        }
+        so_yarn_.ph_uni_ns += cpprof::now_ns() - ph_uni0;
+        socpu::Job job;
+        job.slots = slots;
+        job.uniforms = so_uni_.data();
+        job.uniform_words = image_words;
+        job.vertices = vertices;
+        job.first = first;
+        const socpu::Program* p = so_spec_mode_ == 1 ? so_spec_pick(k, job) : &k.cpu;
+        // inputs: live slots of the program that runs, one bulk copy per buffer range
+        const uint64_t ph_in0 = cpprof::now_ns();
+        so_planes_.resize(slots);
+        so_plane_ptr_.assign(slots, nullptr);
+        so_plane_words_.assign(slots, 0);
+        for (uint32_t slot = 0; slot < slots; ++slot)
+            if (k.inputs[slot].buffer >= state.attribute_buffers.size()) return 0;
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            if (!p->slot_live(slot) || so_plane_ptr_[slot] != nullptr) continue;
+            const auto& in0 = k.inputs[slot];
+            const auto& source = state.attribute_buffers[in0.buffer];
+            if (!source.valid) continue;  // zero, like an unbound input
+            const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+            const uint32_t limit = source.stride == 0 ? first + vertices : std::min(first + vertices, available);
+            // the byte range every live slot of this buffer reads
+            uint64_t lo = ~uint64_t{0}, hi = 0;
+            bool bulk = limit > first;
+            for (uint32_t s2 = slot; s2 < slots && bulk; ++s2) {
+                const auto& in = k.inputs[s2];
+                if (!p->slot_live(s2) || in.buffer != in0.buffer) continue;
+                const uint32_t eb = drawprep::element_bytes(in.data_format);
+                if (eb == 0) { bulk = false; break; }
+                const uint64_t a = uint64_t{source.address} + in.offset + (source.stride == 0 ? 0 : uint64_t{first} * source.stride);
+                const uint64_t z = source.stride == 0 ? a + eb
+                                                      : uint64_t{source.address} + in.offset + uint64_t{limit - 1} * source.stride + eb;
+                lo = std::min(lo, a);
+                hi = std::max(hi, z);
+            }
+            bulk = bulk && hi > lo && drawprep::bulk_read(mem_, lo, hi - lo, so_bulk_);
+            for (uint32_t s2 = slot; s2 < slots; ++s2) {
+                const auto& in = k.inputs[s2];
+                if (!p->slot_live(s2) || in.buffer != in0.buffer) continue;
+                const uint32_t pitch = drawprep::stream_pitch(in.data_format);
+                const drawprep::InputFmt fmt{in.data_format, in.offset, in.endian, in.num_format, in.is_signed,
+                                             vtx_int_on_ && vertex_attr_is_int(true, in.num_format)};
+                auto& plane = so_planes_[s2];
+                plane.assign(size_t{vertices} * (pitch / 4u), 0u);
+                auto* dst = reinterpret_cast<uint8_t*>(plane.data());
+                if (bulk)
+                    drawprep::decode_vertices_impl(drawprep::BulkView{so_bulk_.data(), static_cast<uint32_t>(lo)}, fmt,
+                                                   source.address, source.stride, available, first, vertices, dst);
+                else
+                    drawprep::decode_vertices(mem_, fmt, source.address, source.stride, available, first, vertices, dst);
+                so_plane_ptr_[s2] = plane.data();
+                so_plane_words_[s2] = std::min<uint32_t>(pitch / 4u, 4u);
+            }
+        }
+        so_yarn_.ph_in_ns += cpprof::now_ns() - ph_in0;
+        job.planes = so_plane_ptr_.data();
+        job.plane_words = so_plane_words_.data();
+        // the planes hold only the program's live slots: a variant must not read others
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, out)) return 0;
+        if (so_spec_mode_ == 2) so_spec_verify(k, state, job, params, vertices, out_dwords, out);
+        return 1;
     }
     // NWIIU_SO_CPU=2: the GPU result landed; compare the CPU result on the
     // words the kernel writes, per kernel key (SO-CPU-VERIFY lines).
@@ -8377,6 +8662,23 @@ private:
                             v.first_offset >> 16, v.first_offset & 0xFFFFu, v.gpu, v.cpu);
         }
         so_cpu_verify_.clear();
+        if (so_fast_mode_ != 0 || so_spec_mode_ != 0 || so_cpu_mode_ != 0) {
+            const auto& y = so_yarn_;
+            framelog::print("SO-YARN swap=%llu fast=%d spec=%d ph_key_us=%.0f ph_in_us=%.0f ph_uni_us=%.0f ph_land_us=%.0f "
+                            "key_hits=%llu key_misses=%llu key_mismatch=%llu fast_jobs=%llu fast_words=%llu fast_diff=%llu "
+                            "spec_jobs=%llu built=%llu generic=%llu ops=%llu/%llu slots=%llu/%llu verify_words=%llu "
+                            "verify_diff=%llu verify_refused=%llu\n",
+                            swap, so_fast_mode_, so_spec_mode_, y.ph_key_ns / 1e3, y.ph_in_ns / 1e3, y.ph_uni_ns / 1e3,
+                            y.ph_land_ns / 1e3, (unsigned long long)y.key_hits, (unsigned long long)y.key_misses,
+                            (unsigned long long)y.key_mismatch, (unsigned long long)y.fast_jobs,
+                            (unsigned long long)y.fast_words, (unsigned long long)y.fast_diff,
+                            (unsigned long long)y.spec_jobs, (unsigned long long)y.spec_built,
+                            (unsigned long long)y.spec_generic, (unsigned long long)y.ops_run,
+                            (unsigned long long)y.ops_generic, (unsigned long long)y.slots_run,
+                            (unsigned long long)y.slots_generic, (unsigned long long)y.verify_words,
+                            (unsigned long long)y.verify_diff, (unsigned long long)y.verify_refused);
+            so_yarn_ = {};
+        }
         const uint64_t ok = s.kernels_ok, rejected = s.kernels_rejected;
         s = {};
         s.kernels_ok = ok;
@@ -12665,6 +12967,22 @@ private:
         uint32_t max_ulp{}, first_vertex{}, first_offset{}, gpu{}, cpu{};
     };
     std::map<uint64_t, SoCpuVerify> so_cpu_verify_;
+    // yarn2 NWIIU_SO_FAST (=1 on, =2 verify against the legacy CPU job) + NWIIU_SO_SPEC (=1 on, =2 verify)
+    int so_fast_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_FAST"))};
+    int so_spec_mode_{socpu::parse_spec_mode(std::getenv("NWIIU_SO_SPEC"))};
+    struct SoFastEntry { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
+    std::map<std::pair<uint32_t, uint32_t>, SoFastEntry> so_fast_memo_;
+    uint64_t so_fast_seen_inv_{};
+    struct SoYarnStats {
+        uint64_t key_hits{}, key_misses{}, key_mismatch{}, fast_jobs{}, fast_words{}, fast_diff{};
+        uint64_t ph_key_ns{}, ph_in_ns{}, ph_uni_ns{}, ph_land_ns{};
+        uint64_t spec_jobs{}, spec_built{}, spec_generic{}, ops_generic{}, ops_run{}, slots_generic{}, slots_run{};
+        uint64_t verify_words{}, verify_diff{}, verify_refused{};
+    } so_yarn_;
+    std::vector<std::vector<uint32_t>> so_planes_;
+    std::vector<const uint32_t*> so_plane_ptr_;
+    std::vector<uint32_t> so_plane_words_, so_uni_, so_scalars_, so_fast_out_;
+    std::vector<uint8_t> so_bulk_;
     uint64_t so_spike_ns_{};  // monotonic stream-out ns on the render thread (SPIKE so=)
     std::set<std::string> so_notes_;
     uint64_t so_draws_{};

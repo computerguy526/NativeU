@@ -126,6 +126,78 @@ struct Cursor {
     }
 };
 
+// Virtual-column code (SSA: every dst id written once) -> Program::code:
+// dead-code removal backwards from the stores, physical columns by liveness
+// (an operand dying at an instruction may share with its dst: elementwise),
+// store sources remapped, live input slots and spec slots recorded.
+// `scalar_const[i]`: scalar slot i is a compile-time constant.
+void lower(Program& prog, const std::vector<Instr>& vcode, uint32_t vcols, std::vector<Store> stores,
+           const std::vector<bool>& scalar_const) {
+    const size_t n = vcode.size();
+    std::vector<int64_t> last(vcols, -1);
+    const int64_t end = static_cast<int64_t>(n);
+    for (const auto& st : stores)
+        if (!st.src.scalar) last[st.src.index] = end;
+    // backward: keep an instruction only when its value is used later
+    std::vector<bool> keep(n, false);
+    for (size_t i = n; i-- > 0;) {
+        const auto& ins = vcode[i];
+        if (last[ins.dst] < 0) continue;
+        keep[i] = true;
+        const bool loadlike = ins.op == Op::Load || ins.op == Op::Vid;
+        for (const Operand* o : {&ins.a, &ins.b, &ins.c}) {
+            if (loadlike || o->scalar) continue;
+            if (last[o->index] < static_cast<int64_t>(i)) last[o->index] = static_cast<int64_t>(i);
+        }
+    }
+    // forward: assign physical columns; an operand dying here may share with dst (elementwise)
+    std::vector<uint16_t> phys(vcols, 0);
+    std::vector<uint16_t> free_cols;
+    uint32_t columns = 0;
+    prog.code.clear();
+    prog.live_slots = 0;
+    prog.spec_slots.clear();
+    for (size_t i = 0; i < n; ++i) {
+        if (!keep[i]) continue;
+        Instr ins = vcode[i];
+        const bool loadlike = ins.op == Op::Load || ins.op == Op::Vid;
+        if (ins.op == Op::Load) prog.live_slots |= uint64_t{1} << (ins.a.index < 63 ? ins.a.index : 63);
+        if (ins.op == Op::Mul0) {
+            for (const Operand* o : {&ins.a, &ins.b}) {
+                if (!o->scalar || (o->index < scalar_const.size() && scalar_const[o->index])) continue;
+                if (std::find(prog.spec_slots.begin(), prog.spec_slots.end(), o->index) == prog.spec_slots.end())
+                    prog.spec_slots.push_back(o->index);
+            }
+        }
+        uint16_t dying[3]{};
+        int ndying = 0;
+        for (Operand* o : {&ins.a, &ins.b, &ins.c}) {
+            if (loadlike || o->scalar) continue;
+            const uint32_t id = o->index;
+            o->index = phys[id];
+            bool seen = false;
+            for (int k = 0; k < ndying; ++k) seen = seen || dying[k] == phys[id];
+            if (last[id] == static_cast<int64_t>(i) && !seen) dying[ndying++] = phys[id];
+        }
+        for (int k = 0; k < ndying; ++k) free_cols.push_back(dying[k]);
+        uint16_t col;
+        if (!free_cols.empty()) {
+            col = free_cols.back();
+            free_cols.pop_back();
+        } else {
+            col = static_cast<uint16_t>(columns++);
+        }
+        phys[ins.dst] = col;
+        ins.dst = col;
+        prog.code.push_back(ins);
+    }
+    for (auto& st : stores)
+        if (!st.src.scalar) st.src.index = phys[st.src.index];
+    prog.stores = std::move(stores);
+    prog.columns = columns;
+    prog.values = vcols;
+}
+
 class Compiler {
 public:
     Program run(std::string_view glsl);
@@ -506,68 +578,17 @@ bool Compiler::statement(std::string_view line) {
 
 // Dead-code removal, liveness, physical column assignment, store list.
 void Compiler::finish() {
-    const size_t n = vcode_.size();
-    std::vector<int64_t> last(vcols_, -1);
-    std::vector<int64_t> def(vcols_, -1);
-    for (size_t i = 0; i < n; ++i) def[vcode_[i].dst] = static_cast<int64_t>(i);
-    const int64_t end = static_cast<int64_t>(n);
+    std::vector<Store> vstores;
     for (const auto& [key, v] : stores_) {
-        if (!v.scalar) last[v.id] = end;
         Store s;
         s.buffer = static_cast<uint8_t>(key.first);
         s.offset = static_cast<uint16_t>(key.second);
         s.src = {static_cast<uint16_t>(v.id), v.scalar};
-        prog_.stores.push_back(s);
+        vstores.push_back(s);
         prog_.record_words[key.first] = std::max(prog_.record_words[key.first], key.second + 1);
         ++prog_.written[key.first];
     }
-    // backward: keep an instruction only when its value is used later
-    std::vector<bool> keep(n, false);
-    for (size_t i = n; i-- > 0;) {
-        const auto& ins = vcode_[i];
-        if (last[ins.dst] < 0) continue;
-        keep[i] = true;
-        const bool loadlike = ins.op == Op::Load || ins.op == Op::Vid;
-        for (const Operand* o : {&ins.a, &ins.b, &ins.c}) {
-            if (loadlike || o->scalar) continue;
-            if (last[o->index] < static_cast<int64_t>(i)) last[o->index] = static_cast<int64_t>(i);
-        }
-    }
-    // forward: assign physical columns; an operand dying here may share with dst (elementwise)
-    std::vector<uint16_t> phys(vcols_, 0);
-    std::vector<uint16_t> free_cols;
-    uint32_t columns = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if (!keep[i]) continue;
-        Instr ins = vcode_[i];
-        const bool loadlike = ins.op == Op::Load || ins.op == Op::Vid;
-        uint16_t dying[3]{};
-        int ndying = 0;
-        for (Operand* o : {&ins.a, &ins.b, &ins.c}) {
-            if (loadlike || o->scalar) continue;
-            const uint32_t id = o->index;
-            o->index = phys[id];
-            bool seen = false;
-            for (int k = 0; k < ndying; ++k) seen = seen || dying[k] == phys[id];
-            if (last[id] == static_cast<int64_t>(i) && !seen) dying[ndying++] = phys[id];
-        }
-        for (int k = 0; k < ndying; ++k) free_cols.push_back(dying[k]);
-        uint16_t col;
-        if (!free_cols.empty()) {
-            col = free_cols.back();
-            free_cols.pop_back();
-        } else {
-            col = static_cast<uint16_t>(columns++);
-        }
-        phys[ins.dst] = col;
-        ins.dst = col;
-        prog_.code.push_back(ins);
-    }
-    for (auto& s : prog_.stores)
-        if (!s.src.scalar) s.src.index = phys[s.src.index];
-    prog_.columns = columns;
-    prog_.values = vcols_;
-    (void)def;
+    lower(prog_, vcode_, vcols_, vstores, scalar_const_);
 }
 
 Program Compiler::run(std::string_view glsl) {
@@ -703,7 +724,8 @@ bool run(const Program& p, const Job& job, std::string* why) {
         return false;
     };
     if (!p.ok()) return reject("no program");
-    if (p.input_slots > job.slots || (p.input_slots != 0 && job.input == nullptr)) return reject("input slots");
+    if (p.input_slots > job.slots || (p.input_slots != 0 && job.input == nullptr && job.planes == nullptr))
+        return reject("input slots");
     if (p.uniform_words > job.uniform_words) return reject("uniform words");
     for (const auto& s : p.stores) {
         const uint32_t b = s.buffer;
@@ -728,6 +750,17 @@ bool run(const Program& p, const Job& job, std::string* why) {
             uint32_t* d = c + size_t{ins.dst} * kChunk;
             switch (ins.op) {
             case Op::Load: {
+                if (job.planes != nullptr) {  // yarn2 SO_FAST planar input
+                    const uint32_t* plane = job.planes[ins.a.index];
+                    const uint32_t pw = job.plane_words[ins.a.index];
+                    if (plane == nullptr || ins.b.index >= pw) {
+                        std::memset(d, 0, n * 4u);
+                    } else {
+                        const uint32_t* src = plane + size_t{v0} * pw + ins.b.index;
+                        for (uint32_t i = 0; i < n; ++i) d[i] = src[size_t{i} * pw];
+                    }
+                    break;
+                }
                 const uint32_t* src = job.input + size_t{v0} * row + size_t{ins.a.index} * 4u + ins.b.index;
                 for (uint32_t i = 0; i < n; ++i) d[i] = src[size_t{i} * row];
                 break;
@@ -764,6 +797,165 @@ bool run(const Program& p, const Job& job, std::string* why) {
         }
     }
     return true;
+}
+
+// ---- yarn2 NWIIU_SO_SPEC -------------------------------------------------------
+
+bool eval_scalars(const Program& p, const uint32_t* uniforms, size_t uniform_words, std::vector<uint32_t>& s) {
+    if (p.uniform_words > uniform_words) return false;
+    s.assign(p.scalar_init.begin(), p.scalar_init.end());
+    for (const auto& u : p.uniform_loads) s[u.scalar] = uniforms[u.word];
+    for (const auto& ins : p.scalar_code) s[ins.dst] = eval(ins.op, s[ins.a.index], s[ins.b.index], s[ins.c.index]);
+    return true;
+}
+
+uint64_t spec_key(const Program& p, const uint32_t* s) {
+    uint64_t k = 0;
+    for (size_t i = 0; i < p.spec_slots.size() && i < 32; ++i) {
+        const uint32_t v = s[p.spec_slots[i]];
+        const uint64_t c = (v & 0x7FFFFFFFu) == 0 ? 1u : v == 0x3F800000u ? 2u : 0u;
+        k |= c << (2 * i);
+    }
+    return k;
+}
+
+namespace {
+constexpr uint8_t kQuiet = 1;    // never a signalling NaN (an arithmetic result)
+constexpr uint8_t kNotNeg0 = 2;  // never the bits of -0
+uint8_t const_flags(uint32_t bits) {
+    const bool snan = (bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0 && (bits & 0x00400000u) == 0;
+    return static_cast<uint8_t>((snan ? 0 : kQuiet) | (bits == 0x80000000u ? 0 : kNotNeg0));
+}
+}  // namespace
+
+Program specialise(const Program& p, uint64_t key) {
+    Program v = p;
+    if (!p.ok()) return v;
+    const size_t ns = p.scalar_init.size();
+    std::vector<bool> sconst(ns, true);
+    for (const auto& u : p.uniform_loads) sconst[u.scalar] = false;
+    for (const auto& i : p.scalar_code) sconst[i.dst] = false;
+    std::vector<uint8_t> sclass(ns, 0);  // per-job class from the key: 1 zero, 2 one
+    for (size_t i = 0; i < p.spec_slots.size() && i < 32; ++i)
+        sclass[p.spec_slots[i]] = static_cast<uint8_t>((key >> (2 * i)) & 3u);
+    std::unordered_map<uint32_t, uint16_t> kslot;
+    for (size_t i = 0; i < ns; ++i)
+        if (sconst[i]) kslot.emplace(p.scalar_init[i], static_cast<uint16_t>(i));
+    const auto konst = [&](uint32_t bits) -> Operand {
+        auto it = kslot.find(bits);
+        if (it != kslot.end()) return {it->second, true};
+        const auto slot = static_cast<uint16_t>(v.scalar_init.size());
+        v.scalar_init.push_back(bits);
+        sconst.push_back(true);
+        sclass.push_back(0);
+        kslot.emplace(bits, slot);
+        return {slot, true};
+    };
+    const auto is_const = [&](Operand o, uint32_t& bits) {
+        if (!o.scalar || !sconst[o.index]) return false;
+        bits = v.scalar_init[o.index];
+        return true;
+    };
+    const auto cls = [&](Operand o) -> uint8_t {  // 1 zero, 2 one, 0 other / column
+        if (!o.scalar) return 0;
+        uint32_t bits = 0;
+        if (is_const(o, bits)) return (bits & 0x7FFFFFFFu) == 0 ? 1 : bits == 0x3F800000u ? 2 : 0;
+        return sclass[o.index];
+    };
+    std::vector<Instr> vcode;
+    std::vector<uint8_t> vflags;
+    uint32_t vcols = 0;
+    const auto flags = [&](Operand o) -> uint8_t {
+        uint32_t bits = 0;
+        if (o.scalar) return is_const(o, bits) ? const_flags(bits) : 0;
+        return vflags[o.index];
+    };
+    const auto emit = [&](Op op, Operand a, Operand b, Operand c, uint8_t f) -> Operand {
+        vcode.push_back({op, static_cast<uint16_t>(vcols), a, b, c});
+        vflags.push_back(f);
+        return {static_cast<uint16_t>(vcols++), false};
+    };
+    const auto scalar_op = [&](Op op, Operand a, Operand b, Operand c) -> Operand {
+        uint32_t ka = 0, kb = 0, kc = 0;
+        const bool unary = op == Op::Neg || op == Op::Abs;
+        const bool cnd = is_cnd(op);
+        if (is_const(a, ka) && (unary || is_const(b, kb)) && (!cnd || is_const(c, kc)))
+            return konst(eval(op, ka, kb, kc));
+        const auto slot = static_cast<uint16_t>(v.scalar_init.size());
+        v.scalar_init.push_back(0);
+        sconst.push_back(false);
+        sclass.push_back(0);
+        v.scalar_code.push_back({op, slot, a, unary ? Operand{0, true} : b, cnd ? c : Operand{0, true}});
+        return {slot, true};
+    };
+    const auto add_zero = [&](Operand x) -> Operand {  // exactly x + 0.0
+        if (x.scalar) return scalar_op(Op::Add, x, konst(0), {0, true});
+        if ((flags(x) & (kQuiet | kNotNeg0)) == (kQuiet | kNotNeg0)) return x;
+        return emit(Op::Add, x, konst(0), {0, true}, kQuiet | kNotNeg0);
+    };
+    std::vector<Operand> cur(std::max<uint32_t>(1, p.columns), Operand{0, true});
+    const auto map = [&](Operand o) { return o.scalar ? o : cur[o.index]; };
+    for (const auto& ins : p.code) {
+        Operand r{};
+        if (ins.op == Op::Load || ins.op == Op::Vid) {
+            r = emit(ins.op, ins.a, ins.b, ins.c, 0);
+            cur[ins.dst] = r;
+            continue;
+        }
+        const Operand a = map(ins.a), b = map(ins.b), c = map(ins.c);
+        const bool unary = ins.op == Op::Neg || ins.op == Op::Abs;
+        const bool cnd = is_cnd(ins.op);
+        const bool all_scalar = a.scalar && (unary || b.scalar) && (!cnd || c.scalar);
+        uint32_t ka = 0, kb = 0;
+        switch (ins.op) {
+        case Op::Mul0: {
+            const uint8_t ca = cls(a), cb = cls(b);
+            if (ca == 1 || cb == 1) r = konst(0);
+            else if (ca == 2) r = add_zero(b);
+            else if (cb == 2) r = add_zero(a);
+            else if (all_scalar) r = scalar_op(ins.op, a, b, c);
+            else r = emit(ins.op, a, b, c, kQuiet);
+            break;
+        }
+        case Op::Add:
+            if (all_scalar) r = scalar_op(ins.op, a, b, c);
+            else if (is_const(a, ka) && ka == 0) r = add_zero(b);
+            else if (is_const(b, kb) && kb == 0) r = add_zero(a);
+            else r = emit(ins.op, a, b, c,
+                          static_cast<uint8_t>(kQuiet | ((flags(a) | flags(b)) & kNotNeg0)));
+            break;
+        case Op::Mul:
+            r = all_scalar ? scalar_op(ins.op, a, b, c) : emit(ins.op, a, b, c, kQuiet);
+            break;
+        case Op::Neg:
+            r = all_scalar ? scalar_op(ins.op, a, b, c) : emit(ins.op, a, b, c, flags(a) & kQuiet);
+            break;
+        case Op::Abs:
+            r = all_scalar ? scalar_op(ins.op, a, b, c)
+                           : emit(ins.op, a, b, c, static_cast<uint8_t>((flags(a) & kQuiet) | kNotNeg0));
+            break;
+        default:
+            if (cnd && is_const(a, ka)) r = eval(ins.op, ka, 1, 0) ? b : c;
+            else if (all_scalar) r = scalar_op(ins.op, a, b, c);
+            else r = emit(ins.op, a, b, c, cnd ? static_cast<uint8_t>(flags(b) & flags(c)) : 0);
+            break;
+        }
+        cur[ins.dst] = r;
+    }
+    std::vector<Store> stores = p.stores;
+    for (auto& st : stores) st.src = map(st.src);
+    lower(v, vcode, vcols, std::move(stores), sconst);
+    return v;
+}
+
+const Program* SpecCache::get(const Program& generic, uint64_t key, bool* built) {
+    if (built) *built = false;
+    for (const auto& [k, prog] : variants_)
+        if (k == key) return &prog;
+    if (variants_.size() >= cap_) return &generic;
+    variants_.emplace_back(key, specialise(generic, key));
+    if (built) *built = true;
+    return &variants_.back().second;
 }
 
 }  // namespace nwii::runtime::socpu
