@@ -1889,7 +1889,7 @@ std::string latte_so_gather_glsl() {
           "      if (g1.z == 0u) w = gswap(w);\n"
           "      else if (g1.z == 1u) w = (w << 16) | (w >> 16);\n"
           "    }\n"
-          "    gdst[g1.y + v * g1.x + c] = w;\n"
+          "    gdst[g1.y + v * (g1.w == 0u ? g1.x : g1.w) + c] = w;\n"
           "  }\n"
           "}\n";
     return cs.str();

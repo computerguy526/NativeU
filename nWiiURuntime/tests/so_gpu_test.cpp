@@ -179,12 +179,69 @@ void test_equivalence() {
     test::require(served > 500, "enough served cases exercised");
 }
 
+// Chain: a stream-out job's input (vertices x slots vec4, run_stream_out's
+// layout: per slot min(pitch,16) decoded bytes, the rest zero) built from
+// gathers with dst = slot * 4, dst stride = slots * 4 equals the CPU build
+// from the flushed memory.
+void test_chain_layout() {
+    std::mt19937 rng(77);
+    constexpr uint32_t kBase = 0x40000000, kSize = 0x8000;
+    const uint32_t formats[] = {13, 14, 29, 30, 47, 48, 34, 35};
+    uint64_t checked = 0;
+    for (int round = 0; round < 300; ++round) {
+        Batch b;
+        std::vector<uint32_t> out;
+        Mem mem{kBase, std::vector<uint8_t>(kSize)};
+        for (auto& x : mem.bytes) x = static_cast<uint8_t>(rng());
+        const uint32_t vertices = 1 + rng() % 48, rec_dw = 1 + rng() % 12;
+        const uint32_t dwords = vertices * rec_dw;
+        const uint32_t at = kBase + 4 * (rng() % 64);
+        const uint32_t base = b.reserve_out(dwords);
+        for (uint32_t i = 0; i < dwords; ++i) out.push_back(static_cast<uint32_t>(rng()));
+        b.add(job_writing(at, dwords * 4, base, dwords * 4));
+        Mem after = mem;
+        std::memcpy(after.bytes.data() + (at - kBase), out.data() + base, dwords * 4);
+        const uint32_t slots = 1 + rng() % 4;
+        std::vector<uint8_t> cpu(size_t{vertices} * slots * 16, 0), gpu(cpu.size(), 0);
+        bool all = true;
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const uint32_t df = formats[rng() % std::size(formats)];
+            const uint32_t elem = drawprep::element_bytes(df);
+            if (elem > rec_dw * 4) { all = false; break; }
+            const uint32_t offset = 4 * (rng() % (rec_dw - elem / 4 + 1));
+            const uint32_t endian = rng() % 3;
+            const uint32_t available = vertices;
+            const uint32_t pitch = drawprep::stream_pitch(df);
+            std::vector<uint8_t> dec(size_t{vertices} * pitch, 0);
+            drawprep::decode_vertices(after, drawprep::InputFmt{df, offset, endian, 1, false, false}, at,
+                                      rec_dw * 4, available, 0, vertices, dec.data());
+            for (uint32_t v = 0; v < vertices; ++v)
+                std::memcpy(cpu.data() + (size_t{v} * slots + slot) * 16, dec.data() + size_t{v} * pitch,
+                            std::min<uint32_t>(pitch, 16));
+            Gather g;
+            test::require(sobatch::plan_gather(b.jobs(), at, rec_dw * 4, offset, drawprep::wide_components(df), elem,
+                                               endian, 0, vertices, available, g) == sobatch::ServeOk,
+                          "chained slot served");
+            g.dst_dword = slot * 4;
+            g.dst_stride_dw = slots * 4;
+            sobatch::gather_cpu(out, g, reinterpret_cast<uint32_t*>(gpu.data()));
+        }
+        if (!all) continue;
+        test::require(std::memcmp(cpu.data(), gpu.data(), cpu.size()) == 0,
+                      "chained input == CPU input build (round " + std::to_string(round) + ")");
+        ++checked;
+    }
+    std::printf("so_gpu chain: %llu job inputs checked\n", static_cast<unsigned long long>(checked));
+    test::require(checked > 100, "enough chain cases");
+}
+
 void test_kernel_text() {
     const std::string glsl = latte_so_gather_glsl();
     test::require(glsl.find("local_size_x=64") != std::string::npos, "group size");
     test::require(glsl.find("g1.z == 0u") != std::string::npos && glsl.find("g1.z == 1u") != std::string::npos,
                   "endian modes 0 and 1 (2 = identity)");
     test::require(glsl.find("v < g0.y") != std::string::npos, "valid vertex limit");
+    test::require(glsl.find("g1.w == 0u ? g1.x : g1.w") != std::string::npos, "destination stride (0 = packed)");
     test::require(!latte_so_gather_spirv().empty(), "gather kernel compiles to SPIR-V");
 }
 }  // namespace
@@ -194,6 +251,7 @@ int main() {
     test_plan();
     test_nonattr();
     test_equivalence();
+    test_chain_layout();
     test_kernel_text();
     std::puts("so_gpu_test ok");
     return 0;

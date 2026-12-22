@@ -7986,6 +7986,12 @@ private:
         }
         const StreamOutKernel& k = it->second;
         if (!k.error.empty()) { skip("kernel-error"); return false; }
+        // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
+        const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
+        const uint32_t first = state.last_draw.offset;
+        // yoshidraw2 NWIIU_SO_GPU chain: inputs read from pending records of
+        // this (GPU-resident) batch are gathered on the GPU (per slot).
+        std::vector<sobatch::Gather> chain;
         if (!so_batch_.empty()) {
             // yoshidraw: only the buffers and blocks this kernel really reads
             // (stale attribute bindings of the yarn draws point at the records).
@@ -8001,8 +8007,17 @@ private:
                 return ub.valid && so_batch_.overlaps(ub.address, ub.size);
             };
             const bool dep_attr = dep;
-            for (const auto& ref : k.program.uniform_blocks) dep = dep || block_dep(ref.block);
-            for (const uint32_t fb : k.program.fetch_blocks) dep = dep || block_dep(fb);
+            bool dep_block = false;
+            for (const auto& ref : k.program.uniform_blocks) dep_block = dep_block || block_dep(ref.block);
+            for (const uint32_t fb : k.program.fetch_blocks) dep_block = dep_block || block_dep(fb);
+            dep = dep || dep_block;
+            if (dep && !hoisting && !dep_block && so_batch_gpu_ && so_gpu_active() &&
+                !so_batch_.full_for(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u,
+                                    so_out_dwords(so, vertices))) {
+                dep = !so_chain_plan(state, k, first, vertices, slots, chain);
+                if (dep) chain.clear();
+                else ++so_stats_.chained_jobs;
+            }
             if (dep) {
                 if (hoisting) return false;
                 ++so_stats_.read_sites[0];
@@ -8010,9 +8025,6 @@ private:
                 so_flush(sobatch::Read);
             }
         }
-        // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
-        const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
-        const uint32_t first = state.last_draw.offset;
         std::vector<uint8_t> input(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u, 0);
         std::vector<uint8_t> decoded;
         for (uint32_t slot = 0; slot < slots; ++slot) {
@@ -8020,6 +8032,9 @@ private:
             if (in.buffer >= state.attribute_buffers.size()) return false;
             const auto& source = state.attribute_buffers[in.buffer];
             if (!source.valid) continue;  // zero, like an unbound input
+            bool chained = false;
+            for (const auto& g : chain) chained = chained || g.dst_dword == slot * 4u;
+            if (chained) continue;  // gathered on the GPU (zero here)
             const uint32_t pitch = drawprep::stream_pitch(in.data_format);
             const drawprep::InputFmt fmt{in.data_format, in.offset, in.endian, in.num_format,
                                          in.is_signed,
@@ -8078,7 +8093,7 @@ private:
                 // yoshidraw2 NWIIU_SO_GPU: the GPU side owns inputs and uniforms now
                 auto& j = so_batch_.jobs().back();
                 gpu_->so_gpu_add(j.key, j.spirv, std::move(j.uniforms), j.params, rebased,
-                                 std::move(j.input), j.vertices, base, out_dwords);
+                                 std::move(j.input), j.vertices, base, out_dwords, std::move(chain));
             }
             return true;
         }
@@ -8183,6 +8198,37 @@ private:
         return so_gpu_on_ && so_batch_mode_ == 1 && so_hoist_depth_ == 0 && so_batching() &&
                gpu_->so_gpu_supported();
     }
+    static uint32_t so_out_dwords(const Gx2StreamOutState& so, uint32_t vertices) {
+        uint32_t out = 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+            if ((so.draw_mask & (1u << b)) != 0) out += vertices * (so.draw_stride[b] / 4u);
+        return out;
+    }
+    // yoshidraw2 NWIIU_SO_GPU chain: every input slot that reads pending
+    // records must be one gather (sobatch::plan_gather Ok) into its slot of
+    // the job's input (vertices x slots vec4); false = flush as before.
+    bool so_chain_plan(const Gx2State& state, const StreamOutKernel& k, uint32_t first, uint32_t vertices,
+                       uint32_t slots, std::vector<sobatch::Gather>& chain) {
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in = k.inputs[slot];
+            if (in.buffer >= state.attribute_buffers.size()) return false;
+            const auto& source = state.attribute_buffers[in.buffer];
+            if (!source.valid || !so_batch_.overlaps(source.address, source.size)) continue;
+            const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+            sobatch::Gather g;
+            const auto serve = sobatch::plan_gather(
+                so_batch_.jobs(), source.address, source.stride, in.offset,
+                drawprep::wide_components(in.data_format), drawprep::element_bytes(in.data_format),
+                in.endian, first, vertices, available, g);
+            ++so_stats_.chain_serves[serve];
+            if (serve == sobatch::ServeNotPending) continue;
+            if (serve != sobatch::ServeOk) return false;
+            g.dst_dword = slot * 4u;
+            g.dst_stride_dw = slots * 4u;
+            chain.push_back(g);
+        }
+        return true;
+    }
     void so_batch_reset() {
         so_batch_.clear();
         if (so_batch_gpu_ && gpu_) gpu_->so_gpu_drop();
@@ -8282,6 +8328,9 @@ private:
             for (uint32_t i = 0; i < 8; ++i)
                 reasons += std::string(" ") + kCls[i] + "=" + std::to_string(so_stats_.read_classes[i]);
             static const char* const kSite[8] = {"kdep", "draw", "fallback", "norange", "plan", "soft", "kdep_attr", "kdep_block"};
+            reasons += " chained=" + std::to_string(so_stats_.chained_jobs) + " chain_in";
+            for (uint32_t i = 0; i < sobatch::kServes; ++i)
+                reasons += std::string(" ") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.chain_serves[i]);
             reasons += " read_at";
             for (uint32_t i = 0; i < 8; ++i)
                 reasons += std::string(" ") + kSite[i] + "=" + std::to_string(so_stats_.read_sites[i]);
@@ -8290,6 +8339,7 @@ private:
             if (gpu_) {
                 const auto g = gpu_->so_gpu_stats();
                 reasons += " segs=" + std::to_string(g.segments) + " gathers=" + std::to_string(g.gathers) +
+                           " chain_jobs=" + std::to_string(g.chained) + " chain_gathers=" + std::to_string(g.chain_gathers) +
                            " pool=" + std::to_string(g.pool) + "/" + std::to_string(g.pool_bytes >> 10) + "k";
             }
         }

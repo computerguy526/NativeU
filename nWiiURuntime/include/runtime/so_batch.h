@@ -202,6 +202,7 @@ struct Gather {
     uint32_t valid{};       // vertices read from records (the rest stay 0, like decode)
     uint32_t endian{};      // Latte vertex endian mode 0-2
     uint32_t dst_dword{};   // dword offset in the destination buffer (filled by the GPU side)
+    uint32_t dst_stride_dw{};  // destination dwords per vertex; 0 = packed (comps)
 };
 
 enum Serve : uint32_t { ServeOk, ServeNotPending, ServeFormat, ServeAlign, ServePartial, kServes };
@@ -257,7 +258,7 @@ inline void gather_cpu(const std::vector<uint32_t>& out, const Gather& g, uint32
                 if (g.endian == 0) w = gather_bswap(w);
                 else if (g.endian == 1) w = (w << 16) | (w >> 16);
             }
-            dst[size_t{v} * g.comps + c] = w;
+            dst[size_t{g.dst_dword} + size_t{v} * (g.dst_stride_dw == 0 ? g.comps : g.dst_stride_dw) + c] = w;
         }
     }
 }
@@ -316,6 +317,8 @@ struct Stats {
     std::array<uint64_t, kServes> serves{};  // yoshidraw2 NWIIU_SO_GPU per-input outcomes
     uint64_t served_draws{};
     std::array<uint64_t, 8> read_classes{};  // per pending_classes bit; [6] instanced, [7] stream-out draw
+    uint64_t chained_jobs{};  // yoshidraw2: stream-out jobs whose pending inputs were gathered on the GPU
+    std::array<uint64_t, kServes> chain_serves{};
     std::array<uint64_t, 8> read_sites{};  // yoshidraw2: Read flushes by site (kernel-dep, draw, fallback, not-range, plan, software, kdep via attribute, kdep via block)
 };
 

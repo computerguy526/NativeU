@@ -2394,9 +2394,9 @@ public:
     void so_gpu_add(uint64_t key, const std::vector<uint32_t>* spirv, std::vector<uint32_t>&& uniforms,
                     const std::array<uint32_t, 12>& params, uint32_t rebased_mask,
                     std::vector<uint8_t>&& input, uint32_t vertices, uint32_t out_base,
-                    uint32_t out_dwords) {
+                    uint32_t out_dwords, std::vector<sobatch::Gather>&& chain = {}) {
         sog_jobs_.push_back({key, spirv, std::move(uniforms), params, rebased_mask, std::move(input),
-                             vertices, out_base, out_dwords});
+                             vertices, out_base, out_dwords, std::move(chain)});
     }
     // Reserves the decoded stream in a destination buffer, points `stream`
     // at it and queues the gather (g.src_dword batch-absolute).
@@ -2459,7 +2459,7 @@ public:
     }
     // Error path: forget the queued work (the renderer dropped its batch).
     void so_gpu_drop() { sog_jobs_.clear(); sog_gathers_.clear(); sog_segs_.clear(); }
-    struct SoGpuStats { uint64_t segments{}, gathers{}, pool{}, pool_bytes{}; };
+    struct SoGpuStats { uint64_t segments{}, gathers{}, pool{}, pool_bytes{}, chained{}, chain_gathers{}; };
     SoGpuStats so_gpu_stats() {
         SoGpuStats s = sog_stats_;
         s.pool = sog_pool_.size();
@@ -3804,6 +3804,9 @@ private:
         std::vector<uint8_t> input;
         uint32_t vertices{};
         uint32_t out_base{}, out_dwords{};
+        // NWIIU_SO_GPU chain: inputs gathered on the GPU from earlier jobs'
+        // records (batch-absolute src, dst = dwords of this job's input buffer)
+        std::vector<sobatch::Gather> chain;
     };
     struct SoGpuGather { sobatch::Gather g; std::shared_ptr<SDL_GPUBuffer> dst; };
     struct SoGpuSeg {
@@ -3890,7 +3893,11 @@ private:
                 in_off[i] = static_cast<uint32_t>(total);
                 in_len[i] = std::max<uint32_t>(16u, static_cast<uint32_t>(sog_jobs_[i].input.size()));
                 total += (uint64_t{in_len[i]} + 255u) & ~uint64_t{255u};
-                seg.inputs.push_back(so_take(in_len[i], SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, cap));
+                const SDL_GPUBufferUsageFlags in_usage =
+                    sog_jobs_[i].chain.empty()
+                        ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ
+                        : (SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+                seg.inputs.push_back(so_take(in_len[i], in_usage, cap));
             }
             if (sog_up_ == nullptr || sog_up_cap_ < total) {
                 if (sog_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_up_);
@@ -3918,9 +3925,43 @@ private:
             }
             SDL_EndGPUCopyPass(copy);
             const SDL_GPUStorageBufferReadWriteBinding rw{seg.out.get(), false, 0, 0, 0};
-            auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+            SDL_GPUComputePass* pass = nullptr;
             for (size_t i = 0; i < sog_jobs_.size(); ++i) {
                 auto& job = sog_jobs_[i];
+                if (!job.chain.empty()) {
+                    // chained inputs: gather from the producers' records (this
+                    // segment's out, earlier in this command buffer, or an
+                    // earlier segment) into this job's input buffer. A pass
+                    // boundary orders it after the producers' dispatches.
+                    if (pass != nullptr) { SDL_EndGPUComputePass(pass); pass = nullptr; }
+                    const SDL_GPUStorageBufferReadWriteBinding rwi{seg.inputs[i].get(), false, 0, 0, 0};
+                    auto* gpass = SDL_BeginGPUComputePass(command, nullptr, 0, &rwi, 1);
+                    SDL_BindGPUComputePipeline(gpass, so_gather_pipeline());
+                    for (const auto& g : job.chain) {
+                        SDL_GPUBuffer* src = nullptr;
+                        uint32_t src_base = 0;
+                        if (g.src_dword >= seg.base && g.src_dword < seg.base + seg.dwords) {
+                            src = seg.out.get();
+                            src_base = seg.base;
+                        } else {
+                            for (const auto& s : sog_segs_)
+                                if (g.src_dword >= s.base && g.src_dword < s.base + s.dwords) {
+                                    src = s.out.get();
+                                    src_base = s.base;
+                                }
+                        }
+                        if (src == nullptr) throw std::runtime_error("stream-out chain source not encoded");
+                        SDL_BindGPUComputeStorageBuffers(gpass, 0, &src, 1);
+                        const std::array<uint32_t, 8> u{g.count, g.valid, g.src_dword - src_base, g.stride_dw,
+                                                        g.comps, g.dst_dword, g.endian, g.dst_stride_dw};
+                        SDL_PushGPUComputeUniformData(command, 0, u.data(), static_cast<uint32_t>(sizeof u));
+                        SDL_DispatchGPUCompute(gpass, (g.count + kLatteSoGatherGroup - 1) / kLatteSoGatherGroup, 1, 1);
+                        ++sog_stats_.chain_gathers;
+                    }
+                    SDL_EndGPUComputePass(gpass);
+                    ++sog_stats_.chained;
+                }
+                if (pass == nullptr) pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
                 auto params = job.params;
                 for (uint32_t b = 0; b < 4; ++b)
                     if ((job.rebased_mask & (1u << b)) != 0) params[4 + b] -= seg.base;
@@ -3932,7 +3973,7 @@ private:
                 SDL_PushGPUComputeUniformData(command, 1, params.data(), static_cast<uint32_t>(sizeof params));
                 SDL_DispatchGPUCompute(pass, (job.vertices + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup, 1, 1);
             }
-            SDL_EndGPUComputePass(pass);
+            if (pass != nullptr) SDL_EndGPUComputePass(pass);
             sog_segs_.push_back(std::move(seg));
             sog_jobs_.clear();
             ++sog_stats_.segments;
@@ -3954,7 +3995,7 @@ private:
                 SDL_GPUBuffer* src = seg->out.get();
                 SDL_BindGPUComputeStorageBuffers(pass, 0, &src, 1);
                 const std::array<uint32_t, 8> u{g.count, g.valid, g.src_dword - seg->base, g.stride_dw,
-                                                g.comps, g.dst_dword, g.endian, 0};
+                                                g.comps, g.dst_dword, g.endian, g.dst_stride_dw};
                 SDL_PushGPUComputeUniformData(command, 0, u.data(), static_cast<uint32_t>(sizeof u));
                 SDL_DispatchGPUCompute(pass, (g.count + kLatteSoGatherGroup - 1) / kLatteSoGatherGroup, 1, 1);
                 ++sog_stats_.gathers;
