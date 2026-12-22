@@ -106,7 +106,7 @@ constexpr uint32_t kProg = 0x02000000;     // per-core programs at kProg + core 
 constexpr uint32_t kImports = 0x02100000;  // unmapped import stubs (within bl range)
 constexpr uint32_t kLock = kImports + 0x00, kUnlock = kImports + 0x04, kDone = kImports + 0x08;
 constexpr uint32_t kSend = kImports + 0x0C, kRecv = kImports + 0x10, kWait = kImports + 0x14,
-                   kSignal = kImports + 0x18;
+                   kSignal = kImports + 0x18, kQInit = kImports + 0x1C;
 constexpr uint32_t kData = 0x10000000;
 constexpr uint32_t kMutex = kData + 0x000, kCounter = kData + 0x100, kQueue = kData + 0x200,
                    kQueueBuf = kData + 0x300, kMsgOut = kData + 0x400, kMsgIn = kData + 0x480,
@@ -153,6 +153,7 @@ ExecutionImage make_image() {
     image.imports.emplace(kWait, ImportTarget{"coreinit", "OSWaitEvent"});
     image.imports.emplace(kSignal, ImportTarget{"coreinit", "OSSignalEvent"});
     image.imports.emplace(kDone, ImportTarget{"test", "Done"});
+    image.imports.emplace(kQInit, ImportTarget{"coreinit", "OSInitMessageQueue"});
     return image;
 }
 
@@ -167,9 +168,12 @@ struct Rig {
     std::set<std::thread::id> host_ids;  // host threads that ran guest HLE calls
     std::atomic<uint32_t> done{0};
 
-    void start(const std::array<Asm, 3>& programs, const std::array<std::array<uint32_t, 32>, 3>& regs) {
+    void create(const std::array<Asm, 3>& programs) {
         for (const auto& p : programs) p.map(image);
         machine = std::make_unique<Machine>(image);
+    }
+    void start(const std::array<Asm, 3>& programs, const std::array<std::array<uint32_t, 32>, 3>& regs) {
+        if (!machine) create(programs);
         machine->executor().register_hle(kDone, [this](CPUContext&, GuestMemory&) {
             note();
             machine->block_current(kBlock + 4 * done.fetch_add(1));
@@ -276,8 +280,18 @@ void test_message_queue() {
         regs[2][30] = kQueue;
         regs[2][31] = 2 * kIters;
     }
+    rig.create(progs);
+    {   // OSInitMessageQueue(queue, buffer, 4) through the import, on the main thread, before the programs start
+        auto& cpu = rig.machine->main_context();
+        cpu.pc = kQInit;
+        cpu.lr = progs[1].base;
+        cpu.gpr[3] = kQueue;
+        cpu.gpr[4] = kQueueBuf;
+        cpu.gpr[5] = 4;
+        rig.machine->run(1, 1);
+        test::require(cpu.pc == progs[1].base, "queue initialised");
+    }
     rig.start(progs, regs);
-    rig.machine->coreinit().init_message_queue(kQueue, kQueueBuf, 4, 0, 0);
     rig.image.memory.write32(kCounter, 0, 0);
     rig.run("message queue");
     const uint32_t expect = 2 * (kIters * (kIters + 1) / 2);
