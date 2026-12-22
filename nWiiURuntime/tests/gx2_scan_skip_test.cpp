@@ -98,6 +98,8 @@ bool all_zero(const std::vector<uint8_t>& v) {
     for (auto b : v) {
         if (b != 0) return false;
     }
+    return true;
+}
 
 void test_skip_leaves_scan_untouched_and_counts() {
     Rig rig;
