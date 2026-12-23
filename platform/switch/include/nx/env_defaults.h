@@ -16,6 +16,9 @@ struct EnvDefault {
 };
 
 inline constexpr EnvDefault kBringupEnvDefaults[] = {
+    // up66 (upstream Stage 66): the VideoToolbox prewarm worker cannot warm Horizon's decoder. (Upstream also
+    // defaults NWIIU_PAD_THREAD=0; not taken: the nxlatch press counts come from the pad thread.)
+    {"NWIIU_H264_PREWARM", "0"},
     {"NWIIU_PIPELINE_RETRY", "1"},
     {"NWIIU_NX_BUILTINS", "1"},
     {"NWIIU_SPIRV_LEASE", "1"},  // nxm4: translation SPIR-V only while a pipeline builds (330 MiB of host heap)

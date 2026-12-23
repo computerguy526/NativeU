@@ -445,7 +445,10 @@ void run_title(void*) {
 
         nx::log("nxm1: loading %s", options.input.c_str());
         nx::boot_mark("title: thread up; loading rpx (SD read)");
-        auto rpx = nwiiu::analyzer::load_rpx(options.input, profile_target());
+        const auto target = profile_target();  // up66 (upstream Stage 66): which profile/RPX this NRO expects
+        nx::log("nx: target=%s v%u expected_rpx=%s", target.title_id.c_str(),
+                unsigned(target.title_version), target.sha256.c_str());
+        auto rpx = nwiiu::analyzer::load_rpx(options.input, target);
         nx::log("nxm1: rpx loaded; making execution image");
         nx::boot_mark("title: rpx loaded; making execution image");
         auto image = runtime::make_execution_image(rpx);
@@ -610,7 +613,30 @@ void run_title(void*) {
         // (memgov is declared after `machine`: its destructor joins the sampler before the guest memory goes)
         nx::boot_mark("title: entering main loop (first guest run)");
         uint64_t boot_loops = 0, boot_last_swap = 0;
+        // up66 (upstream Stage 66): hold Plus + Minus to end the run cleanly (ordered shutdown, logs + presents.csv
+        // written); the first 32 HID button changes are logged with the present count (first-input diagnosis).
+        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+        PadState exit_pad{};
+        padInitializeDefault(&exit_pad);
+        uint64_t last_buttons = 0;
+        unsigned input_lines = 0;
+        auto next_poll = Clock::now();
         while (appletMainLoop()) {
+            if (Clock::now() >= next_poll) {
+                next_poll = Clock::now() + std::chrono::milliseconds(50);
+                padUpdate(&exit_pad);
+                constexpr uint64_t quit = HidNpadButton_Plus | HidNpadButton_Minus;
+                const uint64_t held = padGetButtons(&exit_pad);
+                if (held != last_buttons && input_lines++ < 32)
+                    nx::log("nx: HID tick=%llu present=%llu buttons=%llx", (unsigned long long)armGetSystemTick(),
+                            (unsigned long long)swaps(), (unsigned long long)held);
+                last_buttons = held;
+                if ((held & quit) == quit) {
+                    nx::log("nx: exit chord");
+                    stop.category = runtime::StopCategory::guest_exit;
+                    break;
+                }
+            }
             const uint64_t tk0 = armGetSystemTick();
             nx::watchdog_beat("guest-run", executed);
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
@@ -889,7 +915,28 @@ void run_title(void*) {
         }
         stop.instruction_count = executed;
         nx::log("nxm1: stop: %s", nwiiu::recomp::format_stop(stop).c_str());
-        g_exit_code = 0;
+        // up66 (upstream Stage 66): NWIIU_NX_PRESENT_TRACE=1 samples (<= 8192) -> sdmc:/nxport/presents.csv
+        const auto samples = nx_sdl_take_samples();
+        if (!samples.empty()) {
+            if (FILE* f = std::fopen("sdmc:/nxport/presents.csv", "w")) {
+                std::fprintf(f, "present,begin_tick,end_tick,direct,hz,trial,cmds,binds_saved,pushes_saved,bytes_saved,bytes_written\n");
+                for (const auto& row : samples)
+                    std::fprintf(f, "%llu,%llu,%llu,%u,%llu,%c,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)row.ordinal,
+                                 (unsigned long long)row.begin_tick, (unsigned long long)row.end_tick, unsigned(row.direct),
+                                 (unsigned long long)armGetSystemTickFreq(), row.trial, (unsigned long long)row.commands,
+                                 (unsigned long long)row.binds_saved, (unsigned long long)row.pushes_saved,
+                                 (unsigned long long)row.bytes_saved, (unsigned long long)row.bytes_written);
+                std::fclose(f);
+            }
+        }
+        {
+            const auto gs = nx_sdl_gpu_stats();
+            nx::log("nx: present=%llu sampled=%zu failed_pipelines=%llu shader_misses=%llu queue_errors=%llu",
+                    (unsigned long long)swaps(), samples.size(), (unsigned long long)gs.pipelines_failed,
+                    (unsigned long long)gs.shader_misses, (unsigned long long)gs.queue_errors);
+        }
+        g_exit_code = (stop.category == runtime::StopCategory::guest_exit ||
+                       stop.category == runtime::StopCategory::instruction_budget) ? 0 : 3;
     } catch (const std::exception& error) {
         nx::log("nxm1: ERROR %s", error.what());
         nx::boot_markf("title: ERROR %s", error.what());
@@ -940,6 +987,8 @@ int main(int, char**) {
         nx::overlay::store().set(0, "NativeU overlay on - waiting for the first guest frame");
     }
     nx::log_open("sdmc:/nxport/yoshi_log.txt");
+    nx::log("nx: run=%016llx tick_hz=%llu", (unsigned long long)armGetSystemTick(),
+            (unsigned long long)armGetSystemTickFreq());
     nx::boot_mark("main: stdout/stderr/log open");
     // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
     if (const char* u = std::getenv("NWIIU_NX_USBLOG"); u != nullptr && u[0] == '1') {

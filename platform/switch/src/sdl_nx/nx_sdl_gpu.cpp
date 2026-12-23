@@ -18,6 +18,7 @@
 #include "nx/file_diag.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
+#include "nx/draw_trial.h"
 #include "nx/submit_ring.h"
 #include "nx/tile_pick.h"
 #include "nx/uniform_bind.h"
@@ -316,6 +317,7 @@ struct SDL_GPUFence {
 };
 
 struct SDL_GPUCommandBuffer {
+    bool bind_shadow{}, uniform_skip{};  // up66: per command buffer (NWIIU_NX_DRAW_AB trial windows), else the env words
     SDL_GPUDevice* device{};
     DkCmdBuf cmd{};
     std::vector<Alloc> cmd_mem;
@@ -487,8 +489,8 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     // nxdraw: byte-equal to the previous push of this binding: the old address still holds these bytes and is still
     // the bound one (bind_uniforms rebinds the stored one at every pass begin), so nothing to do.
     uint64_t h = 0;
-    if (g_uniform_skip && g_uniform_hash) h = nwii::nx::uhash::hash(data, length);
-    if (g_uniform_skip && cb->ubo[stage][slot].set &&
+    if (cb->uniform_skip && g_uniform_hash) h = nwii::nx::uhash::hash(data, length);
+    if (cb->uniform_skip && cb->ubo[stage][slot].set &&
         (g_uniform_hash ? cb->uni_hash.same(uint32_t(stage), slot, h, length)
                         : cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length))) {
         auto& c = nwii::nx::dkcount::counters();
@@ -500,12 +502,12 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     uint8_t* cpu = uniform_alloc(cb, size, gpu);
     if (cpu == nullptr) return false;
     std::memcpy(cpu, data, length);
-    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip, trimmed);
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, cb->uniform_skip, trimmed);
     if (zero_to > length) std::memset(cpu + length, 0, zero_to - length);
-    if (g_uniform_skip && g_uniform_hash) {
+    if (cb->uniform_skip && g_uniform_hash) {
         cb->uni_hash.record(uint32_t(stage), slot, h, length);
     } else {
-        if (g_uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length);
+        if (cb->uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length);
         cb->uni_hash.forget(uint32_t(stage), slot);
     }
     uniform_bind(cb, stage, slot, gpu, size);
@@ -530,7 +532,7 @@ bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t sl
                                        std::memory_order_relaxed);
     const uint64_t h = nwii::nx::uhash::sparse_hash(head, head_bytes, l.length > head_bytes ? hole_bytes : 0,
                                                     tail, l.tail_len);
-    if (g_uniform_skip && cb->ubo[stage][slot].set && cb->uni_hash.same(uint32_t(stage), slot, h, l.length)) {
+    if (cb->uniform_skip && cb->ubo[stage][slot].set && cb->uni_hash.same(uint32_t(stage), slot, h, l.length)) {
         c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
         c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
         return true;
@@ -544,7 +546,7 @@ bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t sl
     const uint32_t end = l.tail_len != 0 ? l.tail_at + l.tail_len : head_bytes;
     // nxface (best4 merge): a trimmed sparse push also zeroes the whole bound range (same stale-ring rule as uniform_push).
     const bool trimmed = g_uniform_trim && l.length < head_bytes + hole_bytes + tail_bytes;
-    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(std::max(end, l.length), size, g_uniform_skip, trimmed);
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(std::max(end, l.length), size, cb->uniform_skip, trimmed);
     if (zero_to > end && end >= l.length) std::memset(cpu + end, 0, zero_to - end);
     cb->uni_shadow.forget(uint32_t(stage), slot);
     cb->uni_hash.record(uint32_t(stage), slot, h, l.length);
@@ -1322,6 +1324,12 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     cb->shadow.reset();
     cb->uni_shadow.reset();
     cb->uni_hash.reset();
+    {   // up66 (upstream Stage 66): NWIIU_NX_DRAW_AB=<start>:<len> runs C B C U U C B C windows on new command buffers
+        const auto& plan = nwii::nx::trial::plan();
+        const char test = plan.length ? plan.at(nwii::nx::trial::ordinal.load(std::memory_order_acquire)) : '-';
+        cb->bind_shadow = test == '-' ? g_bind_shadow : test == 'B';
+        cb->uniform_skip = test == '-' ? g_uniform_skip : test == 'U';
+    }
     cb->owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
     for (auto& s : cb->ubo)
         for (auto& u : s) u = {};
@@ -1500,7 +1508,7 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GP
     cb->in_pass = true;
     cb->pipeline = nullptr;
     cb->shadow.reset();  // nxdraw: nothing bound before this pass is assumed
-    if (g_bind_shadow) {
+    if (cb->bind_shadow) {
         const float vpf[6] = {0, 0, float(w), float(h), 0.0f, 1.0f};
         cb->shadow.note_pass_viewport(vpf, w, h);
     }
@@ -1536,7 +1544,7 @@ void SDL_SetGPUViewport(SDL_GPURenderPass* pass, const SDL_GPUViewport* v) {
     auto* cb = cb_of(pass);
     DrawLock nx_lock_(cb);
     const DkViewport vp = dkmap::viewport(*v);
-    if (g_bind_shadow) {
+    if (cb->bind_shadow) {
         const float f[6] = {vp.x, vp.y, vp.width, vp.height, vp.near, vp.far};
         if (!cb->shadow.viewport(f)) { nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed); return; }
     }
@@ -1548,7 +1556,7 @@ void SDL_SetGPUScissor(SDL_GPURenderPass* pass, const SDL_Rect* r) {
     DrawLock nx_lock_(cb);
     const DkScissor sc{uint32_t(std::max(0, r->x)), uint32_t(std::max(0, r->y)), uint32_t(std::max(0, r->w)),
                        uint32_t(std::max(0, r->h))};
-    if (g_bind_shadow && !cb->shadow.scissor(sc.x, sc.y, sc.width, sc.height)) {
+    if (cb->bind_shadow && !cb->shadow.scissor(sc.x, sc.y, sc.width, sc.height)) {
         nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1558,7 +1566,7 @@ void SDL_SetGPUScissor(SDL_GPURenderPass* pass, const SDL_Rect* r) {
 void SDL_SetGPUBlendConstants(SDL_GPURenderPass* pass, SDL_FColor c) {
     auto* cb = cb_of(pass);
     DrawLock nx_lock_(cb);
-    if (g_bind_shadow) {
+    if (cb->bind_shadow) {
         const float f[4] = {c.r, c.g, c.b, c.a};
         if (!cb->shadow.blend_const(f)) { nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed); return; }
     }
@@ -1581,7 +1589,7 @@ void SDL_BindGPUVertexBuffers(SDL_GPURenderPass* pass, Uint32 first, const SDL_G
         const auto* buf = b[i].buffer;
         const uint64_t addr = buf->mem.gpu() + b[i].offset;
         const uint32_t size = buf->size > b[i].offset ? buf->size - b[i].offset : 0;
-        if (g_bind_shadow && !cb->shadow.vtx(first + i, addr, size)) {
+        if (cb->bind_shadow && !cb->shadow.vtx(first + i, addr, size)) {
             nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -1594,7 +1602,7 @@ void SDL_BindGPUIndexBuffer(SDL_GPURenderPass* pass, const SDL_GPUBufferBinding*
     DrawLock nx_lock_(cb);
     const DkIdxFormat fmt = size == SDL_GPU_INDEXELEMENTSIZE_32BIT ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16;
     const uint64_t addr = b->buffer->mem.gpu() + b->offset;
-    if (g_bind_shadow && !cb->shadow.idx(uint32_t(fmt), addr)) {
+    if (cb->bind_shadow && !cb->shadow.idx(uint32_t(fmt), addr)) {
         nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1608,7 +1616,7 @@ static void bind_samplers(SDL_GPURenderPass* pass, DkStage stage, Uint32 first, 
     for (Uint32 i = 0; i < n; ++i)
         handles[i] = dkMakeTextureHandle(uint32_t(b[i].texture->desc), uint32_t(b[i].sampler->desc));
     auto* cb = cb_of(pass);
-    if (g_bind_shadow) {
+    if (cb->bind_shadow) {
         const auto w = cb->shadow.tex(stage == DkStage_Vertex ? 0 : 1, first, handles, n);
         if (w.count == 0) {
             nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
