@@ -1570,9 +1570,13 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
         if (movie_read && movie_skip::cut_bytes() != 0) {  // pmnx3 NWIIU_MOVIE_SKIP
-            std::error_code size_ec;
-            const uint64_t size = std::filesystem::file_size(file.path, size_ec);
-            if (!size_ec) {
+            // Size from the stream (a .wua member has no host path); the read below re-seeks.
+            file.stream.clear();
+            file.stream.seekg(0, std::ios::end);
+            const auto end_pos = file.stream.tellg();
+            file.stream.clear();
+            const uint64_t size = end_pos > 0 ? static_cast<uint64_t>(end_pos) : 0;
+            if (size != 0) {
                 total = movie_skip::allowed_bytes(movie_skip::cut_bytes(), size, file.position, total);
                 total -= total % cpu.gpr[6];
                 if (total == 0) {
@@ -1670,9 +1674,13 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         const uint64_t position = cpu.gpr[8];
         if (movie_read && movie_skip::cut_bytes() != 0) {  // pmnx3 NWIIU_MOVIE_SKIP
-            std::error_code size_ec;
-            const uint64_t size = std::filesystem::file_size(file.path, size_ec);
-            if (!size_ec) {
+            // Size from the stream (a .wua member has no host path); the read below re-seeks.
+            file.stream.clear();
+            file.stream.seekg(0, std::ios::end);
+            const auto end_pos = file.stream.tellg();
+            file.stream.clear();
+            const uint64_t size = end_pos > 0 ? static_cast<uint64_t>(end_pos) : 0;
+            if (size != 0) {
                 total = movie_skip::allowed_bytes(movie_skip::cut_bytes(), size, position, total);
                 total -= total % cpu.gpr[6];
                 if (total == 0) {
