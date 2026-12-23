@@ -31,6 +31,7 @@ struct NxGpuStats {
     // uniform-buffer binds recorded, graphics pipeline binds skipped by the shadow.
     uint64_t dk_cmds{0}, uniform_bytes{0}, uniform_pushes{0}, ubo_binds{0}, pipeline_skips{0};
     uint64_t host_reserved_mib{0}, host_live_mib{0}, code_reserved_mib{0};
+    uint64_t gpu_busy_ns{0}, gpu_busy_spans{0};  // nxsync NWIIU_NX_GPU_BUSY: union of submit timestamp spans
 };
 
 NxGpuStats nx_sdl_gpu_stats();

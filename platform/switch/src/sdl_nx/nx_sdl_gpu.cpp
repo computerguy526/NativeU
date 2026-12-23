@@ -16,6 +16,7 @@
 #include "nx/bc_mask.h"
 #include "nx/dk_map.h"
 #include "nx/file_diag.h"
+#include "nx/gpu_busy.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
 #include "nx/submit_ring.h"
@@ -249,6 +250,10 @@ struct SDL_GPUDevice {
     SDL_PropertiesID props{0};
     NxGpuStats stats{};
     std::unordered_set<uint64_t> missing_dumped;
+    // nxsync NWIIU_NX_GPU_BUSY=1 (diag): timestamp reports, 32 B per command buffer (begin top-of-pipe, end)
+    Alloc busy_mem;
+    uint32_t busy_slots{0}, busy_next{0};
+    nwii::nx::gpubusy::Merge busy;
 };
 
 struct SDL_GPUTexture {
@@ -340,6 +345,8 @@ struct SDL_GPUCommandBuffer {
     nwii::nx::uhash::HashShadow uni_hash;    // nxrender: per command buffer (sparse pushes; R2c all pushes)
     std::atomic<std::thread::id> owner{};    // nxdraw: draw-path thread (NWIIU_NX_NOLOCK)
     DkFence fence{};  // nxspeed2: signalled when this submit has executed (async submit)
+    int busy_slot{-1};    // nxsync NWIIU_NX_GPU_BUSY: report slot (-1 = none)
+    bool busy_armed{false};
 };
 
 // Passes are views of their command buffer.
@@ -386,6 +393,15 @@ void cmd_add_mem(void* user, DkCmdBuf cmd, size_t min_size) {
 
 // nxspeed2: a finished command buffer goes back to the idle list (its command memory and uniform chunks are reused).
 void retire_cmdbuf(SDL_GPUCommandBuffer* cb) {
+    if (cb->busy_armed) {  // nxsync NWIIU_NX_GPU_BUSY: the submit executed, its two timestamps are written
+        SDL_GPUDevice* d = cb->device;
+        auto* r = reinterpret_cast<volatile uint64_t*>(d->busy_mem.cpu() + size_t(cb->busy_slot) * 32);
+        const uint64_t b = r[1], e = r[3];  // four-word reports: {value, timestamp}
+        d->busy.add(b ? dkTimestampToNs(b) : 0, e ? dkTimestampToNs(e) : 0);
+        r[1] = 0;
+        r[3] = 0;
+        cb->busy_armed = false;
+    }
     dkCmdBufClear(cb->cmd);
     cb->device->idle_cmdbufs.push_back(cb);
 }
@@ -580,6 +596,8 @@ NxGpuStats nx_sdl_gpu_stats() {
     NX_LOCK;
     if (!g_device) return NxGpuStats{};
     NxGpuStats s = g_device->stats;
+    s.gpu_busy_ns = g_device->busy.busy_ns();  // nxsync NWIIU_NX_GPU_BUSY
+    s.gpu_busy_spans = g_device->busy.spans();
     {
         auto& c = nwii::nx::dkcount::counters();
         s.dk_cmds = c.cmds.load(std::memory_order_relaxed);
@@ -713,6 +731,14 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     std::memset(d->image_desc.cpu(), 0, d->image_desc.size);
     std::memset(d->sampler_desc.cpu(), 0, d->sampler_desc.size);
     d->ring.set_depth(nwii::nx::submit::depth_from_env(std::getenv("NWIIU_NX_ASYNC_SUBMIT"), 0));
+    if (nwii::nx::gpubusy::enabled_from_env(std::getenv("NWIIU_NX_GPU_BUSY"))) {
+        d->busy_mem = d->host.allocate(d->dev, 32u * 1024u, 32);
+        if (d->busy_mem && d->busy_mem.cpu()) {
+            std::memset(d->busy_mem.cpu(), 0, d->busy_mem.size);
+            d->busy_slots = 1024;
+            nwii::nx::log("nxsync: GPU busy timestamps on (NWIIU_NX_GPU_BUSY, %u slots)", d->busy_slots);
+        }
+    }
     nwii::nx::log("nxspeed2: async submit depth=%u (NWIIU_NX_ASYNC_SUBMIT, 0 = wait idle per submit)", d->ring.depth());
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
     d->dksh_dir = dir && dir[0] ? dir : "/switch/nxport-yoshi/dksh";
@@ -1329,6 +1355,12 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     cb->draws = 0;
     ++d->open_cmdbufs;
     cmd_add_mem(cb, cb->cmd, kCmdChunk);
+    if (d->busy_slots != 0) {  // nxsync NWIIU_NX_GPU_BUSY: top-of-pipe timestamp at the start of the buffer
+        if (cb->busy_slot < 0 && d->busy_next < d->busy_slots) cb->busy_slot = int(d->busy_next++);
+        if (cb->busy_slot >= 0)
+            dkCmdBufReportCounter(cb->cmd, DkCounter_TimestampPipelineTop,
+                                  d->busy_mem.gpu() + uint64_t(cb->busy_slot) * 32);
+    }
     dkCmdBufBindImageDescriptorSet(cb->cmd, d->image_desc.gpu(), kImageDescriptors);
     dkCmdBufBindSamplerDescriptorSet(cb->cmd, d->sampler_desc.gpu(), kSamplerDescriptors);
     return cb;
@@ -1347,6 +1379,10 @@ static uint64_t finish(SDL_GPUCommandBuffer* cb) {
                 dkMemBlockFlushCpuCache(a.block->mem, uint32_t(a.offset), cb->uniform_used[i]);
             cb->uniform_used[i] = 0;
         }
+    }
+    if (d->busy_slots != 0 && cb->busy_slot >= 0) {  // nxsync NWIIU_NX_GPU_BUSY: end-of-pipe timestamp
+        dkCmdBufReportCounter(cb->cmd, DkCounter_Timestamp, d->busy_mem.gpu() + uint64_t(cb->busy_slot) * 32 + 16);
+        cb->busy_armed = true;
     }
     const DkCmdList list = dkCmdBufFinishList(cb->cmd);
     dkQueueSubmitCommands(d->queue, list);

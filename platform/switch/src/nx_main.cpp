@@ -21,6 +21,7 @@
 #include <array>
 #include "nx/features_line.h"
 #include "nx/bench.h"
+#include "nx/gpu_busy.h"
 #include "runtime/exec_counters.h"
 #include "nx/nx_platform.h"
 #include "nx/boot_log.h"
@@ -830,6 +831,13 @@ void run_title(void*) {
                                 double(gst.map_waits - last_w.map_waits) / fr,
                                 static_cast<unsigned long long>(gst.inflight_max),
                                 static_cast<unsigned long long>(gst.cycle_allocs));
+                        if (gst.gpu_busy_spans != last_w.gpu_busy_spans) {  // nxsync NWIIU_NX_GPU_BUSY
+                            const uint64_t busy = gst.gpu_busy_ns - last_w.gpu_busy_ns;
+                            nx::log("nxsync: %s swap=%llu gpu_busy_ms_f=%.2f gpu_busy_pct=%.1f spans_f=%.1f wall_ms_f=%.2f",
+                                    bench_tag, static_cast<unsigned long long>(sw), double(busy) / 1e6 / fr,
+                                    nx::gpubusy::busy_pct(busy, bw.wall_ms),
+                                    double(gst.gpu_busy_spans - last_w.gpu_busy_spans) / fr, bw.wall_ms / fr);
+                        }
                         last_w = gst;
                         // nxguest: lean-loop re-entries / exits by cause per frame (NWIIU_EXIT_CAUSES=1)
                         if (const char* ec = std::getenv("NWIIU_EXIT_CAUSES"); ec != nullptr && ec[0] == '1') {
