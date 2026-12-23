@@ -4,6 +4,7 @@
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/audio_cost.h"
 #include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
 #include "runtime/cafe_boss_offline.h"
@@ -2326,6 +2327,7 @@ void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
 
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
     if (data == kAxFinalMixData[0]) {
+        const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
         aux_processed_ = {};
         if (audio_silent_) {
             advance_audio_frame_silent();
@@ -2338,6 +2340,7 @@ void CafeRuntime::prepare_audio_frame(uint32_t data) {
 
 void CafeRuntime::capture_audio_frame(uint32_t data) {
     if (audio_silent_) return;
+    const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
     size_t device = 0;
     while (device < kAxFinalMixData.size() &&
            kAxFinalMixData[device] != data) {

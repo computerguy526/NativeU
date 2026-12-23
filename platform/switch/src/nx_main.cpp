@@ -23,6 +23,7 @@
 #include "nx/boot_log.h"
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
+#include "runtime/audio_cost.h"
 #include "runtime/thread_role.h"
 #include <malloc.h>
 #include "nx/nx_present.h"
@@ -832,6 +833,19 @@ void run_title(void*) {
                     if (++last_al % 2 == 0) nx::log("%s", al);
                 }
                 if (mb_mode != mb::Mode::off) memgov_line("beat");
+                {   // nxaudio: host AX mix-path time on the guest thread since the last beat (runtime/audio_cost.h)
+                    static runtime::audiocost::Totals last_cost{};
+                    static uint64_t last_cost_swap = 0;
+                    const runtime::audiocost::Totals now_cost = runtime::audiocost::read();
+                    const uint64_t sw = swaps();
+                    if (now_cost.calls != last_cost.calls && sw > last_cost_swap) {
+                        const auto r = runtime::audiocost::rate(last_cost, now_cost, sw - last_cost_swap);
+                        nx::log("nxaudio: mix ms/swap=%.3f calls/swap=%.1f us/call=%.1f swaps=%llu", r.ms_per_swap,
+                                r.calls_per_swap, r.us_per_call, static_cast<unsigned long long>(sw));
+                    }
+                    last_cost = now_cost;
+                    last_cost_swap = sw;
+                }
                 nx::boot_markf("beat instr=%llu swaps=%llu", static_cast<unsigned long long>(executed),
                                static_cast<unsigned long long>(swaps()));
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
