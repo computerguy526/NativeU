@@ -132,8 +132,10 @@ void expect_section(const std::function<void(void*, size_t)>& read, std::string_
     if (tag != name)
         throw state::StateError("state archive: expected section '" + std::string(name) + "'");
 }
-#if __has_include("runtime/code_patch.h")
-using CodeOriginal = code_patch::Unapplied;  // map60: code pages hold the original words in a state
+// map60 (Mac play line only): code pages hold the original words in a state. Keyed on the include this
+// file makes itself, not on the header being present in the tree (a stale header broke the Switch line).
+#if defined(NWII_STATE_CODE_PATCH)
+using CodeOriginal = code_patch::Unapplied;
 #else
 struct CodeOriginal {
     explicit CodeOriginal(GuestMemory&) {}
