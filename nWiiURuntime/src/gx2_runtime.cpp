@@ -2609,8 +2609,14 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
     }
     if (copy) {
         recorded_display_lists_.try_emplace(it, destination, std::move(*copy));
+        dl_page_sync(destination);
         retire_stale_display_lists();
     }
+}
+
+void Gx2Runtime::enable_dl_page_map() {
+    dl_pages_.enable();
+    dl_page_rebuild();
 }
 
 bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) const {
@@ -5163,6 +5169,7 @@ runtime.register_handler(
                 entry.live_barrier = live_ticket_();
             entry.last_used = state_.swap_count;
             entry.recorded_swap = state_.swap_count;
+            dl_page_sync(display_list.address);
             ++stat_lists_recorded_;
             retire_stale_display_lists();
             if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
@@ -7383,6 +7390,7 @@ void Gx2Runtime::state_io(state::Archive& ar) {
     // (the frame pin, if on, re-applies its floor at the next swap).
     guest_swap_interval_ = state_.swap_interval;
     frame_pinned_ = false;
+    dl_page_rebuild();
     replay_quarantine_.clear();
     for (const auto& [capacity, address] : quarantine) arena_add_free(capacity, address);
     g_synth.fast_cache.clear();

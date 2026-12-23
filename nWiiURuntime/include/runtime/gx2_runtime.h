@@ -12,6 +12,7 @@
 #include "runtime/frame_target.h"
 #include "runtime/display_list_arena.h"
 #include "runtime/executor.h"
+#include "runtime/hot_imports.h"
 #include "runtime/gx2_sampler_value.h"
 #include <cstddef>
 #include <functional>
@@ -512,6 +513,15 @@ public:
     // Called only after a successful guest memory copy. A complete recorded
     // command list travels with its bytes, independently of its old storage.
     void on_guest_copy(uint32_t destination, uint32_t source, uint32_t count);
+    // pmstall NWIIU_HOT_IMPORT=copy: per-page map of the recorded display lists (hot_imports.h DlPageMap), kept under
+    // the HLE gate wherever the table changes. dl_copy_clear: on_guest_copy(destination, source, count) would do
+    // nothing (no recorded list on any page of either range), readable without the gate. Off (never enabled):
+    // always false.
+    void enable_dl_page_map();
+    bool dl_copy_clear(uint32_t destination, uint32_t source, uint32_t count) const {
+        return dl_pages_.clear_range(source, count) && dl_pages_.clear_range(destination, count);
+    }
+    const DlPageMap& dl_page_map() const { return dl_pages_; }
     bool copy_scan_buffer(uint32_t target, std::span<uint8_t> output) const;
     const Gx2State& state() const { return state_; }
     // nustate (savestate.h): GX2 HLE state (registers, contexts, recorded
@@ -850,7 +860,31 @@ private:
             auto& slot = list_index_->slot(it->first);
             if (slot.address == it->first) slot = {};
         }
-        return recorded_display_lists_.erase(it);
+        const uint32_t address = it->first;
+        auto next = recorded_display_lists_.erase(it);
+        dl_page_sync(address);
+        return next;
+    }
+    // pmstall: bring the page map in line with the table entry at `address` (present: its size, at least 1 byte).
+    DlPageMap dl_pages_;
+    std::map<uint32_t, uint32_t> dl_marked_;
+    void dl_page_sync(uint32_t address) {
+        if (!dl_pages_.enabled()) return;
+        const auto it = recorded_display_lists_.find(address);
+        const uint32_t now = it == recorded_display_lists_.end() ? 0u : std::max<uint32_t>(it->second.size, 1u);
+        const auto marked = dl_marked_.find(address);
+        const uint32_t was = marked == dl_marked_.end() ? 0u : marked->second;
+        if (now == was) return;
+        dl_pages_.add(address, now);  // add first: no window in which a covered page reads 0
+        dl_pages_.remove(address, was);
+        if (now == 0) dl_marked_.erase(marked);
+        else dl_marked_[address] = now;
+    }
+    void dl_page_rebuild() {
+        if (!dl_pages_.enabled()) return;
+        dl_pages_.clear();
+        dl_marked_.clear();
+        for (const auto& [address, list] : recorded_display_lists_) dl_page_sync(address);
     }
     uint64_t last_display_list_gc_swap_{};
     uint64_t last_arena_class_report_swap_{};

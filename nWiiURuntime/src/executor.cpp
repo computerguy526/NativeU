@@ -277,6 +277,11 @@ void Executor::register_hle(uint32_t address, HleHandler handler) {
     }
 }
 
+void Executor::register_fast_hle(uint32_t address, FastHleBinding binding) {
+    if (binding.fn == nullptr) return;
+    fast_hle_.insert_or_assign(address, binding);
+}
+
 // gx2lean NWIIU_GX2_LEAN=import: direct-mapped, per host thread cache of the
 // two map lookups. Both maps only grow (entries are never erased, std::map
 // nodes never move), so a slot stays valid while both sizes are unchanged;
@@ -286,13 +291,17 @@ namespace {
 // (which also reads the binding's leaf class).
 thread_local ImportCache<1024, 2> t_import_cache;
 thread_local uint64_t t_leaf_import_calls = 0;
+thread_local uint64_t t_hot_fast_calls = 0;
+thread_local uint64_t t_hot_fast_declines = 0;
 } // namespace
 
 uint64_t leaf_import_calls() { return t_leaf_import_calls; }
+uint64_t hotimport::fast_calls() { return t_hot_fast_calls; }
+uint64_t hotimport::fast_declines() { return t_hot_fast_declines; }
 
 void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
                                     const HleHandler*& handler) const {
-    const auto* binding = t_import_cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_);
+    const auto* binding = t_import_cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_, &fast_hle_);
     import = binding ? binding->target : nullptr;
     handler = binding ? binding->handler : nullptr;
 }
@@ -1399,18 +1408,35 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     // carries the class) and no handler wrapper that records shared state.
     const bool leaf_imports = imports && leafimport::enabled() &&
                               !startup_trace::enabled();
-    const auto lean_import_call = [this, leaf_imports](CPUContext& cpu) -> bool {
+    // pmstall NWIIU_HOT_IMPORT (hot_imports.h): gate-free fast handlers, same
+    // preconditions as the leaf imports (they bypass the handler wrappers).
+    const bool hot_imports = imports && hotimport::any() &&
+                             !startup_trace::enabled();
+    const auto lean_import_call = [this, leaf_imports, hot_imports](CPUContext& cpu) -> bool {
         const ImportTarget* import_target = nullptr;
         const HleHandler* import_handler = nullptr;
         bool gate_free = false;
         if (gx2lean::on(gx2lean::kImport)) {
             const auto* binding = t_import_cache.lookup(
-                cpu.pc, image_.imports, hle_handlers_, import_cache_id_);
+                cpu.pc, image_.imports, hle_handlers_, import_cache_id_, &fast_hle_);
             if (binding != nullptr) {
                 import_target = binding->target;
                 import_handler = binding->handler;
                 gate_free = binding->leaf == leafimport::Kind::gate_free &&
                             leaf_imports;
+                if (hot_imports && binding->fast.fn != nullptr && import_handler != nullptr) {
+                    // Completed: the same return through lr as return_to_lr;
+                    // declined: nothing was touched, the gated handler runs.
+                    if (binding->fast.fn(binding->fast.context, cpu, image_.memory)) {
+                        cpu.current_instruction.reset();
+                        ++t_lean_import_calls;
+                        ++t_hot_fast_calls;
+                        framecost::census_hit(cpu.lr);
+                        cpu.pc = cpu.lr;
+                        return true;
+                    }
+                    ++t_hot_fast_declines;
+                }
             }
         } else if (const auto import = image_.imports.find(cpu.pc);
                    import != image_.imports.end()) {

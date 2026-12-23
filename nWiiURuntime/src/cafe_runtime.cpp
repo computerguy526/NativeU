@@ -2664,6 +2664,10 @@ void CafeRuntime::register_imports(
 
             if (handler != module->second.end()) {
                 executor.register_hle(address, handler->second);
+                if (const auto fast = fast_handlers_.find(target.module + "::" + target.symbol);
+                    fast != fast_handlers_.end()) {
+                    executor.register_fast_hle(address, fast->second);
+                }
                 continue;
             }
         }

@@ -277,6 +277,15 @@ add_executable(leaf_import_test tests/leaf_import_test.cpp)
 target_link_libraries(leaf_import_test PRIVATE nwiiu_runtime)
 target_include_directories(leaf_import_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME leaf_import_test COMMAND leaf_import_test)
+# pmstall NWIIU_HOT_IMPORT: gate-free memcpy / OSFastMutex fast paths (differential vs the gated handlers, display-list
+# page map, three-core programs cooperative and parallel).
+add_executable(hot_import_test tests/hot_import_test.cpp)
+target_link_libraries(hot_import_test PRIVATE nwiiu_runtime)
+target_include_directories(hot_import_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME hot_import_coop_test COMMAND hot_import_test 1)
+add_test(NAME hot_import_2_test COMMAND hot_import_test 2)
+add_test(NAME hot_import_3_test COMMAND hot_import_test 3)
+set_tests_properties(hot_import_coop_test hot_import_2_test hot_import_3_test PROPERTIES TIMEOUT 120)
 set_tests_properties(lean_import_census_test PROPERTIES
     ENVIRONMENT "NWIIU_HLE_CENSUS=1")
 add_test(NAME chain_gate_env_chain_test COMMAND chain_gate_test env_chain)

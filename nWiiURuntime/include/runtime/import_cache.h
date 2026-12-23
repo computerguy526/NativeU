@@ -19,6 +19,8 @@ struct ImportBinding {
     const HleHandler* handler;
     // nximport: leafimport::classify of the import, computed once per slot fill.
     leafimport::Kind leaf;
+    // pmstall NWIIU_HOT_IMPORT: the import's gate-free fast handler (fn null = none).
+    FastHleBinding fast;
 };
 
 // One cache per executor run or host thread. The import and handler maps
@@ -31,14 +33,17 @@ class ImportCache {
 public:
     const ImportBinding* lookup(
         uint32_t pc, const decltype(ExecutionImage::imports)& imports,
-        const std::map<uint32_t, HleHandler>& handlers, uint64_t owner = 0) {
+        const std::map<uint32_t, HleHandler>& handlers, uint64_t owner = 0,
+        const std::map<uint32_t, FastHleBinding>* fast = nullptr) {
+        const size_t fast_size = fast ? fast->size() : 0;
         if (owner_ != owner || imports_ != imports.size() ||
-            handlers_ != handlers.size()) [[unlikely]] {
+            handlers_ != handlers.size() || fast_ != fast_size) [[unlikely]] {
             owner_ = owner;
             imports_ = imports.size();
             handlers_ = handlers.size();
+            fast_ = fast_size;
             gap_end_ = 0;
-            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none});
+            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none, {}});
         }
 
         // Mix module pages into the stub index. Compare the complete PC
@@ -55,16 +60,20 @@ public:
             return nullptr;
         }
         const auto handler = handlers.find(pc);
+        FastHleBinding fast_binding{};
+        if (fast != nullptr) {
+            if (const auto f = fast->find(pc); f != fast->end()) fast_binding = f->second;
+        }
         slot = {pc, &target->second,
                 handler == handlers.end() ? nullptr : &handler->second,
-                leafimport::classify(target->second.module, target->second.symbol)};
+                leafimport::classify(target->second.module, target->second.symbol), fast_binding};
         return &slot;
     }
 
 private:
     uint64_t owner_{}, gap_begin_{}, gap_end_{};
     // Force initialisation even if the first lookup has two empty maps.
-    size_t imports_{SIZE_MAX}, handlers_{};
+    size_t imports_{SIZE_MAX}, handlers_{}, fast_{};
     std::array<ImportBinding, Slots> slots_;
 };
 
