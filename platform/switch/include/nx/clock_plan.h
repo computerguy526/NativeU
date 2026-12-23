@@ -7,6 +7,7 @@
 //                           its minimum) while the title boots: shader prewarm + the guest's start, until the GPU
 //                           has drawn kBoostDrawsOff draws in total (the first real pictures); then normal mode.
 //   NWIIU_NX_LOAD_BOOST=1    (nxboost, default off) the same boost mode, but for every LOAD: on while the boot runs
+//                           (best5c: an episode boosts only while no present comes for the stall threshold)
 //                           (until kBoostDrawsOff draws) and while a LOAD-BLOCK episode is open; Normal when it
 //                           closes. Caps: kBoostMaxMs continuous, then kBoostCooldownMs off. Always Normal at
 //                           exit / applet focus loss. Supersedes NWIIU_NX_BOOST_LOAD when both are set.
@@ -125,7 +126,12 @@ struct LoadBoost {
     // A stall: no present for the stall threshold. (cadence is kept for the log/tests only; it no longer holds the boost.)
     bool gap_stall(uint64_t now_ms) const {
         if (!gap_mode || !seen_present) return false;
-        return now_ms - last_present_ms >= stall_threshold();  // any present ends it
+        return presents_stopped(now_ms);
+    }
+    // best5c (all modes): no present for the stall threshold (true before the first present). FastLoad drops the GPU
+    // to minimum, so it only helps while nothing renders: hw22/hw23 scenes ran 1.4-3 fps boosted, 7-10 after.
+    bool presents_stopped(uint64_t now_ms) const {
+        return !seen_present || now_ms - last_present_ms >= stall_threshold();  // any present ends it
     }
     // want_load: a LOAD-BLOCK episode is open. draws_total: GPU draws so far (boot ends at kBoostDrawsOff).
     int step(uint64_t now_ms, bool want_load, uint64_t draws_total) {
@@ -133,7 +139,8 @@ struct LoadBoost {
         if (!enabled) return 0;
         if (suspended) return on ? (++transitions, -1) : 0;
         const bool stall = gap_stall(now_ms);
-        const bool want = want_load || !boot_done || stall;
+        // a LOAD-BLOCK episode only boosts while the presents have stopped (best5c; it used to hold through renders)
+        const bool want = (want_load && presents_stopped(now_ms)) || !boot_done || stall;
         if (on) {
             if (!want) return ++transitions, -1;
             if (now_ms - on_since >= kBoostMaxMs) {

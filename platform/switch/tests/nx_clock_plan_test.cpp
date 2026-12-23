@@ -112,10 +112,19 @@ int main() {
         f.tick(on_at + kBoostMaxMs, false, p); CHECK(!f.boosted && f.b.caps == 1);
         f.tick(on_at + kBoostMaxMs + 1000, false, p); CHECK(!f.boosted);  // cooldown while still stalled
         f.tick(on_at + kBoostMaxMs + kBoostCooldownMs, false, p); CHECK(f.boosted);
-        // a LOAD-BLOCK episode keeps it on even with a normal cadence; gap mode off = =1 behaviour
+        // best5c: an open LOAD-BLOCK episode no longer holds the boost while frames render (hw22/hw23: hub 2.3 fps
+        // boosted -> 9.8 after); it boosts only once the presents stop, and drops at the first present
         Fake g; g.b.enabled = true; g.b.gap_mode = true; t = 0; p = 0;
         for (int i = 0; i < 10; ++i) g.tick(t += 33, true, ++p);
-        CHECK(g.boosted && g.b.gap_boosts == 0);
+        CHECK(!g.boosted && g.calls == 0);
+        Fake m1; m1.b.enabled = true; t = 0; p = 0;  // mode 1 (gap_mode off): same rule for its load episodes
+        for (int i = 0; i < 30; ++i) m1.tick(t += 300, true, ++p);  // a slow scene rendering inside an episode
+        CHECK(!m1.boosted && m1.calls == 0);
+        for (int k = 0; k < 25; ++k) m1.tick(t += 50, true, p);    // the presents stop (file load)
+        CHECK(m1.boosted);
+        m1.tick(t += 50, true, ++p); CHECK(!m1.boosted);           // first present: off, episode still open
+        for (int k = 0; k < 25; ++k) m1.tick(t += 50, false, p);   // no episode: mode 1 never gap-boosts
+        CHECK(!m1.boosted && m1.b.gap_boosts == 0);
         Fake h; h.b.enabled = true; t = 0; p = 0;
         h.tick(t += 33, false, ++p); h.tick(t += 5000, false, p); CHECK(!h.boosted);
         // HW 12-23 regression: a steady slow scene (title at ~3.5 fps, 285 ms frames, polled every 50 ms by the
