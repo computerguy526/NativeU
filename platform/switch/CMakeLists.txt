@@ -155,6 +155,19 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
     target_include_directories(yoshi_nx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx PRIVATE nwiiu_sdl_nx)
+    # nxcode: an export made with `--hot-order ... --hot-tiers` carries hot_sections.ld (the hot parts of the profile's
+    # tier 0/1 blocks, hottest tier first). GNU ld --section-ordering-file places them at the start of .text; the
+    # NRO header (crt0) has to stay at offset 0, so it is listed first. -DNWIIU_NX_HOT_SECTIONS=OFF links without.
+    option(NWIIU_NX_HOT_SECTIONS "pack the export's hot_sections.ld tiers at the start of .text" ON)
+    if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
+            ".text : {\n  KEEP (*(.crt0))\n${nx_hot_sections}}\n")
+        target_link_options(yoshi_nx PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld")
+        set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        message(STATUS "nxcode: hot sections packed from ${NWIIU_NX_GENERATED}/hot_sections.ld")
+    endif()
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)

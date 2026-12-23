@@ -42,6 +42,8 @@ struct NativeBlockOptions {
     // running; their functions carry NWII_HOT_BLOCK (runtime/hot_layout.h).
     // Empty = unchanged output.
     std::set<uint32_t> hot_blocks;
+    // --hot-tiers (nxcode): blocks of tier 2+ carry NWII_WARM_BLOCK instead.
+    std::set<uint32_t> warm_blocks;
     std::set<uint32_t> leaf_targets;
     // Only supply decoded, unrelocated blocks without hooks/imports/overrides.
     // Supplied targets still have to match the decoded CFG and chain_targets.

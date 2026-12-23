@@ -551,6 +551,11 @@ extern "C" const nwiiu_static_module* nwiiu_static_module_v1() {
     return output.str();
 }
 
+// --hot-tiers (nxcode): tier of the i-th --hot-order entry (0 without tiers).
+unsigned hot_order_tier(const ProjectOptions& options, size_t index) {
+    return index < options.hot_order_tiers.size() ? options.hot_order_tiers[index] : 0u;
+}
+
 std::string program_cmake_source(size_t shard_count, const std::string& prefix,
                                  bool hot_layout = false, bool hot_order = false) {
     const std::string objects = prefix + "-recompiled";
@@ -790,8 +795,16 @@ ProjectSummary generate_native_project(
     if (!options.hot_order.empty()) {
         std::set<uint32_t> starts;
         for (const auto& block : blocks) starts.insert(block.start);
-        for (const uint32_t pc : options.hot_order)
-            if (starts.contains(pc)) block_options.hot_blocks.insert(pc);
+        for (size_t i = 0; i < options.hot_order.size(); ++i) {
+            const uint32_t pc = options.hot_order[i];
+            if (!starts.contains(pc) || block_options.hot_blocks.contains(pc) ||
+                block_options.warm_blocks.contains(pc))
+                continue;  // first mention wins
+            if (hot_order_tier(options, i) <= 1)
+                block_options.hot_blocks.insert(pc);
+            else
+                block_options.warm_blocks.insert(pc);
+        }
     }
     if (options.chain_blocks) {
         block_options.chain = true;
@@ -1032,17 +1045,24 @@ ProjectSummary generate_native_project(
         std::map<uint32_t, const std::string*> symbols;
         for (const auto& block : translated) symbols.emplace(block.block.start, &block.symbol);
         std::set<uint32_t> seen;
-        std::string macho, elf;
-        for (const uint32_t pc : options.hot_order) {
+        std::string macho, elf, sections;
+        for (size_t i = 0; i < options.hot_order.size(); ++i) {
+            const uint32_t pc = options.hot_order[i];
             const auto found = symbols.find(pc);
             if (found == symbols.end() || !seen.insert(pc).second) continue;
             macho += "_" + *found->second + "\n";
             elf += *found->second + "\n";
+            // --hot-tiers: GCC names the hot part of an `hot` function
+            // .text.hot.<symbol> under -ffunction-sections.
+            if (!options.hot_order_tiers.empty() && hot_order_tier(options, i) <= 1)
+                sections += "  *(.text.hot." + *found->second + ")\n";
             ++hot_blocks;
         }
         if (hot_blocks != 0) {
             files.emplace_back("hot_order.txt", std::move(macho));
             files.emplace_back("hot_order.elf.txt", std::move(elf));
+            if (!sections.empty())
+                files.emplace_back("hot_sections.ld", std::move(sections));
         }
     }
     files.emplace_back("program.cmake",

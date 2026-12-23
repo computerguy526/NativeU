@@ -35,9 +35,16 @@
 #define NWII_HL_INLINE
 #endif
 #define NWII_HL_COLD __attribute__((cold, noinline))
+//
+// NWII_WARM_BLOCK (nxcode, `--hot-tiers`): profile tier 2 (ran, but outside
+// the 99.9 % of block entries). GCC/ELF: attribute hot only, so the block
+// joins .text.hot.* behind the packed tiers 0/1 (hot_sections.ld) and keeps
+// the build's -Os code (hot alone does not change the code at -Os).
 #if defined(__GNUC__) && !defined(__clang__) && defined(__ELF__)
 #define NWII_HOT_BLOCK \
     __attribute__((hot, optimize("O2", "reorder-blocks-and-partition")))
+#define NWII_WARM_BLOCK __attribute__((hot))
 #else
 #define NWII_HOT_BLOCK
+#define NWII_WARM_BLOCK
 #endif
