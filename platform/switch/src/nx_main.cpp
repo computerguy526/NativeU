@@ -174,13 +174,16 @@ void load_boost_step(uint64_t draws_total) {
         if (g_boost_suspend.load()) g_lboost.suspend(); else g_lboost.resume();
     }
     const uint64_t now = boost_now_ms();
-    const int d = g_lboost.step(now, nwii::runtime::loadblock::episode_open_flag().load(std::memory_order_relaxed), draws_total);
+    g_lboost.note_presents(now, nx_sdl_presents());
+    const bool load_open = nwii::runtime::loadblock::episode_open_flag().load(std::memory_order_relaxed);
+    const int d = g_lboost.step(now, load_open, draws_total);
     if (d == 0) return;
     const Result rc = appletSetCpuBoostMode(d > 0 ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
     g_lboost.applied(d, R_SUCCEEDED(rc), now);
     g_boost_hold = g_lboost.on;
-    nwii::nx::boot_markf("LOAD-BOOST %s swap=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu%s",
-                         d > 0 ? "on" : "off", static_cast<unsigned long long>(nx_sdl_presents()),
+    nwii::nx::boot_markf("LOAD-BOOST %s%s swap=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu%s",
+                         d > 0 ? "on" : "off", d > 0 ? (load_open ? " (load)" : g_lboost.gap_stall(now) ? " (gap)" : " (boot)") : "",
+                         static_cast<unsigned long long>(nx_sdl_presents()),
                          static_cast<unsigned long long>(now), rc, static_cast<unsigned long long>(draws_total),
                          static_cast<unsigned long long>(g_lboost.transitions), static_cast<unsigned long long>(g_lboost.caps),
                          g_lboost.enabled ? "" : " (giving up: call keeps failing)");
@@ -977,12 +980,16 @@ int main(int, char**) {
             g_cpu_clock.start(hz);
         else if (const char* v = std::getenv("NWIIU_NX_CPU_MHZ"); v != nullptr && v[0] != '\0')
             nx::boot_markf("cpu: NWIIU_NX_CPU_MHZ=%s is not a stock rate (1020..1785): clock unchanged", v);
-        if (nwii::nx::clockplan::flag_on(std::getenv("NWIIU_NX_LOAD_BOOST"))) {
+        if (const int lb = nwii::nx::clockplan::parse_load_boost(std::getenv("NWIIU_NX_LOAD_BOOST")); lb != 0) {
             g_lboost.enabled = true;
+            g_lboost.gap_mode = lb == 2;
+            if (const char* g = std::getenv("NWIIU_NX_LOAD_BOOST_GAP_MS"); g != nullptr && std::atoi(g) >= 50)
+                g_lboost.gap_ms = static_cast<uint64_t>(std::atoi(g));
             g_boost.requested = false;  // the load boost covers the boot too
             appletHook(&g_boost_cookie, load_boost_applet_hook, nullptr);
             g_boost_hooked = true;
-            nx::boot_markf("LOAD-BOOST armed (cap %llu s, cooldown %llu s; hos>=7.0: %d)",
+            nx::boot_markf("LOAD-BOOST armed (mode %d, gap %llu ms, cap %llu s, cooldown %llu s; hos>=7.0: %d)", lb,
+                           static_cast<unsigned long long>(g_lboost.gap_ms),
                            static_cast<unsigned long long>(nwii::nx::clockplan::kBoostMaxMs / 1000),
                            static_cast<unsigned long long>(nwii::nx::clockplan::kBoostCooldownMs / 1000),
                            hosversionAtLeast(7, 0, 0) ? 1 : 0);
