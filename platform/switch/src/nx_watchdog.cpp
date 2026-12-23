@@ -175,8 +175,9 @@ void watchdog_start(const void* machine) {
     g_stage_tick.store(armGetSystemTick());
     appletHook(&g_hook_cookie, applet_hook, nullptr);
     // Sync thread: below the audio pump, above workers/loaders; sleeps 1 s between syncs.
-    if (R_SUCCEEDED(threadCreate(&g_sync_thread, sync_main, nullptr, nullptr, 0x8000, 0x2D, 2)))
-        threadStart(&g_sync_thread);
+    if (R_SUCCEEDED(threadCreate(&g_sync_thread, sync_main, nullptr, nullptr, 0x8000, 0x2D, 2)) &&
+        R_SUCCEEDED(threadStart(&g_sync_thread)))
+        log_sync_thread_started();
     auto* d = new watchdog::Detector;
     d->stall_ms = watchdog::stall_ms_from(std::getenv("NWIIU_NX_WATCHDOG_MS"));
     if (d->stall_ms == 0 && !overlay::enabled()) {
