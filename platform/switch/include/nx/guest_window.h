@@ -115,6 +115,42 @@ private:
     std::vector<Slab> slabs_;
 };
 
+// nxwindow (2026-12-23): commit granule of the code-memory window, NWIIU_NX_WINDOW_GRANULE_KB = 64..2048, a power
+// of two (default 2048 = 2 MiB, the nxmem behaviour). Smaller granules back closer to the touched set (2 MiB held
+// 3-4x the touched bytes in nxmem's Ryujinx runs: ~880 MiB at 1-1) at the cost of more svcMapProcessCodeMemory calls;
+// the kernel merges neighbouring blocks of equal state and the slab keeps the sources contiguous, so the kernel
+// memory-block count does not grow with the piece count. The physical backend always uses 2 MiB.
+constexpr uint64_t kWindowGranuleDefault = uint64_t{2} << 20;
+constexpr uint64_t kWindowGranuleMin = uint64_t{64} << 10;
+inline uint64_t parse_window_granule(const char* kb) {
+    if (kb == nullptr || kb[0] == '\0') return kWindowGranuleDefault;
+    uint64_t v = 0;
+    for (const char* p = kb; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9' || v > (uint64_t{1} << 20)) return kWindowGranuleDefault;
+        v = v * 10 + static_cast<uint64_t>(*p - '0');
+    }
+    const uint64_t bytes = v << 10;
+    if (bytes < kWindowGranuleMin || bytes > kWindowGranuleDefault || (bytes & (bytes - 1)) != 0) {
+        return kWindowGranuleDefault;
+    }
+    return bytes;
+}
+
+// Window layout (memory.cpp's arena): attribute table (1 MiB) first, then the 4 GiB guest space, so guest address
+// `a` lives at window offset 1 MiB + a (host = base + 1 MiB + a, the same flat formula as the Mac arena: the
+// generated code needs no change). Helpers for the commit bookkeeping and its tests.
+constexpr uint64_t kWindowAttrBytes = uint64_t{1} << 20;
+constexpr uint64_t window_offset_of_guest(uint32_t guest) { return kWindowAttrBytes + guest; }
+// First and last granule index that back guest bytes [guest, guest + size) (size > 0).
+struct GranuleSpan {
+    uint64_t first{};
+    uint64_t last{};
+};
+constexpr GranuleSpan guest_granules(uint32_t guest, uint64_t size, uint64_t granule) {
+    const uint64_t at = window_offset_of_guest(guest);
+    return {at / granule, (at + size - 1) / granule};
+}
+
 // One svcMapProcessCodeMemory piece (for svcUnmapProcessCodeMemory at release).
 struct CodeMemPiece {
     uint64_t dst;  // window address

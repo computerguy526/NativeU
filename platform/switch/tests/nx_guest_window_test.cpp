@@ -101,6 +101,74 @@ void test_give_back() {
     check(s.take(G) == b + G, "only the last piece can go back");
     check(s.taken_bytes() == 3 * G, "taken after give_back");
 }
+
+// nxwindow: NWIIU_NX_WINDOW_GRANULE_KB parsing.
+void test_granule_word() {
+    using nwii::nx::kWindowGranuleDefault;
+    using nwii::nx::parse_window_granule;
+    check(parse_window_granule(nullptr) == kWindowGranuleDefault, "unset = 2 MiB");
+    check(parse_window_granule("") == kWindowGranuleDefault, "empty = 2 MiB");
+    check(parse_window_granule("2048") == (uint64_t{2} << 20), "2048 KiB");
+    check(parse_window_granule("256") == (uint64_t{256} << 10), "256 KiB");
+    check(parse_window_granule("64") == (uint64_t{64} << 10), "64 KiB = minimum");
+    check(parse_window_granule("32") == kWindowGranuleDefault, "below 64 KiB -> default");
+    check(parse_window_granule("4096") == kWindowGranuleDefault, "above 2 MiB -> default");
+    check(parse_window_granule("192") == kWindowGranuleDefault, "not a power of two -> default");
+    check(parse_window_granule("12x") == kWindowGranuleDefault, "junk -> default");
+    check(parse_window_granule("99999999999999999999") == kWindowGranuleDefault, "overflow -> default");
+}
+
+// nxwindow: guest address -> window offset and granules. Synthetic Wii U regions: MEM2 (0x10000000..0x50000000),
+// foreground bucket (0xE0000000, 40 MiB), MEM1 (0xF4000000, 32 MiB), the top of the 4 GiB space.
+void test_guest_mapping() {
+    using nwii::nx::guest_granules;
+    using nwii::nx::kWindowAttrBytes;
+    using nwii::nx::window_offset_of_guest;
+    check(window_offset_of_guest(0) == kWindowAttrBytes, "guest 0 right after the 1 MiB attribute table");
+    check(window_offset_of_guest(0xFFFFFFFFu) == kWindowAttrBytes + 0xFFFFFFFFull, "top byte inside 4 GiB + 1 MiB");
+    check(window_offset_of_guest(0xFFFFFFFFu) < (uint64_t{1} << 32) + kWindowAttrBytes, "window size bound");
+    for (uint64_t gran : {uint64_t{64} << 10, uint64_t{256} << 10, uint64_t{2} << 20}) {
+        // The attribute table never shares a granule with guest byte 0 except at 2 MiB (1 MiB table + 1 MiB guest).
+        const auto g0 = guest_granules(0, 1, gran);
+        check(g0.first == kWindowAttrBytes / gran, "guest 0 granule");
+        // MEM1: 32 MiB at 0xF4000000; 0xF4000000 + 1 MiB is gran-aligned for every pow2 granule <= 1 MiB.
+        const auto m1 = guest_granules(0xF4000000u, uint64_t{32} << 20, gran);
+        check(m1.last - m1.first + 1 == ((uint64_t{32} << 20) / gran) + (gran > kWindowAttrBytes ? 1 : 0),
+              "MEM1 granule count (2 MiB: offset by the 1 MiB table, one extra granule)");
+        // Every granule start is gran-aligned inside the window, and the span covers the region exactly.
+        check(m1.first * gran <= window_offset_of_guest(0xF4000000u), "MEM1 first granule starts at/below");
+        check((m1.last + 1) * gran >= window_offset_of_guest(0xF4000000u) + (uint64_t{32} << 20), "MEM1 covered");
+        // Foreground bucket and MEM2 region boundaries: a single byte at each edge lands in one granule.
+        for (uint32_t edge : {0x10000000u, 0x4FFFFFFFu, 0xE0000000u, 0xE27FFFFFu}) {
+            const auto e = guest_granules(edge, 1, gran);
+            check(e.first == e.last, "one byte = one granule");
+            check(e.first * gran <= window_offset_of_guest(edge) && window_offset_of_guest(edge) < (e.first + 1) * gran,
+                  "edge byte inside its granule");
+        }
+        // A 4-byte access straddling a granule boundary needs two granules.
+        const uint64_t boundary = 8 * gran;  // window offset
+        const auto st = guest_granules(static_cast<uint32_t>(boundary - kWindowAttrBytes - 2), 4, gran);
+        check(st.last == st.first + 1, "straddling access = two granules");
+        // Top of the guest space stays inside the window's granules.
+        const auto top = guest_granules(0xFFFFFFFCu, 4, gran);
+        check((top.last + 1) * gran >= window_offset_of_guest(0xFFFFFFFFu) + 1, "top covered");
+        check(top.last < (((uint64_t{1} << 32) + kWindowAttrBytes + gran - 1) / gran), "top inside the window");
+    }
+}
+
+// nxwindow: slabs with a small granule stay contiguous and granule-aligned (the source side of consecutive pieces is
+// one heap range: the kernel merges the blocks).
+void test_small_granule_slab() {
+    const uint64_t g = uint64_t{64} << 10;
+    FakeHeap::reset(size_t{1} << 30);
+    BackingSlab<void* (*)(size_t, size_t)> s(FakeHeap::alloc, g, uint64_t{16} << 20);
+    uint8_t* a = s.take(g);
+    uint8_t* b = s.take(3 * g);
+    check(a != nullptr && b == a + g, "64 KiB pieces contiguous");
+    check(reinterpret_cast<uintptr_t>(a) % g == 0, "64 KiB aligned");
+    check(FakeHeap::calls.size() == 1 && FakeHeap::calls[0].first == g, "slab aligned to the granule");
+    check(s.take(g / 2) == nullptr, "half a granule refused");
+}
 }  // namespace
 
 int main() {
@@ -108,6 +176,9 @@ int main() {
     test_slab_carving();
     test_slab_low_memory();
     test_give_back();
+    test_granule_word();
+    test_guest_mapping();
+    test_small_granule_slab();
     FakeHeap::reset(0);
     if (g_failures == 0) std::printf("nx_guest_window_test: ok\n");
     return g_failures == 0 ? 0 : 1;

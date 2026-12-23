@@ -1,7 +1,9 @@
 // nxm2: SDL_Renderer on Horizon = CPU RGBA8 canvases (nx/soft_canvas.h) + the deko3d presenter. NativeU uses
 // SDL_Renderer only for the per-swap 2D composite (scan picture, loading card, overlays), a handful of calls
 // per frame; the guest's GX2 draws go through SDL_GPU (nx_sdl_gpu.cpp).
+#include "nx/nx_platform.h"
 #include "nx/nx_present.h"
+#include "nx/splash.h"
 #include "nx/scan_defer.h"
 #include "nx/sdl_nx.h"
 #include "nx/soft_canvas.h"
@@ -9,12 +11,16 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace soft = nwii::nx::soft;
@@ -57,6 +63,27 @@ struct SDL_Renderer {
 
 namespace {
 std::mutex g_present_mutex;
+
+// ---- nxsplash (NWIIU_SPLASH=1): boot splash picture, no-present stall spinner, black-hold (nx/splash.h) ----
+namespace {
+namespace sp = nwii::nx::splash;
+uint64_t sp_now() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+struct SplashCtl {
+    bool on{false}, synthetic_last{false}, proof{false};
+    std::string path{"/switch/nxport-yoshi/splash.img"};
+    sp::Pick pick;
+    sp::Show show;
+    sp::Stall stall;
+    std::vector<uint8_t> image, held, work, buf;
+    std::atomic<bool> stop{false};
+    std::thread th;
+    int proofs{0};
+};
+SplashCtl g_sp;
+bool env_is(const char* n, const char* v) { const char* e = std::getenv(n); return e && std::strcmp(e, v) == 0; }
+}  // namespace
 SDL_Renderer* g_renderer = nullptr;
 
 NxTexture* tex(SDL_Texture* t) { return reinterpret_cast<NxTexture*>(t); }
@@ -154,6 +181,7 @@ uint64_t nx_sdl_presents() { return g_renderer ? g_renderer->presents : 0; }
 bool nx_sdl_read_back(std::vector<uint8_t>& out) {
     std::lock_guard lock(g_present_mutex);
     if (!g_renderer) return false;
+    if (g_sp.on && g_sp.synthetic_last) return false;  // nxsplash: never dump a splash/spinner frame
     if (g_renderer->gpu_dev) {  // shared queue: serialise with the SDL_GPU shim
         nx_gpu_lock();
         const bool ok = g_renderer->presenter && g_renderer->presenter->read_back(out);
@@ -182,6 +210,143 @@ bool nx_sdl_window_pixels(std::vector<uint8_t>& out, int& w, int& h) {
     return true;
 }
 
+
+// ---- nxsplash device side (all under g_present_mutex; queue work under nx_gpu_lock when the device is shared) ----
+namespace {
+void sp_ensure_presenter(SDL_Renderer* r) {
+    if (r->presenter) return;
+    if (r->gpu_dev) {
+        void *dk_dev = nullptr, *dk_queue = nullptr;
+        nx_gpu_native(r->gpu_dev, &dk_dev, &dk_queue);
+        r->presenter = std::make_unique<nwii::nx::Presenter>(dk_dev, dk_queue);
+    } else {
+        r->presenter = std::make_unique<nwii::nx::Presenter>();
+    }
+}
+void sp_proof(const char* tag, const uint8_t* rgba) {
+    if (!g_sp.proof || g_sp.proofs >= 6) return;
+    ++g_sp.proofs;
+    char path[96];
+    std::snprintf(path, sizeof path, "sdmc:/nxport/splash_%s.ppm", tag);
+    nwii::nx::write_ppm(path, rgba, 1280, 720, 2);
+}
+void sp_present_cpu(SDL_Renderer* r, const uint8_t* rgba, bool spinner, uint64_t now) {
+    sp_ensure_presenter(r);
+    g_sp.work.assign(rgba, rgba + size_t{1280} * 720 * 4);
+    if (spinner) sp::draw_spinner(g_sp.work.data(), 1280, 720, g_sp.stall.spin_frame(now));
+    r->presenter->present_rgba(g_sp.work.data(), 1280, 720);
+    g_sp.synthetic_last = true;
+}
+// Host thread: ~15 Hz. Stall or splash hold -> draw the held picture (or splash) with the spinner, so it moves
+// even while the guest is busy for seconds.
+void sp_tick(SDL_Renderer* r) {
+    std::lock_guard lock(g_present_mutex);
+    const uint64_t now = sp_now();
+    if (!g_sp.stall.tick(now, g_sp.show.holding())) return;
+    if (r->gpu_dev) nx_gpu_lock();
+    if (g_sp.stall.take_began()) {
+        nwii::nx::log("nxsplash: STALL begin (no present for %llu ms) swap=%llu: last frame + spinner",
+                      static_cast<unsigned long long>(sp::kStallMs), static_cast<unsigned long long>(r->presents));
+        if (!g_sp.show.holding() && !g_sp.synthetic_last) {
+            sp_ensure_presenter(r);
+            if (!r->presenter->read_back(g_sp.held)) g_sp.held.clear();
+        }
+    }
+    if (g_sp.show.holding() && !g_sp.image.empty()) {
+        sp_present_cpu(r, g_sp.image.data(), true, now);
+        sp_proof("boot_spinner", g_sp.work.data());
+    } else if (g_sp.held.size() == size_t{1280} * 720 * 4) {
+        sp_present_cpu(r, g_sp.held.data(), true, now);
+        sp_proof("stall_spinner", g_sp.work.data());
+    }
+    if (r->gpu_dev) nx_gpu_unlock();
+}
+void sp_exit() {
+    g_sp.stop = true;
+    if (g_sp.th.joinable()) g_sp.th.join();
+}
+void sp_init(SDL_Renderer* r) {
+    // rig captures (bench / EXIT_SWAP) never see the splash
+    if (!env_is("NWIIU_SPLASH", "1") || std::getenv("NWIIU_BENCH") || (std::getenv("NWIIU_EXIT_SWAP") && std::atoll(std::getenv("NWIIU_EXIT_SWAP")) > 0)) return;
+    if (const char* f = std::getenv("NWIIU_SPLASH_FILE")) g_sp.path = f;
+    if (const char* v = std::getenv("NWIIU_SPLASH_SWAP")) g_sp.pick.exact_swap = std::strtoull(v, nullptr, 10);
+    if (const char* v = std::getenv("NWIIU_SPLASH_AFTER")) g_sp.pick.after = std::strtoull(v, nullptr, 10);
+    g_sp.proof = env_is("NWIIU_SPLASH_PROOF", "1");
+    const uint64_t now = sp_now();
+    g_sp.on = true;
+    g_sp.stall.reset(now);
+    const bool recapture = env_is("NWIIU_SPLASH_RECAPTURE", "1");
+    const bool have = !recapture && sp::load_file(g_sp.path.c_str(), g_sp.image);
+    if (have) {
+        g_sp.pick.done = true;
+        g_sp.show.begin(now);
+    }
+    nwii::nx::log("nxsplash: on; file=%s %s; pick swap=%llu after=%llu", g_sp.path.c_str(),
+                  have ? "loaded (showing from now)" : (recapture ? "recapture requested" : "missing (capture this run)"),
+                  static_cast<unsigned long long>(g_sp.pick.exact_swap), static_cast<unsigned long long>(g_sp.pick.after));
+    g_sp.th = std::thread([r] {
+        while (!g_sp.stop.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(66));
+            if (!g_sp.stop.load()) sp_tick(r);
+        }
+    });
+    std::atexit(sp_exit);
+}
+
+// One game present with the splash layer on. Returns true when it presented (the caller then returns).
+// `pending` = a still-deferred scan GPU texture (consumed by the caller), else the CPU window canvas.
+bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
+    const uint64_t now = sp_now(), n = r->presents + 1;
+    const bool want_pick = !g_sp.pick.done && (g_sp.pick.exact_swap > 0 ? n == g_sp.pick.exact_swap : n > g_sp.pick.after);
+    const bool need = g_sp.show.phase == sp::Phase::hold || g_sp.show.phase == sp::Phase::fade || want_pick ||
+                      g_sp.stall.stalled || g_sp.stall.hold_black;
+    if (!need) {
+        g_sp.stall.on_present(now, false);
+        g_sp.synthetic_last = false;
+        return false;
+    }
+    sp_ensure_presenter(r);
+    if (pending) {
+        if (!r->presenter->read_gpu_image(gpu_image, g_sp.buf)) return false;
+    } else {
+        flush_clear(r);
+        g_sp.buf = r->window.px;
+    }
+    if (g_sp.buf.size() != size_t{1280} * 720 * 4) return false;
+    const bool black = sp::is_black(g_sp.buf.data(), 1280, 720);
+    const sp::Act act = g_sp.stall.on_present(now, black);
+    if (want_pick && n > 4000 && !g_sp.pick.exact_swap) g_sp.pick.done = true;  // never lit: give up
+    if (g_sp.pick.offer(n, !black)) {
+        const bool ok = sp::save_file(g_sp.path.c_str(), g_sp.buf.data());
+        nwii::nx::log("nxsplash: CAPTURE swap=%llu black=%d -> %s %s", static_cast<unsigned long long>(n), black,
+                      g_sp.path.c_str(), ok ? "ok" : "FAILED");
+    }
+    const bool was_hold = g_sp.show.holding();
+    const int alpha = g_sp.show.on_game_frame(now, !black);
+    if (was_hold && g_sp.show.phase == sp::Phase::fade)
+        nwii::nx::log("nxsplash: first non-black game frame swap=%llu: cross-fade %llu ms", static_cast<unsigned long long>(n),
+                      static_cast<unsigned long long>(sp::kFadeMs));
+    if (act == sp::Act::hold_last && g_sp.held.size() == size_t{1280} * 720 * 4) {
+        sp_present_cpu(r, g_sp.held.data(), true, now);
+        return true;
+    }
+    if (alpha >= 255 && !g_sp.image.empty()) {
+        sp_present_cpu(r, g_sp.image.data(), true, now);
+        sp_proof("boot", g_sp.work.data());
+        return true;
+    }
+    if (alpha > 0 && !g_sp.image.empty()) {
+        std::vector<uint8_t> mix(g_sp.buf.size());
+        sp::blend(mix.data(), g_sp.buf.data(), g_sp.image.data(), size_t{1280} * 720, alpha);
+        sp_present_cpu(r, mix.data(), false, now);
+        sp_proof("fade", g_sp.work.data());
+        return true;
+    }
+    g_sp.synthetic_last = false;
+    return false;
+}
+}  // namespace
+
 extern "C" {
 
 SDL_Renderer* SDL_CreateRenderer(SDL_Window*, const char*) {
@@ -189,6 +354,7 @@ SDL_Renderer* SDL_CreateRenderer(SDL_Window*, const char*) {
     auto* r = new SDL_Renderer;
     r->window.resize(1280, 720);
     g_renderer = r;
+    sp_init(r);
     return r;
 }
 
@@ -205,6 +371,7 @@ SDL_Renderer* SDL_CreateGPURenderer(SDL_GPUDevice* device, SDL_Window*) {
     r->window.resize(1280, 720);
     r->gpu_dev = device;
     g_renderer = r;
+    sp_init(r);
     return r;
 }
 SDL_GPUDevice* SDL_GetGPURendererDevice(SDL_Renderer* r) { return r ? r->gpu_dev : nullptr; }
@@ -342,7 +509,8 @@ bool SDL_RenderPresent(SDL_Renderer* r) {
     if (const void* t = r->defer.take_for_present()) {
         // nxpresent: the frame is still just the scan texture: GPU image -> swapchain, no readback, no CPU copy
         nx_gpu_lock();
-        r->presenter->present_gpu_image(nx_gpu_texture_image(static_cast<const NxTexture*>(t)->gpu));
+        const void* img = nx_gpu_texture_image(static_cast<const NxTexture*>(t)->gpu);
+        if (!(g_sp.on && sp_present(r, t, img))) r->presenter->present_gpu_image(img);
         nx_gpu_unlock();
         ++r->presents;
         return true;
@@ -350,7 +518,8 @@ bool SDL_RenderPresent(SDL_Renderer* r) {
     flush_clear(r);
     if (!r->presenter) r->presenter = std::make_unique<nwii::nx::Presenter>();
     if (r->gpu_dev) nx_gpu_lock();
-    r->presenter->present_rgba(r->window.px.data(), uint32_t(r->window.w), uint32_t(r->window.h));
+    if (!(g_sp.on && sp_present(r, nullptr, nullptr)))
+        r->presenter->present_rgba(r->window.px.data(), uint32_t(r->window.w), uint32_t(r->window.h));
     if (r->gpu_dev) nx_gpu_unlock();
     ++r->presents;
     return true;
