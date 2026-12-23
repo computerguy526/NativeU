@@ -1894,13 +1894,15 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             if (file.stream.fail()) {
                 return finish(client, kErrorOutOfRange, mask);
             }
-            transferred = fsbulk::read_stream(
-                file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
-                [&](const uint8_t* data, size_t n, uint64_t offset) {
-                    fsbulk::copy_to_guest(memory_,
-                                          cpu.gpr[5] + static_cast<uint32_t>(offset),
-                                          data, n, cpu.pc, bulk);
-                });
+            if (!fsbulk::read_direct(memory_, file.stream, cpu.gpr[5], total, cpu.pc, transferred)) {
+                transferred = fsbulk::read_stream(
+                    file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+                    [&](const uint8_t* data, size_t n, uint64_t offset) {
+                        fsbulk::copy_to_guest(memory_,
+                                              cpu.gpr[5] + static_cast<uint32_t>(offset),
+                                              data, n, cpu.pc, bulk);
+                    });
+            }
         }
         file.position += transferred;
         file.stream.clear();
@@ -1986,12 +1988,14 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (file.stream.fail()) {
             return finish(client, kErrorOutOfRange, mask);
         }
-        transferred = fsbulk::read_stream(
-            file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
-            [&](const uint8_t* data, size_t n, uint64_t offset) {
-                fsbulk::copy_to_guest(memory_, cpu.gpr[5] + static_cast<uint32_t>(offset),
-                                      data, n, cpu.pc, bulk);
-            });
+        if (!fsbulk::read_direct(memory_, file.stream, cpu.gpr[5], total, cpu.pc, transferred)) {
+            transferred = fsbulk::read_stream(
+                file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+                [&](const uint8_t* data, size_t n, uint64_t offset) {
+                    fsbulk::copy_to_guest(memory_, cpu.gpr[5] + static_cast<uint32_t>(offset),
+                                          data, n, cpu.pc, bulk);
+                });
+        }
         file.position = position + transferred;
         file.stream.clear();
         if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {

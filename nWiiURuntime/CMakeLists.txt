@@ -1053,6 +1053,9 @@ add_test(NAME spirv_lease_test COMMAND spirv_lease_test)
 add_executable(tex_budget_test tests/tex_budget_test.cpp)
 target_include_directories(tex_budget_test PRIVATE include)
 add_test(NAME tex_budget_test COMMAND tex_budget_test)
+add_executable(mem_budget_test tests/mem_budget_test.cpp)
+target_include_directories(mem_budget_test PRIVATE include)
+add_test(NAME mem_budget_test COMMAND mem_budget_test)
 
 # nu-pad: stick -> four directions, and the lock-free pad thread / latch
 add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
