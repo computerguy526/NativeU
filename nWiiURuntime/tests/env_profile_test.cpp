@@ -921,7 +921,7 @@ void test_no_shipped_unpaced_profile() {
             test::require(!(k == "NWIIU_SWAP_PACE" && v != "1"), where + ": shipped profile is paced");
         }
     };
-    for (const char* name : {"color-splash", "color-splash-fast", "nativeu-fast", "nativeu-threaded"}) {
+    for (const char* name : {"color-splash", "color-splash-fast", "nativeu-fast", "nativeu-threaded", "bringup-fast"}) {
         check(builtin_profile_vars(name), std::string("built-in ") + name);
     }
     size_t files = 0;
@@ -947,6 +947,107 @@ void test_no_shipped_unpaced_profile() {
     // Synthetic: the check itself trips on both forms.
     const auto bad = parse_title_profile("[env_profile.x]\nNWIIU_SWAP_PACE = \"0\"\n", "x");
     test::require(bad.error.empty() && has(bad.vars, "NWIIU_SWAP_PACE", "0"), "synthetic unpaced row parses");
+}
+
+// 2026-12-21 bringup-fast: the template a new Wii U title starts from.
+void test_bringup_fast_template() {
+    test::require(is_builtin("bringup-fast") && !builtin_profile_vars("bringup-fast").empty(),
+                  "bringup-fast is built in");
+    const auto v = builtin_profile_vars("bringup-fast");
+    for (size_t i = 0; i < v.size(); ++i) {
+        for (size_t j = i + 1; j < v.size(); ++j) {
+            test::require(v[i].first != v[j].first, "bringup-fast: each variable once: " + v[i].first);
+        }
+    }
+    // Superset of both shared speed sets (the threaded set replaces a shared row of the same name).
+    for (const char* set : {"nativeu-fast", "nativeu-threaded"}) {
+        const auto s = builtin_profile_vars(set);
+        const auto thr = builtin_profile_vars("nativeu-threaded");
+        for (const auto& [k, val] : s) {
+            const bool by_threaded = std::string(set) == "nativeu-fast" && [&] {
+                for (const auto& [tk, tv] : thr) if (tk == k) return true;
+                return false;
+            }();
+            test::require(by_threaded || has(v, k.c_str(), val.c_str()),
+                          std::string("bringup-fast carries ") + set + " row " + k);
+        }
+    }
+    test::require(has(v, "NWIIU_SWAP_PACE", "1") && has(v, "NWIIU_FPS_CAP", "60") &&
+                      has(v, "NWIIU_SHADER_OPTIMIZE", "1") && has(v, "NWIIU_RENDER_THREAD", "1") &&
+                      has(v, "NWIIU_DL_COPY_REPLAY", "1") && has(v, "NWIIU_CONTEXT_REGS", "2") &&
+                      has(v, "NWIIU_INSTANCE_FETCH", "1") && has(v, "NWIIU_INSTANCING", "1") &&
+                      has(v, "NWIIU_VTX_RANGE", "1") && has(v, "NWIIU_SHADER_ASYNC", "1"),
+                  "bringup-fast: pacing, speed sets, copied lists, context regs, instancing, async builds");
+    // No harvest/diag rows in a template: unpaced, dumps, flight recorder and stats are per run.
+    for (const auto& [k, val] : v) {
+        test::require(k.find("HARVEST") == std::string::npos && k.find("DUMP") == std::string::npos &&
+                          k.find("STATS") == std::string::npos && k.find("TRACE") == std::string::npos &&
+                          k.find("FRAME_TIMES") == std::string::npos,
+                      "bringup-fast carries no diagnostic row: " + k);
+    }
+    // Evidence: every correctness row is generic by design or on in >= 2 validated titles, and the claim
+    // matches the checked-in title profiles (w = wwhd, t = tphd, p = color-splash, y = yoshi).
+    struct Title { char id; const char* file; const char* profile; };
+    std::map<char, Vars> title_vars;
+    title_vars['p'] = builtin_profile_vars("color-splash");
+    for (const Title& t : {Title{'w', "wwhd-eu-v0.toml", "wwhd"}, Title{'t', "tphd-eu-v81.toml", "tphd"},
+                           Title{'y', "yoshi-eu-v16.toml", "yoshi"}}) {
+        if (!title_config_present(t.file)) continue;
+        const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/" + t.file;
+        const auto r = title_profile_vars(t.profile, path.c_str());
+        test::require(r.found && r.error.empty(), std::string("title profile parses: ") + t.profile);
+        title_vars[t.id] = r.vars;
+    }
+    // Documented value deviations: the title's own value differs but is subsumed by the template value
+    // (TPHD CONTEXT_REGS=1 is the register shadow without render-target bindings =2 adds; TPHD POLY_OFFSET=2).
+    const auto deviates_ok = [](char id, const std::string& k) {
+        return id == 't' && (k == "NWIIU_CONTEXT_REGS" || k == "NWIIU_POLY_OFFSET");
+    };
+    std::map<char, int> missing;
+    for (const auto& row : bringup_fast_rows()) {
+        const std::string claim = row.titles;
+        const bool generic = claim.find('g') != std::string::npos;
+        size_t validated = 0;
+        for (const char id : claim) {
+            if (id == 'g') continue;
+            ++validated;
+            const auto it = title_vars.find(id);
+            if (it == title_vars.end()) continue;  // title config not in this checkout
+            test::require(has(it->second, row.name, row.value) || deviates_ok(id, row.name),
+                          std::string("bringup-fast row ") + row.name + " claims title " + id +
+                              " but its profile lacks it");
+        }
+        test::require(generic || validated >= 2,
+                      std::string("bringup-fast row ") + row.name + ": on in >= 2 titles or generic by design");
+        // Deviation report: titles NOT in the claim that lack the row (documented in docs/bringup.md).
+        for (const auto& [id, vars] : title_vars) {
+            if (claim.find(id) == std::string::npos && !has(vars, row.name, row.value)) ++missing[id];
+        }
+    }
+    for (const auto& [id, n] : missing) {
+        std::printf("bringup-fast: title %c does not set %d template row(s) (documented deviations)\n", id, n);
+    }
+    // The template title config resolves to exactly the built-in plus nothing, and names the chained flavour.
+    if (title_config_present("_template-bringup.toml")) {
+        const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/_template-bringup.toml";
+        const auto tpl = title_profile_vars("template", path.c_str());
+        test::require(tpl.found && tpl.error.empty() && tpl.vars == v,
+                      "template title resolves to bringup-fast");
+        std::ifstream in(path);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        test::require(text.find("chain_blocks     = true") != std::string::npos &&
+                          text.find("batch_accounting = true") != std::string::npos &&
+                          text.find("lean_guard       = true") != std::string::npos,
+                      "template title config uses the chained generator flavour");
+    }
+    // Title rows win over the template; comma form.
+    const auto o = parse_title_profile(
+        "[env_profile.x]\nbase = \"bringup-fast\"\nNWIIU_FPS_CAP = \"30\"\nNWIIU_CUBE = \"0\"\n", "x");
+    test::require(o.error.empty() && has(o.vars, "NWIIU_FPS_CAP", "30") && has(o.vars, "NWIIU_CUBE", "0") &&
+                      has(o.vars, "NWIIU_SHADER_OPTIMIZE", "1"),
+                  "a title's own rows win over bringup-fast");
+    const auto d = parse_title_profile("[env_profile.bringup-fast]\nNWIIU_A = \"1\"\n", "bringup-fast");
+    test::require(!d.error.empty(), "a config may not shadow the built-in bringup-fast");
 }
 
 // The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
@@ -1210,6 +1311,7 @@ int main() {
     test_unknown_and_empty();
     test_shared_fast_profiles();
     test_yoshi_fast_profile();
+    test_bringup_fast_template();
     test_no_shipped_unpaced_profile();
     test_color_splash();
     test_wwhd();
