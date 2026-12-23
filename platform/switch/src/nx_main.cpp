@@ -627,6 +627,7 @@ void run_title(void*) {
             if (++boot_loops <= 3) nx::boot_markf("loop: guest run %llu returned", static_cast<unsigned long long>(boot_loops));
             executed += stop.instruction_count;
             if (gpu) {
+                nx_sdl_note_guest_swaps(gpu_display->guest_swaps());  // best5: splash waits for a guest frame
                 nx::watchdog_beat("pump-events", 0);
                 if (!gpu_display->pump_events()) break;
                 nx::watchdog_beat("capture", 0);

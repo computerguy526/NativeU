@@ -10477,6 +10477,9 @@ private:
         }
     }
 
+    // best5: guest (GX2) swaps so far; runtime cards (prewarm/boot) are not counted. Any thread.
+    uint64_t guest_swaps() const { return guest_swaps_pub_.load(std::memory_order_relaxed); }
+
     void swap(const Gx2State& state) {
         target_dump_flush();  // pmfix: last group of the dumped swap
         if (swap_log_on()) {  // pmfix3 NWIIU_SWAP_LOG=1: draws per swap
@@ -10485,6 +10488,7 @@ private:
                          static_cast<unsigned long long>(state.draw_count - swap_base_draw_));
         }
         ++swap_count_;
+        guest_swaps_pub_.store(swap_count_, std::memory_order_relaxed);  // best5: readable from other threads
         event_pump_.presented();
         spike_step();  // yoshismooth NWIIU_SPIKE_LOG
         swap_base_draw_ = state.draw_count;
@@ -14373,6 +14377,7 @@ private:
     std::set<std::string> dumped_;
     SdlEventPump event_pump_;
     uint64_t swap_count_{};
+    std::atomic<uint64_t> guest_swaps_pub_{0};  // best5: = swap_count_, for other threads (Switch splash)
     native_movie::FrameClassifier movie_cls_;
     std::vector<uint32_t> movie_sampled_;
     std::optional<uint32_t> movie_present_;

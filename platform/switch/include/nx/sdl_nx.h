@@ -66,6 +66,8 @@ NxPadActivity nx_sdl_pad_activity();
 
 // SDL_RenderPresent count and the last presented window picture (RGBA8 1280x720), for the self-capture.
 uint64_t nx_sdl_presents();
+// best5: the guest's own swap count (runtime cards excluded); the splash holds until the first guest frame.
+void nx_sdl_note_guest_swaps(uint64_t guest_swaps);
 // nxfix2: audout pump counters (the pump thread must not log: log() from it faulted in _write_r on hardware-like Ryujinx).
 // Writes one log-ready line into out and returns true when the pump is live; false = audio off.
 bool nx_sdl_audio_line(char* out, unsigned n);

@@ -1,6 +1,6 @@
 // nxsplash: boot splash + stall spinner logic, header-only and host-testable (tests/nx_splash_test.cpp).
 // The device side (nx_sdl_render.cpp) feeds frames and a ~15 Hz tick; everything here is pure state + pixels.
-//  - image file: the game's own picture captured on this device (never shipped): "NXSP1" + w,h + RGB bytes at
+//  - image file: the game's own picture captured on this device (never shipped): "NXSP2" + w,h + RGB bytes at
 //    half size (640x360), shown upscaled to 1280x720;
 //  - capture pick: NWIIU_SPLASH_SWAP=N exact swap, else the first non-black frame after NWIIU_SPLASH_AFTER swaps;
 //  - show: splash until the game presents its first non-black frame, then a 200 ms cross-fade;
@@ -36,7 +36,7 @@ inline bool is_black(const uint8_t* rgba, uint32_t w, uint32_t h) {
 // ---- file format ----
 inline std::vector<uint8_t> encode(const uint8_t* rgba1280x720) {
     std::vector<uint8_t> out;
-    const char head[] = "NXSP1";
+    const char head[] = "NXSP2";  // 2: guest frames only (NXSP1 files could hold the runtime boot card)
     out.insert(out.end(), head, head + 6);
     const uint32_t wh[2] = {kStoreW, kStoreH};
     out.insert(out.end(), reinterpret_cast<const uint8_t*>(wh), reinterpret_cast<const uint8_t*>(wh) + 8);
@@ -55,7 +55,7 @@ inline std::vector<uint8_t> encode(const uint8_t* rgba1280x720) {
 }
 // Returns false on a bad header/size. out = 1280x720 RGBA8 (pixel-replicated 2x, alpha 255).
 inline bool decode(const uint8_t* data, size_t size, std::vector<uint8_t>& out) {
-    if (data == nullptr || size != 6 + 8 + size_t{kStoreW} * kStoreH * 3 || std::memcmp(data, "NXSP1", 6) != 0) return false;
+    if (data == nullptr || size != 6 + 8 + size_t{kStoreW} * kStoreH * 3 || std::memcmp(data, "NXSP2", 6) != 0) return false;
     uint32_t wh[2];
     std::memcpy(wh, data + 6, 8);
     if (wh[0] != kStoreW || wh[1] != kStoreH) return false;
@@ -151,6 +151,11 @@ struct Stall {
         return Act::pass;
     }
 };
+
+// ---- guest-frame gate (best5) ----
+// The runtime's own cards (shader prewarm / boot card) are SDL presents too: they must neither end the splash hold
+// nor be captured as the splash. Only a frame after the guest's first GX2 swap counts.
+inline bool game_frame(uint64_t guest_swaps, bool non_black) { return guest_swaps > 0 && non_black; }
 
 // ---- start gate (sp_init in nx_sdl_render.cpp) ----
 // NWIIU_SPLASH=1, not a scripted rig run (scripted_run: EXIT_SWAP>0 / PAD_SCRIPT / NX_FAKE_HID; BENCH alone is passive),
