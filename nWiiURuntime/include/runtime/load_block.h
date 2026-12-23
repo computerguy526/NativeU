@@ -130,6 +130,12 @@ inline OpenFeed& open_feed() {
 
 // nxboost: mirror of the renderer's LOAD-BLOCK episode (true while an episode is open); read by the Switch
 // platform loop to turn the console's load boost on/off. Written by the present path only.
+// best5 (Switch splash): true while the frame being presented is a runtime card (boot / prewarm / load card), not a
+// plain game picture. Set by the renderer before each present; the splash neither captures nor ends its hold on one.
+inline std::atomic<bool>& card_in_frame_flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
 inline std::atomic<bool>& episode_open_flag() {
     static std::atomic<bool> flag{false};
     return flag;
