@@ -7268,6 +7268,8 @@ private:
                 }
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
+            // nxrender R3 NWIIU_RESIDENT_INDEX: a reused PREP-DRAW record's indices stay resident on the GPU.
+            if (prep_skip && gpu_->resident_index()) gpu_->set_index_owner(prep_rec->indices);
             if (gpu_->uniform_sparse()) {
                 // nxrender R2b (Switch): the zero past each fetch block's bound bytes is not staged / pushed.
                 auto hole_of = [](unidirect::Hole h, size_t image_words) {

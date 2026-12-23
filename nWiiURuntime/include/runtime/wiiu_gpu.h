@@ -77,6 +77,13 @@ public:
         pending_hole_vs_ = vertex;
         pending_hole_fs_ = fragment;
     }
+    // nxrender R3 NWIIU_RESIDENT_INDEX=1 (default off, stream path): the next
+    // draw's indices are this PREP-DRAW record's vector; they get one resident
+    // GPU index buffer instead of a staging copy + upload every frame.
+    bool resident_index() const { return resident_index_; }
+    void set_index_owner(std::shared_ptr<const std::vector<uint32_t>> owner) {
+        pending_index_owner_ = std::move(owner);
+    }
     uint64_t uniform_sparse_saved_bytes() {
         const uint64_t v = uni_sparse_saved_;
         uni_sparse_saved_ = 0;
@@ -94,6 +101,7 @@ public:
                         bool resident = false) {
         if (stage_reuse_ != reuse) vertex_stage_cache_.clear();
         if (resident_reuse_ != resident) resident_vertices_.clear();
+        if (resident_reuse_ != resident) resident_indices_.clear();
         if (trace && !stage_trace_) stage_trace_batches_ = 0;
         stage_reuse_ = reuse; stage_trace_ = trace; stage_swap_ = swap;
         resident_reuse_ = resident;
@@ -481,7 +489,9 @@ public:
         if (sog_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_up_);
         if (sog_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_down_);
         resident_uploads_.clear();
+        index_holds_.clear();
         resident_vertices_.clear();
+        resident_indices_.clear();
         // pm30: slab buffers go before the device; regions still held elsewhere
         // only return to the allocator afterwards.
         if (slab_pool_) slab_pool_->release_all();
@@ -1078,10 +1088,12 @@ public:
                         vertex_uniforms, fragment_uniforms, vertex_sampled,
                         sampled, extras, raster);
             pending_hole_vs_ = pending_hole_fs_ = {};
+            pending_index_owner_.reset();
             timing_note(t0, false);
             return;
         }
         pending_hole_vs_ = pending_hole_fs_ = {};  // only the stream path stores compact images
+        pending_index_owner_.reset();
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
             draw_immediate(key, translated, target, streams, indices,
@@ -1315,9 +1327,11 @@ public:
         }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
                                 sampled, extras, raster);
-        rec.index_offset = stage(std::span<const uint8_t>{
-            reinterpret_cast<const uint8_t*>(indices.data()),
-            indices.size_bytes()});
+        if (!stage_resident_index(rec, indices)) {
+            rec.index_offset = stage(std::span<const uint8_t>{
+                reinterpret_cast<const uint8_t*>(indices.data()),
+                indices.size_bytes()});
+        }
         rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_),
@@ -1571,7 +1585,10 @@ public:
                     vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
                                   binding.offset});
                 }
-                draw_bindings.geometry(pass, vb, {batch_buffer_, rec.index_offset});
+                draw_bindings.geometry(pass, vb,
+                                       {rec.index_buffer ? static_cast<SDL_GPUBuffer*>(rec.index_buffer)
+                                                         : batch_buffer_,
+                                        rec.index_offset});
                 const auto& tex = stream_.tex_pool();
                 const auto& smp = stream_.smp_pool();
                 if (decision.vs_samplers) {
@@ -1686,6 +1703,7 @@ public:
         has_queries_ = false;
         subs_.clear();
         vb_pool_.clear();
+        index_holds_.clear();
         resident_uploads_.clear();
         uniforms_.clear();
         uniform_words_.clear();
@@ -2723,6 +2741,37 @@ private:
         submit(command);
     }
 
+    // nxrender R3: true = rec draws from a resident index buffer (created and
+    // uploaded once per PREP-DRAW index vector, through resident_uploads_).
+    bool stage_resident_index(stream::DrawRec& rec, std::span<const uint32_t> indices) {
+        auto owner = std::move(pending_index_owner_);
+        pending_index_owner_.reset();
+        if (!resident_index_ || !owner || owner->empty() || owner->data() != indices.data() ||
+            owner->size() != indices.size())
+            return false;
+        auto entry = resident_indices_.get(owner, [&] {
+            const auto size = static_cast<uint32_t>(indices.size_bytes());
+            ResidentVertexBuffer resource;
+            SDL_GPUBufferCreateInfo info{};
+            info.usage = SDL_GPU_BUFFERUSAGE_INDEX;
+            info.size = size;
+            auto* raw = SDL_CreateGPUBuffer(device_, &info);
+            if (!raw) return ResidentVertexBuffer{};
+            resource.keep = std::shared_ptr<SDL_GPUBuffer>(raw, [device = device_](SDL_GPUBuffer* buffer) {
+                SDL_ReleaseGPUBuffer(device, buffer);
+            });
+            resource.buffer = raw;
+            const auto offset = stage(std::span<const uint8_t>{
+                reinterpret_cast<const uint8_t*>(indices.data()), indices.size_bytes()});
+            resident_uploads_.push_back({resource.keep, resource.buffer, offset, 0, size});
+            return resource;
+        });
+        if (!entry) return false;
+        rec.index_buffer = entry->resource.buffer;
+        rec.index_offset = entry->resource.offset;
+        index_holds_.push_back(std::move(entry));
+        return true;
+    }
     VertexBinding stage_vertex(const VertexStream& stream) {
         if (stream.gpu_buffer != nullptr) return {stream.gpu_buffer, stream.gpu_offset, {}, stream.gpu_hold};
         if (resident_reuse_ && gpu_batch_mode() == 2 && stream.view &&
@@ -3033,6 +3082,11 @@ private:
     // below 10 MiB. Keep two frames' identities while retaining the byte bound.
     ResidentGeometryCache<ResidentVertexBuffer> resident_vertices_{64u << 20, 8192};
     std::vector<ResidentUpload> resident_uploads_;
+    // nxrender R3 NWIIU_RESIDENT_INDEX
+    bool resident_index_{[] { const char* v = std::getenv("NWIIU_RESIDENT_INDEX"); return v && v[0] == '1'; }()};
+    ResidentGeometryCache<ResidentVertexBuffer, uint32_t> resident_indices_{32u << 20, 8192};
+    std::shared_ptr<const std::vector<uint32_t>> pending_index_owner_;
+    std::vector<ResidentGeometryCache<ResidentVertexBuffer, uint32_t>::EntryPtr> index_holds_;
     bool resident_reuse_{};
     struct FlushCost { double plan{}, upload{}, encode{}, submit{}; } flush_cost_;
     bool stage_reuse_{},stage_trace_{};

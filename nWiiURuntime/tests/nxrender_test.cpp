@@ -1,6 +1,7 @@
 // nxrender (2026-12-23): R2b sparse uniform images (unidirect::fetch_hole, append_compact, expand_compact).
 // Synthetic stage images built by unidirect::assemble: the hole must be all zero, lie inside the fetch area and
 // past every bound byte; compact + expand must give back the image byte for byte.
+#include "runtime/resident_geometry.h"
 #include "runtime/uniform_direct.h"
 #include "test_support.h"
 
@@ -82,7 +83,38 @@ static void test_hole_cases() {
     test::require(out == img, "out-of-range hole stores the whole image");
 }
 
+// R3: the resident cache keyed by PREP-DRAW index vectors (uint32 elements): bytes are 4 per index, a hit
+// is the same vector object (not equal contents), held entries are never evicted, eviction frees budget.
+static void test_resident_index_cache() {
+    struct Res { int id{}; explicit operator bool() const { return id != 0; } };
+    ResidentGeometryCache<Res, uint32_t> cache(64 * 4, 8);
+    auto a = std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>(32, 1));
+    auto a_copy = std::make_shared<const std::vector<uint32_t>>(*a);
+    int created = 0;
+    auto make = [&] { return Res{++created}; };
+    auto e1 = cache.get(a, make);
+    test::require(e1 && e1->resource.id == 1 && cache.bytes() == 128, "miss creates, 4 bytes per index");
+    auto e2 = cache.get(a, make);
+    test::require(e2 == e1 && created == 1 && cache.stats.hits == 1, "same vector object: hit");
+    auto e3 = cache.get(a_copy, make);
+    test::require(e3 && e3 != e1 && created == 2, "equal contents, other object: own entry");
+    auto big = std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>(40, 2));
+    test::require(!cache.get(big, make), "over budget while every entry is held: bypass");
+    e1.reset(); e2.reset();
+    test::require(!cache.get(big, make), "one unheld entry is not enough room: bypass");
+    e3.reset();
+    auto e4 = cache.get(big, make);
+    test::require(e4 && cache.stats.evictions == 2 && cache.bytes() == 160, "unheld entries evicted for room");
+    e4.reset();
+    auto e5 = cache.get(a, make);
+    test::require(e5 && e5->resource.id != 1, "evicted vector re-created on its next use");
+    auto empty = std::make_shared<const std::vector<uint32_t>>();
+    test::require(!cache.get(empty, make), "empty index vector never resident");
+    test::require(!cache.get(nullptr, make), "no owner: no entry");
+}
+
 int main() {
+    test_resident_index_cache();
     test_hole_cases();
     test_hole_vs_assemble();
     return 0;
