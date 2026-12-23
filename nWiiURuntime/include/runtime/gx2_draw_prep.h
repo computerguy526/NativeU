@@ -904,7 +904,11 @@ public:
         // nxgen (write_gen.h): a span whose write generation did not move
         // since its last signature, and whose bytes are the ones at that
         // generation (gen <= the command's capture epoch), reuses it.
-        if (gen_map_ != nullptr && hi - lo <= 0xFFFFFFFFull && gen_map_->usable()) {
+        // revA: only a span inside the 32-bit space. One that crosses 2^32 is read
+        // wrapped (raw_stream_signature) while range_gen stops at 2^32, so a write to
+        // the wrapped low pages would not move the generation.
+        if (gen_map_ != nullptr && hi <= (uint64_t{1} << 32) && hi - lo <= 0xFFFFFFFFull &&
+            gen_map_->usable()) {
             const auto address = static_cast<uint32_t>(lo);
             const auto size = static_cast<uint32_t>(hi - lo);
             const uint32_t gen = gen_map_->range_gen(address, size);

@@ -13383,9 +13383,13 @@ private:
         // result is memoised per (indices, count, type, base, generation)
         const bool gen_index = copy_indices && !index_planned && gen_index_hit_.bytes != nullptr &&
                                gen_index_hit_.address == draw.indices && gen_index_hit_.size >= index_bytes;
+        // revA: a block no generation names (verify refill) is scanned, never memoised
+        const bool gen_index_memo = gen_index && gen_index_hit_.gen != wgen::Store::kNoLabel;
         if (draw.indexed) {
             if (index_planned && indices) {
                 range = rthread::scan_index_range(desc, indices);
+            } else if (gen_index && !gen_index_memo) {
+                range = rthread::scan_index_range(desc, gen_index_hit_.bytes);
             } else if (gen_index) {
                 if (gen_scan_memo_.find(draw.indices, draw.count, desc.index_type, desc.offset,
                                         gen_index_hit_.gen, range)) {
