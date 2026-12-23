@@ -177,8 +177,13 @@ if(NWIIU_NX_GENERATED)
         file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
         file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
             ".text : {\n  KEEP (*(.crt0))\n${nx_hot_sections}}\n")
+        # The hot/cold split moves every partitioned block's cold part (.text.unlikely) and every tier body to the
+        # front of a ~400 MB .text, so far more CALL26/JUMP26 branches need long-branch stubs. With the default stub
+        # group (~127 MB) GNU ld 2.46 placed some stubs out of reach ("relocation truncated to fit"); 32 MB groups
+        # link (17 min on the laptop vs 38 s for the base layout).
         target_link_options(yoshi_nx PRIVATE
-            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld")
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld"
+            "-Wl,--stub-group-size=0x2000000")
         set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_GENERATED}/hot_sections.ld)
         message(STATUS "nxcode: hot sections packed from ${NWIIU_NX_GENERATED}/hot_sections.ld")
     endif()
