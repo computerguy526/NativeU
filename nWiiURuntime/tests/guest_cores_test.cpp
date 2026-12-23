@@ -13,6 +13,7 @@
 #include "runtime/yield_park.h"
 #include "runtime/machine.h"
 #include "runtime/ppc_semantics.h"
+#include "runtime/sched_phase.h"
 #include "test_support.h"
 
 #include <array>
@@ -833,6 +834,17 @@ int main(int argc, char** argv) {
     test_yield_park();
     test_thread_core_override();
     test_starve_guard();
+    // fableF1 (the _schedphase ctest entry): the real scheduler's marks reached core 1's slot.
+    namespace sp = nwii::runtime::schedphase;
+    if (sp::enabled() && g_mode >= 2) {
+        uint64_t ns = 0;
+        for (const auto& v : sp::g_slots[1].ns) ns += v.load();
+        const uint64_t slices = sp::g_slots[1].count[sp::kEndSlice].load();
+        test::require(ns != 0 && slices != 0, "sched_phase: core 1 rounds were timed");
+        std::printf("sched_phase c1: %.3f ms over %llu slices (census sched hold %.3f ms)\n", ns / 1e6,
+                    static_cast<unsigned long long>(slices),
+                    nwii::runtime::gatecost::totals().sched_hold_ns[1].load() / 1e6);
+    }
     std::printf("guest_cores_test mode %u: ok\n", g_mode);
     return 0;
 }

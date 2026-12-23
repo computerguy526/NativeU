@@ -11,6 +11,7 @@
 #include "runtime/idle_skip.h"
 #include "runtime/env_cache.h"
 #include "runtime/nx_malloc_mode.h"
+#include "runtime/sched_phase.h"
 #include "runtime/startup_trace.h"
 #include "runtime/thread_dump_request.h"
 #include <map>
@@ -965,6 +966,8 @@ uint64_t Machine::cancel_pending_callbacks(uint32_t function) {
 }
 
 void Machine::begin_callback(Thread& candidate) {
+    // fableF1: inside a host worker's pick, the callback set-up (AX mix) is its own phase. No-op otherwise.
+    const schedphase::Nested phase(schedphase::kPick, schedphase::kCb);
     auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();
     if (callback.audio_stage != CafeRuntime::AudioCallbackStage::none) {
@@ -1877,7 +1880,10 @@ bool Machine::wake_earliest_sleeper() {
     if (earliest == nullptr) {
         return false;
     }
-    advance_idle_to(earliest->wake_tick);
+    {
+        const schedphase::Nested phase(schedphase::kIdleRound, schedphase::kIdleSleep);
+        advance_idle_to(earliest->wake_tick);
+    }
     enqueue(*earliest);
     return true;
 }
