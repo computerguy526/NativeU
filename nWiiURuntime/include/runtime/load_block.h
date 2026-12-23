@@ -128,6 +128,13 @@ inline OpenFeed& open_feed() {
     return feed;
 }
 
+// nxboost: mirror of the renderer's LOAD-BLOCK episode (true while an episode is open); read by the Switch
+// platform loop to turn the console's load boost on/off. Written by the present path only.
+inline std::atomic<bool>& episode_open_flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
 // Read mode, success: the opens that load content (writes are saves, not loads).
 inline void note_fs_open(std::string_view path, std::string_view mode, int32_t result) {
     if (result < 0 || mode.empty() || mode[0] != 'r') {
