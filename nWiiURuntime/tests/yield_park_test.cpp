@@ -115,6 +115,70 @@ void threads_are_independent() {
     check(!main_parked, "busy main thread never parks");
     check(park.parked(kWorker) || park.stats().parks > 0, "worker parks independently");
 }
+
+// ---- nxpark event mode ----
+YieldPark::Config event_config(uint32_t streak = 3) {
+    YieldPark::Config c{streak, 1000, 100};
+    c.event = true;
+    return c;
+}
+
+void event_wakes_every_parked_thread() {
+    YieldPark park(event_config(2));
+    uint64_t ins = 0, other = 0;
+    while (!poll(park, ins)) {}
+    for (int i = 0; i < 10 && !park.parked(kOther); ++i) {
+        park.on_lock(kOther, kUnrelated);
+        park.on_unlock(kOther, kUnrelated);
+        other += 50;
+        park.on_yield(kOther, 0x02000100, other);
+    }
+    check(park.parked(kWorker) && park.parked(kOther), "two pollers parked");
+    const auto woken = park.on_event();
+    check(woken.size() == 2, "one guest event wakes every parked poller");
+    check(park.parked_count() == 0, "nobody parked after the event");
+    check(park.on_event().empty(), "a second event wakes nobody (no double wake)");
+}
+
+void event_off_mode_ignores_events() {
+    YieldPark park({2, 1000, 100});
+    uint64_t ins = 0;
+    while (!poll(park, ins)) {}
+    check(park.on_event().empty(), "events do nothing without event mode");
+    check(park.parked(kWorker), "still parked (timeout / mutex wake only)");
+}
+
+void event_rearm_after_wake() {
+    YieldPark park(event_config(4));
+    uint64_t ins = 0;
+    while (!poll(park, ins)) {}
+    park.on_event();  // or the timeout
+    check(poll(park, ins), "still the same empty poll after a wake: straight back to sleep");
+    park.on_event();
+    check(!poll(park, ins, 5000), "found work after the wake: no re-park");
+    int more = 0;
+    while (!poll(park, ins)) ++more;
+    check(more == 3, "after real work the full streak applies again");
+}
+
+void event_mutex_wake_still_works() {
+    YieldPark park(event_config(2));
+    uint64_t ins = 0;
+    while (!poll(park, ins)) {}
+    const auto woken = park.on_unlock(kMain, kQueue);
+    check(woken.size() == 1 && woken[0] == kWorker, "event mode keeps the producer-unlock wake");
+}
+
+void release_all_stops_parking() {
+    YieldPark park(event_config(2));
+    uint64_t ins = 0;
+    while (!poll(park, ins)) {}
+    const auto woken = park.release_all();
+    check(woken.size() == 1 && woken[0] == kWorker, "shutdown releases the parked poller");
+    bool any = false;
+    for (int i = 0; i < 50; ++i) any |= poll(park, ins);
+    check(!any && park.released(), "nothing parks after the release");
+}
 }  // namespace
 
 int main() {
@@ -126,6 +190,11 @@ int main() {
     many_mutexes_never_park();
     timeout_wake_restarts_streak();
     threads_are_independent();
+    event_wakes_every_parked_thread();
+    event_off_mode_ignores_events();
+    event_rearm_after_wake();
+    event_mutex_wake_still_works();
+    release_all_stops_parking();
     if (failures != 0) return EXIT_FAILURE;
     std::puts("yield_park_test: ok");
     return EXIT_SUCCESS;

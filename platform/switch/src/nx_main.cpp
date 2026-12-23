@@ -7,6 +7,7 @@
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
+#include "runtime/yield_park.h"
 #include "runtime/pad_read_stats.h"
 #include "runtime/latte_shader.h"
 #include "runtime/gmem_census.h"
@@ -537,8 +538,14 @@ void run_title(void*) {
         nx::watchdog_start(&machine);
         // nxfix2: runs before `machine` is destroyed (declared after it): no host thread may touch it past this point.
         struct ShutdownGuard {
-            ~ShutdownGuard() { load_boost_stop(); nx::watchdog_stop(); nx::prof_stop(); }
-        } shutdown_guard;
+            runtime::Machine& machine;
+            ~ShutdownGuard() {
+                load_boost_stop();
+                nx::watchdog_stop();
+                nx::prof_stop();
+                machine.coreinit().park_release_all();  // nxpark: no guest thread stays parked past shutdown
+            }
+        } shutdown_guard{machine};
         // nxmembudget: sources (census) + trimmers (govern), sampler thread; stopped before `machine` dies
         namespace mb = runtime::membudget;
         const mb::Mode mb_mode = mb::env_mode();
@@ -738,6 +745,25 @@ void run_title(void*) {
                     std::fprintf(bench_file, "%s\n", line.c_str());
                     std::fflush(bench_file);
                     nx::log("nxperf: %s", line.c_str());
+                    {
+                        // nxpark: park policy counters per frame of this window (yield park / suspend wait), when on
+                        static runtime::YieldPark::Stats last_y{};
+                        static runtime::SuspendWait::Stats last_w{};
+                        const runtime::YieldPark::Stats y = runtime::yield_park_global_stats();
+                        const runtime::SuspendWait* sw_policy = runtime::CafeCoreinit::suspend_wait();
+                        const runtime::SuspendWait::Stats w = sw_policy != nullptr ? sw_policy->stats() : runtime::SuspendWait::Stats{};
+                        const double fr = bw.frames != 0 ? double(bw.frames) : 1.0;
+                        if (y.yields != 0 || w.polls != 0)
+                            nx::log("nxpark: %s swap=%llu yields_f=%.1f parks_f=%.1f mutex_wakes_f=%.1f event_wakes_f=%.1f "
+                                    "susp_polls_f=%.1f susp_parks_f=%.1f change_wakes_f=%.1f timeouts_f=%.1f",
+                                    bench_tag, static_cast<unsigned long long>(sw), double(y.yields - last_y.yields) / fr,
+                                    double(y.parks - last_y.parks) / fr, double(y.early_wakes - last_y.early_wakes) / fr,
+                                    double(y.event_wakes - last_y.event_wakes) / fr, double(w.polls - last_w.polls) / fr,
+                                    double(w.parks - last_w.parks) / fr, double(w.change_wakes - last_w.change_wakes) / fr,
+                                    double(w.timeouts - last_w.timeouts) / fr);
+                        last_y = y;
+                        last_w = w;
+                    }
                     {
                         // nxspeed: host-independent present/composite counters per frame of this window
                         static nx::soft::Stats last_soft{};
