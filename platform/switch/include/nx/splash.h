@@ -155,7 +155,10 @@ struct Stall {
 // ---- guest-frame gate (best5) ----
 // The runtime's own cards (shader prewarm / boot card) are SDL presents too: they must neither end the splash hold
 // nor be captured as the splash. Only a frame after the guest's first GX2 swap counts.
-inline bool game_frame(uint64_t guest_swaps, bool non_black) { return guest_swaps > 0 && non_black; }
+// The runtime also lays its load card over early guest frames (load_block.h card_in_frame_flag): not a game frame.
+inline bool game_frame(uint64_t guest_swaps, bool non_black, bool card = false) {
+    return guest_swaps > 0 && non_black && !card;
+}
 
 // ---- start gate (sp_init in nx_sdl_render.cpp) ----
 // NWIIU_SPLASH=1, not a scripted rig run (scripted_run: EXIT_SWAP>0 / PAD_SCRIPT / NX_FAKE_HID; BENCH alone is passive),

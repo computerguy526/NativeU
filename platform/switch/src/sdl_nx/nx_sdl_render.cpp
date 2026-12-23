@@ -7,6 +7,7 @@
 #include "nx/scan_defer.h"
 #include "nx/sdl_nx.h"
 #include "nx/soft_canvas.h"
+#include "runtime/load_block.h"
 
 #include <SDL3/SDL.h>
 
@@ -302,6 +303,7 @@ void sp_init(SDL_Renderer* r) {
 bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
     const uint64_t now = sp_now(), guest = g_guest_swaps.load(std::memory_order_relaxed);
     const uint64_t n = guest;  // splash swap numbers are guest swaps (runtime cards are not game frames)
+    const bool card = nwii::runtime::loadblock::card_in_frame_flag().load(std::memory_order_relaxed);
     const bool want_pick = !g_sp.pick.done && guest > 0 &&
                            (g_sp.pick.exact_swap > 0 ? n >= g_sp.pick.exact_swap : n > g_sp.pick.after);
     const bool need = g_sp.show.phase == sp::Phase::hold || g_sp.show.phase == sp::Phase::fade || want_pick ||
@@ -322,13 +324,13 @@ bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
     const bool black = sp::is_black(g_sp.buf.data(), 1280, 720);
     const sp::Act act = g_sp.stall.on_present(now, black);
     if (want_pick && n > 4000 && !g_sp.pick.exact_swap) g_sp.pick.done = true;  // never lit: give up
-    if (guest > 0 && g_sp.pick.offer(g_sp.pick.exact_swap > 0 && n > g_sp.pick.exact_swap ? g_sp.pick.exact_swap : n, !black)) {
+    if (guest > 0 && !card && g_sp.pick.offer(g_sp.pick.exact_swap > 0 && n > g_sp.pick.exact_swap ? g_sp.pick.exact_swap : n, !black)) {
         const bool ok = sp::save_file(g_sp.path.c_str(), g_sp.buf.data());
         nwii::nx::log("nxsplash: CAPTURE swap=%llu black=%d -> %s %s", static_cast<unsigned long long>(n), black,
                       g_sp.path.c_str(), ok ? "ok" : "FAILED");
     }
     const bool was_hold = g_sp.show.holding();
-    const int alpha = g_sp.show.on_game_frame(now, sp::game_frame(guest, !black));
+    const int alpha = g_sp.show.on_game_frame(now, sp::game_frame(guest, !black, card));
     if (was_hold && g_sp.show.phase == sp::Phase::fade)
         nwii::nx::log("nxsplash: first non-black game frame swap=%llu: cross-fade %llu ms", static_cast<unsigned long long>(n),
                       static_cast<unsigned long long>(sp::kFadeMs));
