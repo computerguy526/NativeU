@@ -7,6 +7,7 @@
 #include "test_support.h"
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using namespace nwii::runtime;
@@ -184,6 +185,43 @@ void late_count_after_release_not_double() {
         for (uint32_t f = 3; f < 12; ++f) step(0, none, f);
         test::require(trig == 1 + extra, extra == 0 ? "late count after release is not a second press"
                                                     : "late count 2 = the seen edge + one more press");
+    }
+    // the count arrives several reads late (the game reads VPAD 3x within microseconds): still one press
+    for (int lag = 1; lag <= 4; ++lag) {
+        FrameLatch l;
+        uint8_t none[32]{}, one[32]{};
+        one[__builtin_ctz(A)] = 1;
+        int trig = 0;
+        uint32_t prev = 0;
+        auto step = [&](uint32_t held, const uint8_t* c, uint32_t frame) {
+            const uint32_t out = l.apply(held, c, frame, 1);
+            if ((out & ~prev) & A) ++trig;
+            prev = out;
+        };
+        step(A, none, 1);
+        for (int i = 1; i < lag; ++i) step(i == 1 ? A : 0, none, 1);  // more reads in the same frame, no count yet
+        step(0, one, 1);                                               // the count
+        for (uint32_t f = 2; f < 12; ++f) step(0, none, f);
+        test::require(trig == 1, "count " + std::to_string(lag) + " reads late is not a second press");
+    }
+    // an edge whose count never comes (tap shorter than the pad thread's poll) does not swallow a later real press
+    {
+        FrameLatch l;
+        uint8_t none[32]{}, one[32]{};
+        one[__builtin_ctz(A)] = 1;
+        int trig = 0;
+        uint32_t prev = 0;
+        auto step = [&](uint32_t held, const uint8_t* c, uint32_t frame) {
+            const uint32_t out = l.apply(held, c, frame, 1);
+            if ((out & ~prev) & A) ++trig;
+            prev = out;
+        };
+        step(A, none, 1);
+        uint32_t f = 2;
+        for (unsigned i = 0; i < FrameLatch::kUncountedReads + 4; ++i, ++f) step(0, none, f);
+        step(A, one, f++);  // a new, counted press
+        for (int i = 0; i < 10; ++i, ++f) step(0, none, f);
+        test::require(trig == 2, "an uncounted edge expires; the next counted press is a press");
     }
     std::puts("late count after release ok");
 }
