@@ -46,6 +46,17 @@ int main() {
     s.copy(out);
     CHECK(std::strlen(out[3]) == size_t(kCols));
     s.set(9, "ignored");
+    // best6b build tag at the start of line 0
+    char t[kCols + 8];
+    tagged(t, sizeof t, "6b 3c443c4f", "PAD hid=0000");
+    CHECK(std::strcmp(t, "[6b 3c443c4f] PAD hid=0000") == 0);
+    tagged(t, sizeof t, "", "PAD");
+    CHECK(std::strcmp(t, "PAD") == 0);
+    tagged(t, sizeof t, nullptr, "PAD");
+    CHECK(std::strcmp(t, "PAD") == 0);
+    tagged(t, 6, "6b", "PAD hid");
+    CHECK(std::strcmp(t, "[6b] ") == 0);
+    s.set(0, t);
     std::printf(g_fail ? "nx_overlay_text_test FAILED\n" : "nx_overlay_text_test ok\n");
     return g_fail ? 1 : 0;
 }

@@ -107,6 +107,10 @@ if(NWIIU_NX_TRANSLATOR_STAMP)
 endif()
 set_source_files_properties(${R}/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}\"")
+# best6b: build tag shown at the start of the overlay's first line (e.g. "6b 3c443c4f"); empty = none.
+set(NWIIU_NX_BUILD_TAG "" CACHE STRING "build tag for the on-screen overlay (name + short sha)")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp PROPERTIES COMPILE_DEFINITIONS
+    "NWIIU_NX_BUILD_TAG=\"${NWIIU_NX_BUILD_TAG}\"")
 # nxm2b: logged at start-up (nx_main) so a stale b1 source sync (m2f1: an old latte_shader.cpp gave another stamp,
 # every cache record was re-keyed and re-translated with no SPIR-V) is visible in the first lines of the log.
 set(NX_TRANSLATOR_STAMP "${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}")
