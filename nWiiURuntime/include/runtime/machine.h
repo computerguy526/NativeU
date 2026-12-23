@@ -166,6 +166,10 @@ public:
     // reads; loading ends with the host-side fix-ups (thread index, clocks).
     std::optional<std::string> state_refusal() const;
     void state_io(state::Archive& ar);
+    // nustate2 (NWIIU_STATE_STREAM): the "memory" section read straight from a byte source
+    // (the decompression stream) into guest pages; state_io then gets an archive with
+    // memory_streamed() set, holding the rest.
+    void state_load_memory(const std::function<void(void*, size_t)>& read);
     // Hash of the executable guest mappings + entry point (savestate.h layout key).
     std::string guest_layout() const;
 

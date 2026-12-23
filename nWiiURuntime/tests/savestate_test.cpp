@@ -746,6 +746,56 @@ void test_round_trip_equivalence_and_derived_caches() {
     test::require(throws_state_error([&] { savestate::restore(c, cut); }), "a truncated payload is refused");
 }
 
+// NWIIU_STATE_STREAM=1: the file is decompressed straight into guest pages; same machine as the default path.
+void test_stream_load_equals_buffered_load() {
+    savestate::set_build_id_for_tests("uuid-stream-test");
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("nwiiu-state-stream-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto image_a = make_image();
+    Machine a(image_a);
+    std::vector<uint32_t> ids;
+    setup_threads(a, ids);
+    a.run(6000, 43);
+    // Enough pages that the stream crosses several input buffers.
+    // (1 MiB the boot image does not have, incompressible: the load maps it and refills its input many times).
+    image_a.memory.map(0x10400000, 0x100000, {true, true, false});
+    uint32_t noise = 0x12345678;
+    for (uint32_t i = 0; i < 0x100000; i += 4) {
+        noise = noise * 1664525u + 1013904223u;
+        image_a.memory.write32(0x10400000 + i, noise, 0);
+    }
+    const auto path = savestate::save_file(a, dir, "stream", false);
+    const auto reference = savestate::capture(a);
+    auto image_b = make_image();
+    Machine b(image_b);
+    image_b.memory.write32(0x10100800, 0x55555555, 0);  // boot noise on a page the state holds
+    setenv("NWIIU_STATE_STREAM", "1", 1);
+    savestate::load_file(b, path);
+    test::require(std::filesystem::file_size(path) > 900000, "the test state spans many stream input buffers");
+    test::require(savestate::capture(b) == reference, "streamed load restores the same machine, byte for byte");
+    auto cut = path;
+    cut += ".cut";
+    std::filesystem::copy_file(path, cut);
+    std::filesystem::resize_file(cut, std::filesystem::file_size(cut) * 2 / 3);
+    auto image_c = make_image();
+    Machine c(image_c);
+    test::require(throws_state_error([&] { savestate::load_file(c, cut); }),
+                  "streamed load of a truncated file is refused");
+    unsetenv("NWIIU_STATE_STREAM");
+    auto image_d = make_image();
+    Machine d(image_d);
+    savestate::load_file(d, path);
+    test::require(savestate::capture(d) == reference, "buffered load: the same bytes");
+    a.run(2000, 43);
+    b.run(2000, 43);
+    for (const auto id : ids)
+        test::require(a.context(id).gpr == b.context(id).gpr && a.context(id).pc == b.context(id).pc,
+                      "a stream-loaded machine runs on like the original");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 }  // namespace
 
 // lock60: an executable mapping that does not start on a page boundary is
@@ -856,6 +906,7 @@ int main() {
     test_schema_walk();
     test_v2_header_migration();
     test_round_trip_equivalence_and_derived_caches();
+    test_stream_load_equals_buffered_load();
     test_layout_unaligned_exec_mapping();
     test_paced_guest_time_restored();
     test_render_ticket_not_restored();

@@ -98,6 +98,10 @@ public:
     // code reads fields a newer format added only `if (ar.version() >= N)`.
     uint32_t version() const { return version_; }
     void set_version(uint32_t v) { version_ = v; }
+    // Reader whose buffer starts AFTER the guest-memory section: that section was restored straight
+    // from the file stream (savestate.h NWIIU_STATE_STREAM), never held in memory.
+    bool memory_streamed() const { return memory_streamed_; }
+    void set_memory_streamed(bool on) { memory_streamed_ = on; }
     // Schema walk: a fixed marker for hand-written wire layouts (e.g. the page records of guest memory).
     void schema_note(std::string_view what, uint64_t n = 0, std::string_view type = {}) {
         if (!schema_) return;
@@ -464,6 +468,7 @@ private:
     size_t pos_{};
     bool loading_{};
     bool schema_{};
+    bool memory_streamed_{};
     uint32_t version_{~uint32_t{0}};  // "current" until a reader sets the file's version
     uint64_t hash_{0xcbf29ce484222325ull};
     uint32_t depth_{};

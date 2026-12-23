@@ -26,6 +26,8 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
+#include <functional>
 #include <utility>
 
 #include <sys/stat.h>
@@ -111,12 +113,40 @@ void state_io(state::Archive& ar, CPUContext& cpu) {
               cpu.pc_history, cpu.history_size, cpu.history_cursor, cpu.running, cpu.gqr);
 }
 
+namespace {
+struct ArchiveSource {
+    state::Archive& ar;
+    void bytes(void* data, size_t n) { ar.bytes(data, n); }
+};
+struct FunctionSource {
+    const std::function<void(void*, size_t)>& read;
+    void bytes(void* data, size_t n) { read(data, n); }
+};
+template <class Source>
+void load_memory_from(GuestMemory& memory, Source& source, std::vector<MapRec> saved);
+// A section marker (state_archive.h section()) from a byte source.
+void expect_section(const std::function<void(void*, size_t)>& read, std::string_view name) {
+    uint64_t n = 0;
+    read(&n, sizeof n);
+    std::string tag(n <= 64 ? n : 0, '\0');
+    if (n <= 64) read(tag.data(), n);
+    if (tag != name)
+        throw state::StateError("state archive: expected section '" + std::string(name) + "'");
+}
+#if __has_include("runtime/code_patch.h")
+using CodeOriginal = code_patch::Unapplied;  // map60: code pages hold the original words in a state
+#else
+struct CodeOriginal {
+    explicit CodeOriginal(GuestMemory&) {}
+};
+#endif
+}  // namespace
+
 // Pages are (page index, 4 KiB) records in address order; 0xFFFFFFFF ends them.
 void memory_state_io(GuestMemory& memory, state::Archive& ar) {
     constexpr uint32_t kPage = 0x1000;
     constexpr uint32_t kEnd = 0xFFFFFFFFu;
     const auto page_c = stolen(PageConstTag{});
-    const auto page_m = stolen(PageMutTag{});
     if (ar.schema()) {
         // nustate2: mapping records (address, size, permissions), then (page index, 4 KiB) records.
         ar.schema_note("memory-pages-v1", sizeof(MemoryPermissions));
@@ -128,8 +158,8 @@ void memory_state_io(GuestMemory& memory, state::Archive& ar) {
     if (ar.saving()) saved = mappings_of(memory);
     const uint64_t n = ar.count(saved.size());
     if (ar.loading()) saved.resize(n);
-    for (auto& m : saved) ar.fields(m.address, m.size, m.permissions);
     if (ar.saving()) {
+        for (auto& m : saved) ar.fields(m.address, m.size, m.permissions);
         static const std::array<uint8_t, kPage> zero{};
         ar.buffer().reserve(ar.buffer().size() + memory.resident_bytes() +
                             (memory.resident_bytes() >> 9) + 4096);
@@ -144,7 +174,26 @@ void memory_state_io(GuestMemory& memory, state::Archive& ar) {
         ar.io(end);
         return;
     }
-    // Load: the boot made the same mappings, or fewer (the game maps more).
+    ArchiveSource source{ar};
+    load_memory_from(memory, source, std::move(saved));
+}
+
+namespace {
+// Load side of the memory section after the mapping count: `saved` is sized, its records and the
+// page records come from `source` (the archive, or the decompression stream: NWIIU_STATE_STREAM).
+// Pages go straight into guest memory, so no copy of the section is needed.
+template <class Source>
+void load_memory_from(GuestMemory& memory, Source& source, std::vector<MapRec> saved) {
+    constexpr uint32_t kPage = 0x1000;
+    constexpr uint32_t kEnd = 0xFFFFFFFFu;
+    const auto page_c = stolen(PageConstTag{});
+    const auto page_m = stolen(PageMutTag{});
+    for (auto& m : saved) {
+        source.bytes(&m.address, sizeof m.address);
+        source.bytes(&m.size, sizeof m.size);
+        source.bytes(&m.permissions, sizeof m.permissions);
+    }
+    // The boot made the same mappings, or fewer (the game maps more).
     const auto live = mappings_of(memory);
     for (const auto& m : saved) {
         const bool same = std::any_of(live.begin(), live.end(), [&](const MapRec& l) {
@@ -158,27 +207,26 @@ void memory_state_io(GuestMemory& memory, state::Archive& ar) {
                                     e.what());
         }
     }
-    std::vector<uint8_t> in_state(size_t{1} << 20, 0);
-    std::vector<std::pair<uint32_t, size_t>> pages;
+    // Pages the boot touched that the state does not hold were zero at save: note what is touched
+    // now, before the state's pages touch theirs.
+    std::vector<uint8_t> boot_touched(size_t{1} << 20, 0);
+    for_each_page(mappings_of(memory), [&](uint32_t pg) {
+        if ((std::as_const(memory).*page_c)(pg << 12) != nullptr) boot_touched[pg] = 1;
+    });
     for (;;) {
         uint32_t index{};
-        ar.io(index);
+        source.bytes(&index, sizeof index);
         if (index == kEnd) break;
         if (index >= (uint32_t{1} << 20)) throw state::StateError("save state: bad page index");
-        in_state[index] = 1;
-        pages.emplace_back(index, ar.position());
-        ar.skip(kPage);
+        uint8_t* page = (memory.*page_m)(index << 12);
+        if (page == nullptr) throw state::StateError("save state: page outside the guest mappings");
+        source.bytes(page, kPage);
+        boot_touched[index] = 0;
     }
-    // Pages the boot touched that the state does not hold were zero at save.
-    for_each_page(mappings_of(memory), [&](uint32_t pg) {
-        if (in_state[pg]) return;
-        if ((std::as_const(memory).*page_c)(pg << 12) != nullptr)
-            std::memset((memory.*page_m)(pg << 12), 0, kPage);
-    });
-    const auto& buf = ar.buffer();
-    for (const auto& [pg, offset] : pages)
-        std::memcpy((memory.*page_m)(pg << 12), buf.data() + offset, kPage);
+    for (size_t pg = 0; pg < boot_touched.size(); ++pg)
+        if (boot_touched[pg]) std::memset((memory.*page_m)(static_cast<uint32_t>(pg) << 12), 0, kPage);
 }
+}  // namespace
 
 // ---- Machine -------------------------------------------------------------
 
@@ -244,9 +292,22 @@ std::optional<std::string> Machine::state_refusal() const {
     return std::nullopt;
 }
 
+void Machine::state_load_memory(const std::function<void(void*, size_t)>& read) {
+    expect_section(read, "memory");
+    if (image_.memory.flat_span(0, 1) != nullptr)
+        throw state::StateError("save state: host-mapped guest memory is not supported");
+    [[maybe_unused]] const CodeOriginal original(image_.memory);
+    uint64_t n = 0;
+    read(&n, sizeof n);
+    if (n > (uint64_t{1} << 20)) throw state::StateError("state archive: implausible element count");
+    FunctionSource source{read};
+    load_memory_from(image_.memory, source, std::vector<MapRec>(n));
+}
+
 void Machine::state_io(state::Archive& ar) {
-    ar.section("memory");
-    if (ar.schema()) {
+    if (ar.loading() && ar.memory_streamed()) {
+        // The memory section was restored by state_load_memory().
+    } else if (ar.section("memory"); ar.schema()) {
         memory_state_io(image_.memory, ar);
     } else {
         // Code pages are saved/restored with the original words (map60); the
@@ -544,7 +605,8 @@ std::pair<Header, std::vector<uint8_t>> decode(const std::vector<uint8_t>& file)
 //     put the new key in kWireSchema, keep the old keys in kSameWire only if
 //     that migration reads them, and drop kV2Wire if v2 payloads no longer read.
 // v2 states carry no key: they were written with the layout of the 12-21/12-22
-// play builds, which is kWireSchema's layout (USER states of 12-22 load in it).
+// play builds, which is kWireSchema's layout (checked 12-23: this walk on the
+// play3 source 27c9e0fe, the Mac play line and the Switch line gives one key).
 namespace {
 constexpr std::string_view kWireSchema = "cf03b3e96b0df4e8";
 constexpr std::string_view kSameWire[] = {kWireSchema};
@@ -639,12 +701,92 @@ void on_restore(std::function<void()> callback) {
     g_restore_callbacks.push_back(std::move(callback));
 }
 
+namespace {
+void after_restore(Machine& machine);
+
+// The compressed payload of a state file as a byte stream (NWIIU_STATE_STREAM).
+class PayloadStream {
+public:
+    PayloadStream(const std::filesystem::path& path, size_t offset)
+        : file_(std::fopen(path.c_str(), "rb")), dctx_(ZSTD_createDCtx()), in_(ZSTD_DStreamInSize()) {
+        if (file_ == nullptr || std::fseek(file_, static_cast<long>(offset), SEEK_SET) != 0) {
+            close();
+            throw state::StateError("cannot open state file " + path.string());
+        }
+    }
+    ~PayloadStream() { close(); }
+    PayloadStream(const PayloadStream&) = delete;
+    PayloadStream& operator=(const PayloadStream&) = delete;
+
+    void read(void* data, size_t n) {
+        ZSTD_outBuffer out{data, n, 0};
+        while (out.pos < n) {
+            if (zin_.pos == zin_.size) {
+                const size_t got = ended_ ? 0 : std::fread(in_.data(), 1, in_.size(), file_);
+                if (got == 0) throw state::StateError("save state payload is corrupt or truncated");
+                zin_ = ZSTD_inBuffer{in_.data(), got, 0};
+            }
+            const size_t before = out.pos;
+            const size_t r = ZSTD_decompressStream(dctx_, &out, &zin_);
+            if (ZSTD_isError(r)) throw state::StateError("save state payload is corrupt or truncated");
+            if (r == 0 && out.pos < n) ended_ = true;  // frame over, bytes still wanted
+            if (ended_ && out.pos == before)
+                throw state::StateError("save state payload is corrupt or truncated");
+        }
+        total_ += n;
+    }
+    uint64_t total() const { return total_; }
+
+private:
+    void close() {
+        if (file_ != nullptr) std::fclose(file_);
+        if (dctx_ != nullptr) ZSTD_freeDCtx(dctx_);
+        file_ = nullptr;
+        dctx_ = nullptr;
+    }
+    std::FILE* file_{};
+    ZSTD_DCtx* dctx_{};
+    std::vector<uint8_t> in_;
+    ZSTD_inBuffer zin_{nullptr, 0, 0};
+    uint64_t total_{};
+    bool ended_{};
+};
+
+// Memory section from the stream into guest pages, the rest through an archive.
+void restore_stream(Machine& machine, const std::filesystem::path& path, size_t offset,
+                    const Header& header) {
+    PayloadStream stream(path, offset);
+    const std::function<void(void*, size_t)> read = [&](void* data, size_t n) { stream.read(data, n); };
+    uint64_t n = 0;
+    read(&n, sizeof n);
+    std::string tag(n == 8 ? 8 : 0, '\0');
+    if (n == 8) read(tag.data(), 8);
+    if (tag != "nwustate") throw state::StateError("state archive: expected section 'nwustate'");
+    machine.state_load_memory(read);
+    if (stream.total() > header.payload_bytes)
+        throw state::StateError("save state payload is corrupt or truncated");
+    std::vector<uint8_t> rest(header.payload_bytes - stream.total());
+    read(rest.data(), rest.size());
+    state::Archive ar(std::move(rest));
+    ar.set_version(header.version);
+    ar.set_memory_streamed(true);
+    machine.state_io(ar);
+    if (!ar.at_end()) throw state::StateError("save state has trailing data");
+    after_restore(machine);
+}
+}  // namespace
+
 void restore(Machine& machine, std::vector<uint8_t> payload, uint32_t version) {
     state::Archive ar(std::move(payload));
     ar.set_version(version);
     ar.section("nwustate");
     machine.state_io(ar);
     if (!ar.at_end()) throw state::StateError("save state has trailing data");
+    after_restore(machine);
+}
+
+namespace {
+void after_restore(Machine& machine) {
     // nxtaskwait: workers parked by a TaskWait row re-check after a load (the
     // host-side registry of parked threads is not part of the state).
     machine.coreinit().task_wait_release_all();
@@ -665,6 +807,7 @@ void restore(Machine& machine, std::vector<uint8_t> payload, uint32_t version) {
     }
     for (const auto& callback : callbacks) callback();
 }
+}  // namespace
 
 std::filesystem::path state_dir() {
     if (const char* d = env("NWIIU_STATE_DIR")) return d;
@@ -745,7 +888,26 @@ std::filesystem::path save_file(Machine& machine, const std::filesystem::path& d
 
 void load_file(Machine& machine, const std::filesystem::path& path) {
     const auto t0 = std::chrono::steady_clock::now();
-    auto [header, payload] = decode(read_all(path));
+    const bool streamed = env("NWIIU_STATE_STREAM") != nullptr;
+    Header header;
+    std::vector<uint8_t> payload;
+    size_t payload_offset = 0;
+    if (streamed) {
+        // Header only: 16 bytes say how long it is.
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> head(16);
+        in.read(reinterpret_cast<char*>(head.data()), 16);
+        if (!in) throw state::StateError("cannot read state file " + path.string());
+        uint32_t len = 0;
+        std::memcpy(&len, head.data() + 12, sizeof len);
+        if (len > (uint32_t{1} << 24)) throw state::StateError("save state header truncated");
+        head.resize(16 + size_t{len});
+        in.read(reinterpret_cast<char*>(head.data() + 16), len);
+        if (!in) throw state::StateError("save state header truncated");
+        std::tie(header, payload_offset) = parse_header(head);
+    } else {
+        std::tie(header, payload) = decode(read_all(path));
+    }
     if (auto why = refusal(header, identity(machine))) throw state::StateError(*why);
     if (header.build_id != build_id())
         std::fprintf(stderr, "STATE cross-build load: saved by %s, running %s (guest layout %s)\n",
@@ -758,13 +920,14 @@ void load_file(Machine& machine, const std::filesystem::path& path) {
             std::fprintf(stderr, "STATE env differs from the save: %s=%s (now %s)\n", k.c_str(),
                          v.c_str(), it == mine.end() ? "unset" : it->second.c_str());
     }
-    restore(machine, std::move(payload), header.version);
+    if (streamed) restore_stream(machine, path, payload_offset, header);
+    else restore(machine, std::move(payload), header.version);
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     char line[512];
-    std::snprintf(line, sizeof line, "LOADED %s swap=%" PRIu64 " saved=%s ms=%.0f format=v%u epoch=%" PRIu64,
+    std::snprintf(line, sizeof line, "LOADED %s swap=%" PRIu64 " saved=%s ms=%.0f format=v%u epoch=%" PRIu64 "%s",
                   path.filename().c_str(), header.swap, header.created.c_str(), ms, header.version,
-                  restore_epoch());
+                  restore_epoch(), streamed ? " streamed" : "");
     set_status(line);
 }
 
