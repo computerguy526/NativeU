@@ -228,12 +228,13 @@ Result run_once(int level, uint32_t iters, const char* memo) {
         if (core == 0) machine->resume_thread(thread);
     }
     auto& totals = gatecost::totals();
-    for (auto& g : totals.gx2own) g.store(0);
+    // gx2own_cum, not gx2own: the GATE-COST line (every 2 s of wall time) resets the per-slot totals mid-run.
+    const uint64_t own_before = totals.gx2own_cum.load();
     const auto stop = machine->run(2'000'000'000, 64);
     if (stop.category != StopCategory::deadlock || done.load() != 3) machine->dump_threads(std::cerr);
     test::require(stop.category == StopCategory::deadlock && done.load() == 3,
                   "all three cores finish (stop: " + stop.reason + ")");
-    for (auto& g : totals.gx2own) r.gx2own += g.load();
+    r.gx2own = totals.gx2own_cum.load() - own_before;
     r.escalations = Gx2RuntimeTestAccess::escalations(gx2);
     r.skips = Gx2RuntimeTestAccess::skips(gx2);
     r.bad = Gx2RuntimeTestAccess::bad(gx2);

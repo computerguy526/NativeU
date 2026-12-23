@@ -214,7 +214,8 @@ Result run_once(bool word_on, uint32_t iters) {
         if (core != 1) machine->resume_thread(thread);
     }
     auto& totals = nwii::runtime::gatecost::totals();
-    for (auto& g : totals.gx2own) g.store(0);
+    // gx2own_cum, not gx2own: the GATE-COST line (every 2 s of wall time) resets the per-slot totals mid-run.
+    const uint64_t own_before = totals.gx2own_cum.load();
     const auto stop = machine->run(400'000'000, 64);
     if (stop.category != StopCategory::deadlock || done.load() != 3) machine->dump_threads(std::cerr);
     test::require(stop.category == StopCategory::deadlock && done.load() == 3,
@@ -222,7 +223,7 @@ Result run_once(bool word_on, uint32_t iters) {
     Result r;
     r.counter = counter;
     r.expected = uint64_t{iters} * 4;  // core 0: 1 call, core 1: 1, core 2: 2 per turn
-    for (auto& g : totals.gx2own) r.gx2own += g.load();
+    r.gx2own = totals.gx2own_cum.load() - own_before;
     machine.reset();
     return r;
 }
