@@ -4574,10 +4574,12 @@ runtime.register_handler(
                                              MemoryAccess::write);
                         }
                         state_ = parse_init(memory_, attributes, caller.pc, pool);
+                        state_.display_lists.reset();  // fableF2: whole-state assignment keeps the recorders
                     });
             }
             auto pending = parse_init(memory_, attributes, cpu.pc);
             state_ = pending;
+            state_.display_lists.reset();  // fableF2: whole-state assignment keeps the recorders
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -7553,13 +7555,20 @@ void Gx2Runtime::state_io(state::Archive& ar) {
         for (int i = 0; i < 2; ++i)
             if (lazy_scan_[i].active) flush_lazy_scan_target(i);
     }
-    ar.fields(context_shadow_, guest_events_, state_, apertures_, recording_display_lists_,
-              recording_display_list_stack_, replay_free_blocks_, fast_free_,
+    // fableF2: the per-core recorder buffers go as the plain arrays they were (same bytes, same schema).
+    std::array<std::vector<RecordedDisplayListCommand>, 3> recording_lists;
+    std::array<std::array<std::vector<RecordedDisplayListCommand>, 4>, 3> recording_stack;
+    recording_display_lists_.swap_with(recording_lists);
+    recording_display_list_stack_.swap_with(recording_stack);
+    ar.fields(context_shadow_, guest_events_, state_, apertures_, recording_lists,
+              recording_stack, replay_free_blocks_, fast_free_,
               retained_replay_blocks_, active_replay_lists_, pending_texture_invalidates_,
               pending_texture_recheck_, sampler_value_, sampler_value_mapped_,
               replay_data_cursor_, transient_indices_, index_scratch_cursor_,
               last_display_list_gc_swap_, g_patched_shader_lists, g_synth.next, g_synth.cache,
               g_synth.generation);
+    recording_display_lists_.swap_with(recording_lists);
+    recording_display_list_stack_.swap_with(recording_stack);
     // Quarantined replay blocks wait for GPU work of this process only.
     std::vector<std::pair<uint32_t, uint32_t>> quarantine;
     for (const auto& q : replay_quarantine_) quarantine.emplace_back(q.capacity, q.address);
@@ -7594,10 +7603,10 @@ void Gx2Runtime::state_io(state::Archive& ar) {
         };
         for (auto& [address, list] : recorded_display_lists_)
             for (auto& c : list.commands) fix(c);
-        for (auto& v : recording_display_lists_)
-            for (auto& c : v) fix(c);
-        for (auto& core : recording_display_list_stack_)
-            for (auto& v : core)
+        for (size_t core = 0; core < recording_display_lists_.size(); ++core)
+            for (auto& c : recording_display_lists_[core]) fix(c);
+        for (size_t core = 0; core < recording_display_list_stack_.size(); ++core)
+            for (auto& v : recording_display_list_stack_[core])
                 for (auto& c : v) fix(c);
     }
     if (list_index_) list_index_->entries = {};

@@ -20,7 +20,8 @@ struct ImportBinding {
     const HleHandler* handler;
     // nximport: leafimport::classify of the import, computed once per slot fill.
     leafimport::Kind leaf;
-    // nxgate: gx2gate::classify of the import (kNone / kGx2 / kOwn), computed once per slot fill.
+    // nxgate: gx2gate::classify of the import (kNone / kGx2 / kOwn / kOwnDraw), computed once per slot fill,
+    // | gx2gate::kRecordable (fableF2 REC) for the recordable gx2 imports.
     uint8_t gx2;
 };
 
@@ -61,7 +62,7 @@ public:
         slot = {pc, &target->second,
                 handler == handlers.end() ? nullptr : &handler->second,
                 leafimport::classify(target->second.module, target->second.symbol),
-                gx2gate::classify(target->second.module, target->second.symbol, sampler_value())};
+                gx2gate::cached_kind(target->second.module, target->second.symbol, sampler_value())};
         return &slot;
     }
 

@@ -36,6 +36,10 @@ struct Totals {
     // gated because the caller is not the owner or the tier is off), [1] draw-kind, [2] any other gx2 import;
     // *_rec = made while the caller's Cafe core records a display list (the call is only appended to that list).
     std::array<std::array<std::atomic<uint64_t>, 3>, kSlots> gx2_gated{}, gx2_gated_rec{};
+    // fableF2 REC (NWIIU_GX2_REC): recordable gx2 imports that took no lock (the caller's core records), per slot;
+    // gx2rec_cum is never reset (tests).
+    std::array<std::atomic<uint64_t>, kSlots> gx2rec{};
+    std::atomic<uint64_t> gx2rec_cum{};
 };
 
 // nxgate census: one holder sample each time the guest main thread finds the gate taken. Holder = guest thread of
@@ -147,6 +151,7 @@ extern thread_local uint32_t t_import_pc;  // import pc while inside HleGate::en
 void note_contended_start();               // census: sample the holder if this is the main thread
 void note_slept(uint64_t sleeps, uint64_t ns);
 void note_gx2_own();
+void note_gx2_rec();  // fableF2 REC: one record-tier call (no lock) on this thread's slot
 void note_acquired(uint64_t wait_ns, bool contended);
 void note_released();
 void note_leaf();  // nximport: one gate-free leaf import on this thread's slot
