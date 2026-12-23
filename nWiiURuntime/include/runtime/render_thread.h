@@ -83,6 +83,27 @@ inline size_t parse_ring_slots(const char* value, size_t fallback = 256) {
     return slots < 64 ? 64 : slots > kMaxRingSlots ? kMaxRingSlots : slots;
 }
 
+// nxrender R1b NWIIU_RENDER_THREAD_REFILL (default off = 1 slot): how many
+// slots must be free again before a producer that found the ring full goes
+// on. Off, a full ring hands the guest one slot per completed command: one
+// condition-variable round trip on both threads per command (Switch menu,
+// hw17: 801 commands/frame, full=153820, ~557 waits/frame). "1" / "half" =
+// capacity/2 (one park per half ring), a number = that many slots (clamped
+// to 1..capacity). Order and fences are unchanged: the producer only waits
+// longer before reusing slots that the consumer has already completed.
+inline size_t parse_refill(const char* value, size_t capacity) {
+    if (value == nullptr || *value == 0 || capacity == 0) return 1;
+    const std::string_view text{value};
+    if (text == "1" || text == "half") return capacity / 2 > 0 ? capacity / 2 : 1;
+    size_t slots = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') return 1;
+        slots = slots * 10 + static_cast<size_t>(c - '0');
+        if (slots > capacity) return capacity;
+    }
+    return slots == 0 ? 1 : slots;
+}
+
 inline void cpu_relax() {
 #if defined(__aarch64__)
     __asm__ __volatile__("isb");
@@ -140,6 +161,11 @@ public:
     Ring& operator=(const Ring&) = delete;
 
     size_t capacity() const { return mask_ + 1; }
+    // nxrender R1b: free slots a full ring waits for (parse_refill); 1 = legacy.
+    void set_refill(size_t slots) {
+        refill_ = slots < 1 ? 1 : slots > capacity() ? capacity() : slots;
+    }
+    size_t refill() const { return refill_; }
 
     // ---- producer ----
     // Slot for the next command. Blocks while the ring is full (back
@@ -148,7 +174,7 @@ public:
         const uint64_t head = head_.load(std::memory_order_relaxed);
         if (head - tail_.load(std::memory_order_acquire) >= capacity()) {
             full_waits_.fetch_add(1, std::memory_order_relaxed);
-            if (!wait(head - capacity() + 1)) {
+            if (!wait(head - capacity() + refill_)) {
                 // Failed and still full: the command is dropped, the caller
                 // gets a private slot so it never touches one in use.
                 if (overflow_ == nullptr) overflow_ = std::make_unique<T>();
@@ -337,6 +363,7 @@ private:
     std::atomic<uint64_t> full_waits_{0};  // written by producer, sampled by consumer
     std::unique_ptr<T> overflow_;  // producer only
     bool dropping_{};              // producer only
+    size_t refill_{1};             // producer only (set before use)
     std::atomic<uint64_t> producer_parks_{0};
     std::atomic<uint64_t> consumer_parks_{0};
     std::mutex mutex_;

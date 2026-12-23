@@ -324,6 +324,12 @@ public:
                 // only makes the guest wait for one slot (back pressure).
                 live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(
                     rthread::parse_ring_slots(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_RING")));
+                // nxrender R1b: a full ring wakes the guest at half-empty (default off).
+                live_ring_->set_refill(rthread::parse_refill(
+                    NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_REFILL"), live_ring_->capacity()));
+                if (live_ring_->refill() > 1)
+                    std::fprintf(stderr, "RENDER-THREAD ring=%zu refill=%zu\n", live_ring_->capacity(),
+                                 live_ring_->refill());
                 gx2_.set_async_render(
                     [this](int timeout_us) { live_service(timeout_us); },
                     [this] { live_ring_->interrupt(); });
