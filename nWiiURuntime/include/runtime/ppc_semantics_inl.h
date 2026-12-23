@@ -1919,7 +1919,9 @@ NWII_FORCE_INLINE bool psq_st_gqr0(CPUContext& cpu, GuestMemory& memory, uint32_
 // helper; rA of the update forms is written by the generated code afterwards, as psq_lu/psq_stu do.
 // Over the pinned views (pinned_args.h) it hands only the real context to the real helper: the address is
 // already computed and the helper reads no GPR (ra = 0), so no pinned register is needed or left stale.
-#ifndef NWII_PPC_INL_REINCLUDE
+#if defined(NWII_PPC_NOPC_REINCLUDE)
+// nxpc2 pc views: none. --lean-pc2 keeps psq_* sites as emitted, so they call the plain helpers.
+#elif !defined(NWII_PPC_INL_REINCLUDE)
 template <bool W>
 NWII_COLD_PATH void psq_l_miss(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t address) {
     psq_l(cpu, memory, frt, 0, W, 0, static_cast<int32_t>(address));

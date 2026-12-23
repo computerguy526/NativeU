@@ -75,9 +75,11 @@ namespace nwii::runtime::ppc::nopc {
 using CPUContext = ::nwii::runtime::PcView<::nwii::runtime::CPUContext>;
 using Ctx = CPUContext;
 #define NWII_PPC_INL_REINCLUDE 1
+#define NWII_PPC_NOPC_REINCLUDE 1
 #pragma push_macro("inline")
 #define inline inline __attribute__((always_inline))
 #include "runtime/ppc_semantics_inl.h"
+#undef NWII_PPC_NOPC_REINCLUDE
 #pragma pop_macro("inline")
 #undef NWII_PPC_INL_REINCLUDE
 } // namespace nwii::runtime::ppc::nopc
@@ -91,9 +93,11 @@ namespace nwii::runtime::pin::ppc::nopc {
 using CPUContext = ::nwii::runtime::PcView<::nwii::runtime::pin::CPUContextView>;
 using Ctx = CPUContext;
 #define NWII_PPC_INL_REINCLUDE 1
+#define NWII_PPC_NOPC_REINCLUDE 1
 #pragma push_macro("inline")
 #define inline inline __attribute__((always_inline))
 #include "runtime/ppc_semantics_inl.h"
+#undef NWII_PPC_NOPC_REINCLUDE
 #pragma pop_macro("inline")
 #undef NWII_PPC_INL_REINCLUDE
 } // namespace nwii::runtime::pin::ppc::nopc
