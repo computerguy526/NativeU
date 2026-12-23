@@ -257,6 +257,7 @@ CafeFilesystem::CafeFilesystem(
     }
     const auto metadata = cafe_title_metadata(title_root, wua_.get());
     locale_ = cafe_title_locale(metadata);
+    wintitle::set_game_name(cafe_game_name(metadata));
     title_id_ = cafe_base_title_id(metadata);
     if (save_root) {
         save_root_ = canonical_root(*save_root);

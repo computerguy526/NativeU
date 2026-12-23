@@ -36,6 +36,11 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/gpu_time_metal.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+add_executable(window_title_test tests/window_title_test.cpp)
+target_include_directories(window_title_test PRIVATE include)
+target_link_libraries(window_title_test PRIVATE nwiiu_wua_vfs)
+add_test(NAME window_title_test COMMAND window_title_test)
+
 add_executable(dynamic_rpl_test tests/dynamic_rpl_test.cpp)
 target_link_libraries(dynamic_rpl_test PRIVATE nwiiu_runtime)
 target_include_directories(dynamic_rpl_test PRIVATE ../nWiiUAnalyzer/tests)

@@ -63,6 +63,7 @@
 #include "runtime/async_render.h"
 #include "runtime/render_thread.h"
 #include "runtime/snap_plan.h"
+#include "runtime/window_title.h"
 
 #include <thread>
 #include <exception>
@@ -128,7 +129,8 @@ public:
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
-        window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
+        window_ = SDL_CreateWindow(wintitle::base(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE"),
+                                                  wintitle::game_name()).c_str(), 1280, 720,
                                    launch_flags |
                                        // pm-mfx2 NWIIU_WINDOW_HIDPI (default on): real
                                        // pixels on Retina for the card and the present
@@ -11057,15 +11059,13 @@ private:
         }
         const double seconds = (now - fps_last_) / 1000.0;
         const double fps = fps_frames_ / seconds;
-        char line[160];
-        std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
-                      base_env != nullptr ? base_env : "nWiiURecomp", fps,
-                      fps > 0 ? 1000.0 / fps : 0.0, swap);
+        const std::string line =
+            wintitle::line(wintitle::base(base_env, wintitle::game_name()), fps, swap);
         if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
-            SDL_SetWindowTitle(window_, line);
+            SDL_SetWindowTitle(window_, line.c_str());
         }
         if (now - fps_log_ >= 5000) {
-            framelog::print("FPS %s\n", line);
+            framelog::print("FPS %s\n", line.c_str());
             if (frame_n_ != 0) {
                 framelog::print("FRAMETIMES frames=%llu gt50=%llu gt100=%llu "
                              "max_ms=%.1f\n",

@@ -640,7 +640,7 @@ export NWIIU_TEX_SIG_FAST="${NWIIU_TEX_SIG_FAST-1}"
 export NWIIU_NATIVE_MOVIE="${NWIIU_NATIVE_MOVIE-2}"
 export NWIIU_NATIVE_MOVIE_MATRIX="${NWIIU_NATIVE_MOVIE_MATRIX-bt601_full}"
 export NWIIU_NATIVE_MOVIE_GAMMA="${NWIIU_NATIVE_MOVIE_GAMMA-2.2}"
-export NWIIU_WINDOW_TITLE="${NWIIU_WINDOW_TITLE-Paper Mario: Color Splash}"
+export NWIIU_WINDOW_TITLE="${NWIIU_WINDOW_TITLE-NativeU | Paper Mario: Color Splash}"
 # The renderer checks presence, so translate a zero override into an unset flag.
 if [[ "${NWIIU_DRC_PRESENT-1}" == 0 ]]; then unset NWIIU_DRC_PRESENT; else export NWIIU_DRC_PRESENT=1; fi
 if [[ "${NWIIU_KEEP_DIAGNOSTICS:-0}" != 1 ]]; then

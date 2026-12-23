@@ -70,7 +70,7 @@ public:
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
-        window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
+        window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "NativeU", 1280, 720,
                                    SDL_WINDOW_RESIZABLE);
         if (window_ == nullptr) {
             SDL_Quit();
@@ -3924,7 +3924,7 @@ private:
         const double fps = fps_frames_ / seconds;
         char line[160];
         std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
-                      base_env != nullptr ? base_env : "nWiiURecomp", fps,
+                      base_env != nullptr ? base_env : "NativeU", fps,
                       fps > 0 ? 1000.0 / fps : 0.0, swap);
         if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
             SDL_SetWindowTitle(window_, line);

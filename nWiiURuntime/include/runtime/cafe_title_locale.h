@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/cafe_locale.h"
+#include "runtime/window_title.h"
 #include "runtime/wua_vfs.h"
 
 #include <fstream>
@@ -45,6 +46,12 @@ inline std::string_view cafe_meta_field(std::string_view xml, std::string_view k
     if (end == xml.npos || end == pos) return {};
     const auto value = xml.substr(pos, end - pos);
     return value.substr(0, value.find_last_not_of(" \r\n\t") + 1);
+}
+
+// The title's display name for the window; "" when the metadata has none.
+inline std::string cafe_game_name(std::string_view xml) {
+    auto name = wintitle::clean_name(cafe_meta_field(xml, "shortname_en"));
+    return name.empty() ? wintitle::clean_name(cafe_meta_field(xml, "longname_en")) : name;
 }
 
 inline uint64_t cafe_meta_hex(std::string_view digits) {
