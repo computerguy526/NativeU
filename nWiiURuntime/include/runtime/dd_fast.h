@@ -68,6 +68,33 @@ inline int parse_mode(const char* v) {
     return v[0] == '1' ? 1 : v[0] == '2' ? 2 : v[0] == '3' ? 3 : 0;
 }
 
+// nxtitle NWIIU_DD_SURFACE_TRUST=N (default off, needs DD_FAST>=1 and
+// NWIIU_RENDER_THREAD_SURF_ASYNC=2): an async surface request (copy / clear /
+// depth copy) whose request key the render thread has answered "handled"
+// (done on the GPU, no guest-RAM write) at least N times in a row is not a
+// DrawDone blocker. A handled request never writes guest RAM, so waiting for
+// it gives the guest nothing; only the misprediction fallback (the GPU did
+// not handle it after all) writes guest RAM, and that is what the kSurface
+// blocker waits for today. Cemu never writes a copy result to guest RAM, so a
+// trusted request is Cemu's model. Measured on Switch hardware (Yoshi title,
+// hw19/hw22): the guest sat 44-150 ms per frame in these waits for the render
+// thread to reach the copy, with 0 mispredictions in every run.
+// Values: decimal 1..1000000; anything else is off (0).
+inline uint32_t parse_surface_trust(const char* v) {
+    if (v == nullptr || v[0] == '\0') return 0;
+    uint32_t n = 0;
+    for (const char* p = v; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9' || p - v >= 7) return 0;
+        n = n * 10u + static_cast<uint32_t>(*p - '0');
+    }
+    return n <= 1000000u ? n : 0u;
+}
+// True: queue this async surface request without noting it as a blocker.
+// streak = consecutive handled answers for its key (SurfacePredictor).
+inline bool surface_trusted(uint32_t trust, uint32_t streak, bool is_query) {
+    return trust != 0 && !is_query && streak >= trust;
+}
+
 // so_sync: NWIIU_DD_SO_SYNC=1 at =3 (stream-out waits for execution again).
 inline bool exempt(int mode, int reason, bool so_sync = false) {
     if (mode == 3 && so_sync) return false;

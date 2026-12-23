@@ -520,6 +520,14 @@ static void test_surface_predictor() {
     for (uint64_t k = 100; k < 100 + 1000; ++k) p.resolve(k, false, true);
     test::require(p.predict_handled(100 + 999), "recent key kept");
     test::require(!p.predict_handled(100), "oldest key replaced (bounded table)");
+    // nxtitle streak: a slot reused for another key starts from 0
+    uint32_t streak = 0;
+    test::require(p.predict_handled(100 + 999, streak) && streak == 1, "one handled answer = streak 1");
+    for (int i = 0; i < 5; ++i) p.resolve(100 + 999, true, true);
+    test::require(p.predict_handled(100 + 999, streak) && streak == 6, "streak grows per handled answer");
+    for (uint64_t k = 5000; k < 5000 + 1000; ++k) p.resolve(k, false, true);
+    p.resolve(100 + 999, false, true);
+    test::require(p.predict_handled(100 + 999, streak) && streak == 1, "an aged-out key does not keep its streak");
 }
 
 static void test_parse_surf_async() {

@@ -389,6 +389,16 @@ public:
         const auto it = find(key);
         return it != nullptr && it->handled;
     }
+    // nxtitle: the same prediction plus the number of consecutive "handled"
+    // answers the render thread has published for `key` (0 when unknown or
+    // the last answer was "not handled"; saturates at kStreakCap).
+    bool predict_handled(uint64_t key, uint32_t& streak) {
+        std::lock_guard lock(mutex_);
+        const auto it = find(key);
+        streak = it != nullptr && it->handled ? it->streak : 0u;
+        return it != nullptr && it->handled;
+    }
+    static constexpr uint32_t kStreakCap = 1u << 20;
     // Render thread: the answer for one executed request. Returns true when
     // the request was queued without a wait and was not handled (the caller
     // must run the fallback).
@@ -400,7 +410,10 @@ public:
                 entry = &entries_[next_];
                 next_ = (next_ + 1) % kEntries;
                 entry->key = key;
+                entry->streak = 0;  // a replaced slot starts a new streak
             }
+            if (!handled) entry->streak = 0;
+            else if (entry->streak < kStreakCap) ++entry->streak;
             entry->handled = handled;
         }
         if (queued_async && !handled) {
@@ -423,6 +436,7 @@ private:
     struct Entry {
         uint64_t key{};
         bool handled{};
+        uint32_t streak{};  // consecutive handled answers (nxtitle surface trust)
     };
     // Small fixed table (a title issues a handful of distinct requests per
     // frame); round-robin replacement, so memory stays bounded.

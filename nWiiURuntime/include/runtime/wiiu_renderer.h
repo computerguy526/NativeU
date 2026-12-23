@@ -421,6 +421,17 @@ public:
                 // ddcemu NWIIU_DD_SO_SYNC=1 (debug, =3 only): stream-out waits for execution again
                 dd_so_sync_ = dd_mode_ == 3 && NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC") != nullptr &&
                               NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC")[0] == '1';
+                // nxtitle NWIIU_DD_SURFACE_TRUST=N: a surface request the GPU handled
+                // N times in a row is not a DrawDone blocker (dd_fast.h)
+                dd_surface_trust_ = dd_mode_ != 0 && live_surf_async_ >= 2
+                    ? ddfast::parse_surface_trust(NWII_CACHED_GETENV("NWIIU_DD_SURFACE_TRUST")) : 0u;
+                if (dd_surface_trust_ != 0)
+                    std::fprintf(stderr, "DD-SURFACE-TRUST on: streak=%u (handled copies/clears are GPU-only)\n",
+                                 dd_surface_trust_);
+                else if (ddfast::parse_surface_trust(NWII_CACHED_GETENV("NWIIU_DD_SURFACE_TRUST")) != 0)
+                    std::fprintf(stderr, "DD-SURFACE-TRUST off: needs NWIIU_DD_FAST>=1 and "
+                                         "NWIIU_RENDER_THREAD_SURF_ASYNC=2 (dd=%d surf_async=%u)\n",
+                                 dd_mode_, static_cast<unsigned>(live_surf_async_));
                 gx2_.set_render_live_dd([this] { dd_fence(); }, dd_mode_ != 0);
                 if (dd_mode_ != 0)
                     std::fprintf(stderr, "DD-FAST on: mode=%d (%s)\n", dd_mode_,
@@ -12164,6 +12175,7 @@ private:
         Gx2Event event{};
         bool surface{};   // ordered surface request (op), not a GX2 event
         bool surface_async{};  // stage 2b: queued without a wait (predicted handled)
+        bool surface_trusted{};  // nxtitle: and not a DrawDone blocker (DD_SURFACE_TRUST)
         uint64_t surface_key{};
         std::array<Gx2DescriptorCopy, 2> descriptors{};
         bool verified{};
@@ -12650,6 +12662,15 @@ private:
     // queued, as before). Counters print per 300 swaps (DD-FAST line).
     void dd_fence() {
         const uint64_t now = live_ring_->submitted();
+        if (dd_surface_trust_ != 0) {
+            // nxtitle: a trusted request was not handled after all: its fallback
+            // wrote guest RAM after an earlier DrawDone returned. Drain once.
+            const uint64_t bad = dd_trusted_mispredicts_.load(std::memory_order_acquire);
+            if (bad != dd_trusted_seen_) {
+                dd_trusted_seen_ = bad;
+                live_wait(now, rthread::kFenceDrawDone);
+            }
+        }
         const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now, dd_so_sync_);
         const ddfast::Outcome outcome = ddfast::classify(plan, live_ring_->completed(), now,
                                                          plan.take != 0 ? live_ring_->taken() : 0);
@@ -12681,7 +12702,7 @@ private:
         const uint64_t total = live_fence_total_ns_.load(std::memory_order_relaxed);
         const uint64_t swap_ns = live_fence_cum_ns_[rthread::kFenceSwap].load(std::memory_order_relaxed);
         const auto& st = dd_stats_;
-        char text[640];
+        char text[768];
         int n = std::snprintf(text, sizeof text,
             "DD-FAST mode=%d swaps=%llu calls=%.2f/f fast=%.2f partial=%.2f full=%.2f take=%.2f,%.2fms dd_wait=%.2fms/f "
             "swap_wait=%.2fms/f guest_wait_total=%.2fms/f inflight_avg=%.1f inflight_max=%llu blockers(n/f,ms/f):",
@@ -12695,7 +12716,11 @@ private:
             n += std::snprintf(text + n, sizeof text - n, " %s=%.2f,%.2f", ddfast::reason_name(r),
                                st.block_n[r] / 300.0, st.block_ns[r] / 300.0 / 1e6);
         if (n > 0 && static_cast<size_t>(n) < sizeof text)
-            std::snprintf(text + n, sizeof text - n, " all=%.2f,%.2f", st.full_n / 300.0, st.full_ns / 300.0 / 1e6);
+            n += std::snprintf(text + n, sizeof text - n, " all=%.2f,%.2f", st.full_n / 300.0, st.full_ns / 300.0 / 1e6);
+        if (dd_surface_trust_ != 0 && n > 0 && static_cast<size_t>(n) < sizeof text)
+            std::snprintf(text + n, sizeof text - n, " trusted=%.2f/f trusted_mispredicts=%llu",
+                          dd_trusted_n_.exchange(0, std::memory_order_relaxed) / 300.0,
+                          static_cast<unsigned long long>(dd_trusted_mispredicts_.load(std::memory_order_relaxed)));
         std::fprintf(stderr, "%s\n", text);
         dd_swap_ns_prev_ = swap_ns;
         dd_total_ns_prev_ = total;
@@ -13239,13 +13264,18 @@ private:
         if (op.kind == Gx2SurfaceOp::Kind::copy_depth && op.sub_resource_args) key = 0;
         const bool kind_async = live_surf_async_ >= 2 ||
                                 (live_surf_async_ == 1 && op.kind == Gx2SurfaceOp::Kind::clear);
+        uint32_t streak = 0;
         const bool queue_async = op.kind == Gx2SurfaceOp::Kind::query ||
-                                 (kind_async && key != 0 && live_predictor_.predict_handled(key));
+                                 (kind_async && key != 0 && live_predictor_.predict_handled(key, streak));
+        // nxtitle NWIIU_DD_SURFACE_TRUST: GPU-only once handled `trust` times in a row
+        const bool trusted = queue_async &&
+            ddfast::surface_trusted(dd_surface_trust_, streak, op.kind == Gx2SurfaceOp::Kind::query);
         LiveCommand& command = live_ring_->begin();
         command.surface = true;
         command.so_inline = false;  // yarn2
         command.so_check.reset();
         command.surface_async = queue_async;
+        command.surface_trusted = trusted;
         command.surface_key = key;
         command.descriptors = descriptors;
         command.verified = false;
@@ -13253,7 +13283,8 @@ private:
         const uint64_t ticket = live_ring_->commit();
         if (queue_async) {
             // ddfast: a queued surface op may write guest RAM on the render thread (fallback / query result)
-            dd_note(op.kind == Gx2SurfaceOp::Kind::query ? ddfast::kQuery : ddfast::kSurface, ticket);
+            if (trusted) dd_trusted_n_.fetch_add(1, std::memory_order_relaxed);
+            else dd_note(op.kind == Gx2SurfaceOp::Kind::query ? ddfast::kQuery : ddfast::kSurface, ticket);
             live_surface_async_n_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -13297,6 +13328,18 @@ private:
                              command.op.sub_resource_args,
                              static_cast<unsigned long long>(command.surface_key),
                              static_cast<unsigned long long>(swap_count_));
+            }
+            if (command.surface_trusted) {
+                // nxtitle: a DrawDone may already have returned past this request;
+                // the next DrawDone drains (dd_fence) so the guest sees the fallback.
+                dd_trusted_mispredicts_.fetch_add(1, std::memory_order_release);
+                static int trusted_logged = 0;
+                if (trusted_logged++ < 16)
+                    std::fprintf(stderr, "DD-SURFACE-TRUST mispredict kind=%u key=%016llX swap=%llu: late "
+                                         "guest-RAM fallback, key back to sync\n",
+                                 static_cast<unsigned>(command.op.kind),
+                                 static_cast<unsigned long long>(command.surface_key),
+                                 static_cast<unsigned long long>(swap_count_));
             }
             gx2_.apply_surface_fallback(command.op, command.descriptors);
         }
@@ -13627,6 +13670,10 @@ private:
     int dd_mode_{};
     bool dd_so_sync_{};  // ddcemu NWIIU_DD_SO_SYNC
     ddfast::Tracker dd_tracker_;
+    uint32_t dd_surface_trust_{};                        // nxtitle NWIIU_DD_SURFACE_TRUST (0 off)
+    std::atomic<uint64_t> dd_trusted_n_{};               // trusted requests queued (per DD-FAST line)
+    std::atomic<uint64_t> dd_trusted_mispredicts_{};     // render thread: trusted request not handled
+    uint64_t dd_trusted_seen_{};                         // guest thread: mispredicts already drained
     ddfast::Stats dd_stats_;
     bool dd_hit_so_{}, dd_hit_other_{};
     uint64_t dd_swaps_{}, dd_swap_ns_prev_{}, dd_total_ns_prev_{};

@@ -37,6 +37,66 @@ void test_parse_exempt() {
     }
 }
 
+// nxtitle NWIIU_DD_SURFACE_TRUST: parse, the trust rule, and a synthetic title
+// frame (draws + a GPU-handled copy + DrawDone) where a trusted copy no longer
+// makes DrawDone wait for the render thread to reach it.
+void test_surface_trust_parse() {
+    test::require(ddfast::parse_surface_trust(nullptr) == 0 && ddfast::parse_surface_trust("") == 0 &&
+                  ddfast::parse_surface_trust("0") == 0, "unset / empty / 0 = off");
+    test::require(ddfast::parse_surface_trust("1") == 1 && ddfast::parse_surface_trust("8") == 8 &&
+                  ddfast::parse_surface_trust("1000000") == 1000000, "decimal streaks");
+    test::require(ddfast::parse_surface_trust("on") == 0 && ddfast::parse_surface_trust("8x") == 0 &&
+                  ddfast::parse_surface_trust("-1") == 0 && ddfast::parse_surface_trust("1000001") == 0 &&
+                  ddfast::parse_surface_trust("99999999") == 0 && ddfast::parse_surface_trust(" 8") == 0,
+                  "junk / negative / too large = off");
+}
+
+void test_surface_trust_rule() {
+    test::require(!ddfast::surface_trusted(0, 1000, false), "off: never trusted");
+    test::require(!ddfast::surface_trusted(8, 7, false), "streak below the bar: still a blocker");
+    test::require(ddfast::surface_trusted(8, 8, false) && ddfast::surface_trusted(8, 9, false), "streak reached");
+    test::require(!ddfast::surface_trusted(1, 1000, true), "a query result is always guest-visible");
+    // with the predictor: a key earns trust only through consecutive handled answers
+    rthread::SurfacePredictor p;
+    uint32_t streak = 99;
+    test::require(!p.predict_handled(5, streak) && streak == 0, "unknown key: no streak");
+    for (uint32_t i = 1; i <= 3; ++i) {
+        p.resolve(5, i > 1, true);
+        test::require(p.predict_handled(5, streak) && streak == i, "streak counts handled answers");
+    }
+    test::require(!ddfast::surface_trusted(4, streak, false), "3 < 4");
+    p.resolve(5, true, true);
+    test::require(p.predict_handled(5, streak) && ddfast::surface_trusted(4, streak, false), "4 = trusted");
+    test::require(p.resolve(5, true, false), "trusted request not handled = misprediction");
+    test::require(!p.predict_handled(5, streak) && streak == 0, "misprediction resets the streak");
+    p.resolve(5, false, true);
+    test::require(p.predict_handled(5, streak) && streak == 1, "trust is earned again from 1");
+}
+
+// Ring model: one title frame = D draws, a GPU-handled copy at position C,
+// more draws, then GX2DrawDone (mode 3). The render thread has executed `done`
+// commands when DrawDone is called. Returns the ticket DrawDone waits for.
+uint64_t title_frame_wait(uint32_t trust, uint32_t streak, uint64_t done) {
+    ddfast::Tracker t;
+    uint64_t ticket = 0;
+    for (int i = 0; i < 400; ++i) ++ticket;  // draws: snapshot inputs, never noted
+    ++ticket;                                 // the copy
+    if (!ddfast::surface_trusted(trust, streak, false)) t.note(ddfast::kSurface, ticket);
+    for (int i = 0; i < 460; ++i) ++ticket;  // more draws
+    const ddfast::Plan plan = t.plan(3, ticket);
+    test::require(plan.take == ticket, "mode 3 always waits for the dequeue");
+    const auto o = ddfast::classify(plan, done, ticket, ticket);
+    return o == ddfast::Outcome::fast || o == ddfast::Outcome::take ? done : plan.ticket;
+}
+
+void test_surface_trust_frame() {
+    // render thread 100 commands behind the copy: today DrawDone waits for ticket 401
+    test::require(title_frame_wait(0, 50, 301) == 401, "off: DrawDone waits for the copy to execute");
+    test::require(title_frame_wait(8, 3, 301) == 401, "new key: still waits");
+    test::require(title_frame_wait(8, 8, 301) == 301, "trusted: no execution wait (dequeue only)");
+    test::require(title_frame_wait(8, 8, 900) == 900, "render thread ahead: identical either way");
+}
+
 void test_tracker() {
     ddfast::Tracker t;
     test::require(t.plan(1, 10).ticket == 0 && t.plan(1, 10).reason == -1, "nothing visible: no wait");
@@ -427,6 +487,9 @@ void test_timestamp_same_fence() {
 
 int main() {
     test_parse_exempt();
+    test_surface_trust_parse();
+    test_surface_trust_rule();
+    test_surface_trust_frame();
     test_tracker();
     test_classify_stats();
     test_random_schedules();
