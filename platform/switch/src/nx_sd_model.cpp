@@ -27,10 +27,18 @@ unsigned cur_role() {
     return role_other;
 }
 
+int64_t g_sleep_min_us = 2000;  // NWIIU_NX_SD_SLEEP_MIN_US
+thread_local SleepDebt t_debt;
+
 void charge(unsigned op, size_t bytes) {
     const uint64_t us = g_costs.cost_us(op, bytes);
     g_census.note(cur_role(), op, bytes, us);
-    if (g_mode == Mode::sleep && us != 0) svcSleepThread(static_cast<s64>(us) * 1000);
+    if (g_mode != Mode::sleep || us == 0) return;
+    const int64_t want = t_debt.add(us, g_sleep_min_us);
+    if (want <= 0) return;
+    const uint64_t t0 = armGetSystemTick();
+    svcSleepThread(static_cast<s64>(want) * 1000);
+    t_debt.slept(static_cast<int64_t>(armTicksToNs(armGetSystemTick() - t0) / 1000));
 }
 
 int w_open(struct _reent* r, void* fs, const char* path, int flags, int mode) {
@@ -96,6 +104,7 @@ void sd_model_install() {
     g_mode = mode_from(std::getenv("NWIIU_NX_SD_MODEL"));
     if (g_mode == Mode::off) return;
     apply_overrides(g_costs, std::getenv("NWIIU_NX_SD_COSTS"));
+    if (const char* m = std::getenv("NWIIU_NX_SD_SLEEP_MIN_US")) g_sleep_min_us = std::strtoll(m, nullptr, 10);
     const int idx = FindDevice("sdmc:");
     if (idx < 0 || devoptab_list[idx] == nullptr) {
         boot_markf("nxproxy: SD model: no sdmc device, off");

@@ -118,4 +118,18 @@ inline int format_role(const Census& c, unsigned role, char* out, size_t n) {
     return w;
 }
 
+// Sleep mode pays the modelled time through a per-thread debt: a call adds its cost, the thread sleeps only once the
+// debt reaches min_us, and what the host really slept is subtracted (so host oversleep, e.g. Ryujinx under
+// taskpolicy -b turning a 0.3 ms sleep into ~15 ms, is paid back by later calls instead of piling up).
+struct SleepDebt {
+    int64_t debt_us = 0;
+    // Returns how long to sleep now (0 = keep accruing).
+    int64_t add(uint64_t cost_us, int64_t min_us) {
+        debt_us += static_cast<int64_t>(cost_us);
+        if (debt_us < -1000000) debt_us = -1000000;  // never bank more than 1 s of oversleep
+        return debt_us >= min_us ? debt_us : 0;
+    }
+    void slept(int64_t actual_us) { debt_us -= actual_us; }
+};
+
 }  // namespace nwii::nx::sdmodel

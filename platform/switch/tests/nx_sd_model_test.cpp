@@ -69,6 +69,21 @@ int main() {
     char small[12];
     format_role(cen, role_guest, small, sizeof small);  // truncation must not overflow
     require(std::string(small).size() < sizeof small, "truncated safely");
+    // sleep debt: small costs batch up to min_us; host oversleep is paid back by later calls
+    SleepDebt d;
+    require(d.add(300, 2000) == 0 && d.add(300, 2000) == 0, "accrue below min");
+    int64_t slept_total = 0;
+    for (int i = 0; i < 1000; ++i) {  // 1000 reads of 0.3 ms = 300 ms modelled, host oversleeps x5
+        const int64_t w = d.add(300, 2000);
+        if (w > 0) { d.slept(w * 5); slept_total += w * 5; }
+    }
+    require(slept_total <= 300600 + 2000 * 5 && slept_total >= 290000, "oversleep paid back: total stays ~modelled");
+    SleepDebt e;
+    for (int i = 0; i < 100; ++i) e.slept(100000);
+    require(e.debt_us == -1000000 || e.add(0, 0) == 0, "bank capped");
+    require(e.add(0, 0) == 0 && e.debt_us >= -1000000, "bank cap applied on add");
+    SleepDebt f;
+    require(f.add(13000, 2000) == 13000, "big cost sleeps at once");
     std::puts("nx_sd_model_test OK");
     return 0;
 }
