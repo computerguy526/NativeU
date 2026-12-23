@@ -7,16 +7,18 @@
 //   factor < 1 (0.5, 0.25, 0.33): the GPU texture is guest / N (N = 2..4),
 //       e.g. a 1024x1024 shadow map rendered at 512x512. Viewport, scissor and
 //       the default render area follow; sampling is by normalised coords so it
-//       needs no change. Depth buffers of a matching size follow so the
-//       framebuffer stays consistent.
+//       needs no change. A depth-only pass (the Yoshi shadow map is a D16
+//       depth buffer) is matched on the depth surface; its placeholder colour
+//       target follows the depth size.
 //   factor 2..4 (integer): the existing NWIIU_RES_SCALE upscale for that target.
 //
 //   NWIIU_RT_SCALE="1024x1024:5:0.5"          one rule
 //   NWIIU_RT_SCALE="1024x1024:5:0.5,1280x720:*:2"
-// Rule = WxH[:fmt[:factor[:usage]]] with fmt a guest GX2 colour format (decimal
-// or 0x..., `*` or empty = any) and usage color|depth|all (default all; the
-// format never matches a depth buffer, which only checks the size). Malformed
-// rules are dropped. Default off (unset or no valid rule).
+// Rule = WxH[:fmt[:factor[:usage]]] with fmt a guest GX2 surface format (decimal
+// or 0x..., `*` or empty = any; colour and depth surfaces share the numbering,
+// 0x5 = R16 colour or D16 depth) and usage color|depth|all (default all: the
+// colour target and the depth buffer of that size/format). Malformed rules are
+// dropped. Default off (unset or no valid rule).
 //
 // Pure helpers, no SDL: unit tested in tests/rt_scale_test.cpp.
 
@@ -139,7 +141,9 @@ inline Result match(const std::vector<Rule>& rules, uint32_t w, uint32_t h, int6
     for (const auto& r : rules) {
         if (r.w != w || r.h != h) continue;
         if ((static_cast<uint8_t>(r.usage) & static_cast<uint8_t>(usage)) == 0) continue;
-        if (usage == Usage::color && r.fmt >= 0 && r.fmt != fmt) continue;
+        // a known guest format must equal the rule's; an unknown one (-1: a
+        // placeholder that follows its depth buffer) matches on size alone
+        if (r.fmt >= 0 && fmt >= 0 && r.fmt != fmt) continue;
         if (usage == Usage::depth && r.usage == Usage::color) continue;
         if (r.down > 1 && (w % r.down != 0 || h % r.down != 0)) continue;
         return {r.up, r.down};

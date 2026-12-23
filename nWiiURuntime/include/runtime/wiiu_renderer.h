@@ -7962,7 +7962,7 @@ private:
             found = depth_targets_
                         .emplace(map_key,
                                  DepthEntry{[&] {
-                                                const auto k = rts(width, height, -1,
+                                                const auto k = rts(width, height, std::get<3>(key),
                                                                    rtscale::Usage::depth);
                                                 return gpu_->create_depth_target(
                                                     width, height, k.up, k.down);

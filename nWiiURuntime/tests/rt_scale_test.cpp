@@ -33,7 +33,9 @@ void test_match() {
     test::require(!match(r, 1024, 1024, 0x1A, Usage::color).changed(), "same size other format untouched");
     test::require(!match(r, 1280, 720, 5, Usage::color).changed(), "other size untouched");
     test::require(!match(r, 1024, 512, 5, Usage::color).changed(), "other aspect untouched");
-    test::require(match(r, 1024, 1024, -1, Usage::depth).down == 2, "depth of that size follows (format ignored)");
+    test::require(match(r, 1024, 1024, 5, Usage::depth).down == 2, "D16 (fmt 5) depth of that size matches");
+    test::require(!match(r, 1024, 1024, 0x11, Usage::depth).changed(), "D24S8 depth of that size untouched");
+    test::require(match(r, 1024, 1024, -1, Usage::depth).down == 2, "unknown format (placeholder) follows on size");
     test::require(!match(r, 512, 512, -1, Usage::depth).changed(), "depth of other size untouched");
     const auto c = parse_rules("1024x1024:5:0.5:color");
     test::require(!match(c, 1024, 1024, -1, Usage::depth).changed(), "color-only rule leaves depth");
