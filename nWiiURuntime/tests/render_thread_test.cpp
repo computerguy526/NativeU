@@ -171,7 +171,11 @@ static void test_refill_order_and_parks(uint32_t spin) {
     std::vector<std::atomic<uint32_t>> memory(1);
     constexpr uint32_t kCount = 20000;
     uint64_t parks[2]{};
-    for (int arm = 0; arm < 2; ++arm) {
+    // nxbest4: park counts depend on host scheduling; one pass each flaked ~1 in 10 on a loaded laptop (ctest -j14),
+    // so the comparison uses the sum of 5 passes per arm plus a 2 % tolerance (loosened, see below).
+    constexpr int kPasses = 5;
+    for (int pass = 0; pass < kPasses * 2; ++pass) {
+        const int arm = pass % 2;
         Ring ring(16, spin);
         if (arm == 1) ring.set_refill(8);
         Consumer consumer{ring, memory};
@@ -185,10 +189,12 @@ static void test_refill_order_and_parks(uint32_t spin) {
         test::require(consumer.order.size() == kCount, "refill: each command executed once");
         for (uint32_t i = 0; i < kCount; ++i)
             test::require(consumer.order[i] == i, "refill: execution order equals submit order");
-        parks[arm] = ring.stats().producer_parks;
+        parks[arm] += ring.stats().producer_parks;
     }
     if (spin == 0)
-        test::require(parks[1] <= parks[0], "refill: no more producer parks than one-slot wakes");
+        // nxbest4: with spin 0 the consumer keeps up and both arms park ~6250 times per 5 passes; a strict <= failed
+        // on 6250 vs 6247 (scheduling noise). Tolerance 2 % = "refill never parks meaningfully more".
+        test::require(parks[1] <= parks[0] + parks[0] / 50, "refill: no more producer parks than one-slot wakes");
 }
 
 // A full ring with refill: the producer resumes only once `refill` slots
