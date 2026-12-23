@@ -28,6 +28,15 @@
 //
 // Regenerate the fixture: NWIIU_REGEN_FIXTURE=1 ./chain_test, then rebuild.
 //
+// pinregs: chain_pinned_test compiles this file with NWIIU_CHAIN_BATCH=1
+// NWIIU_CHAIN_LEAN=1 NWIIU_CHAIN_PINNED=1 against the program generated with
+// --pinned-args on top (runtime/pinned_args.h: blocks pass the memory table,
+// the budget and five GPRs as tail-call arguments; the plain symbols are entry
+// thunks). The same parity suite, so every slice boundary, the runtime patch,
+// the import call and the faulting load see exactly the state the interpreter
+// has; the per-index fault test also runs a pinned block (r3 / r4 are pinned
+// and written before the faults) with and without a chainable budget.
+//
 // cschain F3: chain_batch_test compiles this file with NWIIU_CHAIN_BATCH=1
 // against the same program generated with --chain-blocks --batch-accounting
 // (pc/count added once per block, materialised on faults), so the whole suite
@@ -54,6 +63,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <unistd.h>
@@ -80,6 +90,12 @@ extern "C" void recomp_02000024(CPUContext&, GuestMemory&);
 extern "C" void batch_fault_plain(CPUContext&, GuestMemory&);
 extern "C" void batch_fault_batched(CPUContext&, GuestMemory&);
 #endif
+#if NWIIU_CHAIN_PINNED
+// Defined by tests/generated/pinned_fault_fixture.cpp (entry thunks).
+extern "C" void batch_fault_pinned(CPUContext&, GuestMemory&);
+extern "C" void multiword_plain(CPUContext&, GuestMemory&);
+extern "C" void multiword_pinned(CPUContext&, GuestMemory&);
+#endif
 
 namespace {
 #if NWIIU_CHAIN_LEAN
@@ -91,6 +107,11 @@ constexpr bool kLean = false;
 constexpr bool kFast = true;
 #else
 constexpr bool kFast = false;
+#endif
+#if NWIIU_CHAIN_PINNED
+constexpr bool kPinned = true;
+#else
+constexpr bool kPinned = false;
 #endif
 #if NWIIU_CHAIN_BATCH
 constexpr bool kBatch = true;
@@ -229,7 +250,8 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
     options.fast_guard = fast;
     options.indirect_chain = fast;
     options.lean_pc = fast;  // nxguest --lean-pc rides on the fast flavour
-    options.bail_miss = fast;  // and --bail-miss (fault scenario: interpreter takes the access)
+    options.bail_miss = fast && !kPinned;  // and --bail-miss (fault scenario: interpreter takes the access)
+    options.pinned_args = kPinned && chain_blocks && batch && lean;
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -266,17 +288,44 @@ std::vector<uint32_t> fault_block() {
             b(kFaultText + 0x1C, kFaultExit, true)};
 }
 
+// pinregs: 00 stmw r29,0(r20)  04 addi r3,r3,1  08 lmw r28,0(r21)  0C bl EXIT
+// (r30 / r31 are pinned, r28 / r29 are not; r3 is pinned).
+constexpr uint32_t kMultiText = 0x02100200;
+std::vector<uint32_t> multiword_block() {
+    return {(47u << 26) | (29u << 21) | (20u << 16),
+            addi(3, 3, 1),
+            (46u << 26) | (28u << 21) | (21u << 16),
+            b(kMultiText + 0x0C, kFaultExit, true)};
+}
+
 std::string generate_fault_fixture() {
     const auto words = fault_block();
     nwiiu::recomp::NativeBlockOptions batched;
     batched.batch_accounting = true;
     batched.lean_pc = kFast;  // fast flavour: pc stores only where observed
-    return nwiiu::recomp::generate_native_block("batch_fault_plain",
+    std::string text =
+           nwiiu::recomp::generate_native_block("batch_fault_plain",
                                                 kFaultText, words, {}) +
            "\n" +
            nwiiu::recomp::generate_native_block("batch_fault_batched",
                                                 kFaultText, words, {},
                                                 batched);
+    if (kPinned) {
+        nwiiu::recomp::NativeBlockOptions pinned;
+        pinned.chain = pinned.batch_accounting = pinned.lean_guard = true;
+        pinned.pinned_args = true;
+        pinned.fast_guard = kFast;  // nxcode: the NX flavour under the pinned one
+        pinned.lean_pc = kFast;
+        text += "\n" + nwiiu::recomp::generate_native_block(
+                           "batch_fault_pinned", kFaultText, words, {}, pinned);
+        // stmw / lmw are written out per register in pinned form.
+        const auto multi = multiword_block();
+        text += "\n" + nwiiu::recomp::generate_native_block(
+                           "multiword_plain", kMultiText, multi, {}, batched) +
+                "\n" + nwiiu::recomp::generate_native_block(
+                           "multiword_pinned", kMultiText, multi, {}, pinned);
+    }
+    return text;
 }
 #endif
 
@@ -312,6 +361,108 @@ void test_generator_output() {
     test::require(read_file(NWIIU_CHAIN_FIXTURE_PATH) == chained,
                   "chain fixture matches the generator output "
                   "(NWIIU_REGEN_FIXTURE=1 to refresh)");
+#if NWIIU_CHAIN_PINNED
+    {
+        // Ten blocks: a pinned-convention body and a standard entry each.
+        // Tails pass the pinned values; the gate / executor / budget tests are
+        // pin::chain_ok on the pinned counter; every non-chained end flushes.
+        const std::string pin_guard = "nwii::runtime::pin::chain_ok(cpu.budget, ";
+        test::require(count_of(chained, "(NWII_PIN_PARAMS) {") == 10 &&
+                          count_of(chained, "nwii::runtime::pin::enter(&recomp_") == 10,
+                      "every block has a pinned body and a standard entry");
+        test::require(chained.find(pin_guard + "0x02000030, 2)") != std::string::npos &&
+                          chained.find(pin_guard + "0x02000000, 2)") != std::string::npos &&
+                          chained.find(pin_guard + "0x02000040, 2)") != std::string::npos,
+                      "call, loop back edge and cross-shard branch chain");
+        test::require(chained.find(pin_guard + "0x02000024") == std::string::npos &&
+                          chained.find(pin_guard + "0x02000100") == std::string::npos,
+                      "hookable blocks and imports are never chain targets");
+        test::require(count_of(chained, "_p(NWII_PIN_PASS);") ==
+                          count_of(chained, pin_guard),
+                      "every pinned tail passes the pinned arguments");
+        test::require(count_of(chained, "    cpu.flush_exit(") == 10 &&
+                          count_of(chained, "        cpu.flush_fault();\n"
+                                            "        nwii::runtime::batch_fault(cpu.real, ") == 10,
+                      "every block flushes at its exit and in its fault handler");
+        test::require(chained.find("nwii::runtime::ppc::") == std::string::npos &&
+                          chained.find("    cpu.instruction_count += ") == std::string::npos &&
+                          count_of(chained, "    cpu.account(") == 10,
+                      "pinned bodies use the view helpers and the pinned count");
+        // nxcode: on the Switch flavour the bclr block (B7) tail-calls the
+        // pinned body the indirect table holds, on the pinned budget.
+        test::require(count_of(chained, "nwii::runtime::pin::indirect_target(cpu.real, cpu.budget)") ==
+                              (kFast ? 1u : 0u) &&
+                          count_of(chained, "nwii::runtime::indirect_target(cpu)") == 0,
+                      "pinned indirect tail exactly with --indirect-chain");
+        test::require(!kFast || (chained.find("chain_fast(") == std::string::npos &&
+                                 count_of(chained, "if (fault.pc != 0) cpu.pc = fault.pc;") == 10),
+                      "pinned form needs no fast guard; lean-pc keeps its fault arm");
+        test::require(chained.find("&recomp_02000024, &recomp_02000024_p);") !=
+                          std::string::npos,
+                      "blocks are registered with their standard entry and "
+                      "their pinned body");
+        test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) ==
+                          generate_fault_fixture(),
+                      "fault fixture matches the generator output");
+        // lmw / stmw: pinned form, the register loop written out.
+        nwiiu::recomp::NativeBlockOptions opt;
+        opt.chain = opt.batch_accounting = opt.lean_guard = opt.pinned_args = true;
+        opt.chain_targets.emplace(kText + 8, nwiiu::recomp::ChainTarget{1, "next"});
+        const std::array<uint32_t, 2> multi{0xBBC10008u /* lmw r30,8(r1) */,
+                                            addi(3, 3, 1)};
+        const auto unrolled = nwiiu::recomp::generate_native_block(
+            "unrolled", kText, multi, {}, opt);
+        test::require(unrolled.find("CPUContextView") != std::string::npos &&
+                          unrolled.find("ppc::lmw") == std::string::npos &&
+                          unrolled.find("    cpu.pc = 0x02000000;\n    {\n"
+                                        "        const uint32_t nwii_ea = cpu.gpr[1] + static_cast<uint32_t>(8);\n"
+                                        "        cpu.gpr[30] = memory.read32(nwii_ea + 0u, cpu.pc);\n"
+                                        "        cpu.gpr[31] = memory.read32(nwii_ea + 4u, cpu.pc);\n"
+                                        "    }\n    cpu.pc += 4;\n") != std::string::npos,
+                      "lmw is written out per register in pinned form");
+        // A quantized paired-single load is not forced inline over the
+        // views: fallback form (spill, plain body and guard, reload for the
+        // tail).
+        const std::array<uint32_t, 2> words{0xE0230000u /* psq_l f1,0(r3),0,0 */,
+                                            addi(3, 3, 1)};
+        const auto fallback = nwiiu::recomp::generate_native_block(
+            "fallback", kText, words, {}, opt);
+        test::require(fallback.find("nwii::runtime::pin::spill(cpu, ") != std::string::npos &&
+                          fallback.find("CPUContextView") == std::string::npos &&
+                          fallback.find("nwii::runtime::ppc::psq_l") != std::string::npos &&
+                          fallback.find("chain_ok_lean(cpu, 0x02000008, 1)") != std::string::npos &&
+                          fallback.find("return next_p(NWII_PIN_RELOAD);") != std::string::npos &&
+                          fallback.find("    cpu.instruction_count += 2;") != std::string::npos,
+                      "a block with psq_l is emitted in fallback form");
+        opt.fast_guard = true;  // nxcode: fallback blocks keep the fast guard
+        const auto fallback_fast = nwiiu::recomp::generate_native_block(
+            "fallback", kText, words, {}, opt);
+        test::require(fallback_fast.find("nwii::runtime::chain_fast(cpu, 1)") != std::string::npos &&
+                          fallback_fast.find("return next_p(NWII_PIN_RELOAD);") != std::string::npos,
+                      "a fallback block under --fast-guard uses chain_fast, then reloads");
+        opt.fast_guard = false;
+        opt.bail_miss = true;
+        bool refused_bail = false;
+        try {
+            (void)nwiiu::recomp::generate_native_block("x", kText, multi, {}, opt);
+        } catch (const std::invalid_argument&) {
+            refused_bail = true;
+        }
+        test::require(refused_bail, "--pinned-args refuses --bail-miss");
+        opt.bail_miss = false;
+        opt.lean_guard = false;
+        bool refused = false;
+        try {
+            (void)nwiiu::recomp::generate_native_block("x", kText, words, {}, opt);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        test::require(refused, "--pinned-args needs the lean chained batched flavour");
+        test::require(generate_shards(false).find("pinned") == std::string::npos,
+                      "default output carries no pinned code");
+        return;
+    }
+#endif
     // Tails: B0 -> F (call) and B1 (fall-through after return is dynamic, but
     // bl also falls through statically), B1 -> B0 / B2, B5 -> B9, B9 -> none
     // (EXIT is an import, not a block). B3 -> B5 is a hook target: no tail.
@@ -436,8 +587,13 @@ struct Mode {
     int native_chain;
     bool block_chain;
     bool indirect{false};  // nxguest NWIIU_INDIRECT_CHAIN
+    bool pinned_entry = false;  // pinregs NWIIU_PINNED_ENTRY
 };
+#if NWIIU_CHAIN_PINNED
+constexpr std::array<Mode, 15> kModes{{
+#else
 constexpr std::array<Mode, 11> kModes{{
+#endif
     {"interpreter", false, 0, false},
     {"plain", true, 0, false},
     {"lean", true, 1, false},
@@ -449,6 +605,14 @@ constexpr std::array<Mode, 11> kModes{{
     {"direct+chain+indirect", true, 2, true, true},
     {"lean+chain+indirect(no direct)", true, 1, true, true},
     {"direct+indirect(no chain flag)", true, 2, false, true},
+#if NWIIU_CHAIN_PINNED
+    // The executor calls the pinned bodies itself instead of the entries.
+    {"direct+pinned entry", true, 2, false, false, true},
+    {"direct+chain+pinned entry", true, 2, true, false, true},
+    {"lean+chain+pinned entry", true, 1, true, false, true},
+    // nxcode: pinned bodies in the indirect table (pin::indirect_target).
+    {"direct+chain+indirect+pinned entry", true, 2, true, true, true},
+#endif
 }};
 
 struct Boundary {
@@ -495,6 +659,7 @@ Outcome run(const Mode& mode, Scenario scenario, uint64_t quantum,
     Executor executor(image);
     executor.set_native_chain(mode.native_chain);
     executor.set_indirect_chain(mode.indirect);
+    executor.set_pinned_entry(mode.pinned_entry);
     nwii::runtime::set_block_chain(mode.block_chain);
     if (mode.natives) {
         register_recompiled_blocks_0000(executor);
@@ -663,13 +828,40 @@ void test_fault_every_index() {
         };
         const FaultRun plain = native(&batch_fault_plain);
         const FaultRun batched = native(&batch_fault_batched);
+#if NWIIU_CHAIN_PINNED
+        // Entered without an executor: the no-chain budget (the context count
+        // was never stale). Then with a chainable budget, as inside a chain:
+        // the count is rebuilt from the pinned counter.
+        const FaultRun pinned_plain = native(&batch_fault_pinned);
+        const auto chainable = [&] {
+            FaultRun run;
+            fault_setup(run.cpu, c.reg, c.read_only);
+            run.cpu.native_executor = &executor;
+            run.cpu.native_instruction_endpoint = run.cpu.instruction_count + 500;
+            nwii::runtime::set_block_chain(true);
+            try {
+                batch_fault_pinned(run.cpu, image.memory);
+            } catch (const nwii::runtime::GuestFault& fault) {
+                run.faulted = true;
+                run.fault_pc = fault.pc;
+                run.fault_address = fault.address;
+            }
+            nwii::runtime::set_block_chain(false);
+            return run;
+        };
+        const FaultRun pinned_chain = chainable();
+#endif
         const std::string where =
             " (fault index " + std::to_string(c.index) +
             (c.read_only ? ", read-only)" : ")");
         const uint32_t expected_pc =
             c.index == 8 ? kFaultExit : kFaultText + c.index * 4;
         const uint64_t expected_count = 1000 + std::min(c.index + 1, 8u);
-        for (const FaultRun* run : {&plain, &batched}) {
+        for (const FaultRun* run : {&plain, &batched,
+#if NWIIU_CHAIN_PINNED
+                                    &pinned_plain, &pinned_chain,
+#endif
+                                    }) {
             test::require(run->faulted == (c.index != 8),
                           "faults exactly when expected" + where);
             test::require(run->cpu.pc == expected_pc &&
@@ -696,6 +888,65 @@ void test_fault_every_index() {
 }
 #endif
 
+#if NWIIU_CHAIN_PINNED
+// stmw / lmw written out per register equal the helper loops: registers,
+// memory, pc and count, without a fault and with a fault after 0, 1 and 2
+// stores (the store range runs off the mapped bytes) or in the loads.
+void test_multiword() {
+    static GuestMemory memory;
+    static bool mapped = false;
+    if (!mapped) {
+        memory.map(kData, 0x100, {true, true, false});
+        mapped = true;
+    }
+    struct Case {
+        uint32_t store_base;
+        uint32_t load_base;
+    };
+    const std::array<Case, 6> cases{{{kData + 0x40, kData + 0x80},
+                                     {kData + 0x100, kData + 0x80},
+                                     {kData + 0xFC, kData + 0x80},
+                                     {kData + 0xF8, kData + 0x80},
+                                     {kData + 0x40, kData + 0xF8},
+                                     {kData + 0x40, kUnmapped}}};
+    for (const Case& c : cases) {
+        const auto run = [&](void (*block)(CPUContext&, GuestMemory&)) {
+            for (uint32_t offset = 0; offset < 0x100; offset += 4)
+                memory.write32(kData + offset, 0xA0000000u + offset, 0);
+            CPUContext cpu;
+            cpu.pc = kMultiText;
+            cpu.instruction_count = 500;
+            for (uint32_t reg = 0; reg < 32; ++reg) cpu.gpr[reg] = 0x1000 + reg;
+            cpu.gpr[20] = c.store_base;
+            cpu.gpr[21] = c.load_base;
+            bool faulted = false;
+            uint32_t fault_pc = 0, fault_address = 0;
+            try {
+                block(cpu, memory);
+            } catch (const nwii::runtime::GuestFault& fault) {
+                faulted = true;
+                fault_pc = fault.pc;
+                fault_address = fault.address;
+            }
+            std::array<uint32_t, 0x40> bytes{};
+            for (uint32_t i = 0; i < bytes.size(); ++i)
+                bytes[i] = memory.read32(kData + i * 4, 0);
+            return std::tuple{cpu.gpr, cpu.pc, cpu.lr, cpu.instruction_count,
+                              faulted, fault_pc, fault_address, bytes};
+        };
+        const auto plain = run(&multiword_plain);
+        const auto pinned = run(&multiword_pinned);
+        test::require(plain == pinned,
+                      "stmw / lmw written out equal the helpers (store base " +
+                          std::to_string(c.store_base - kData) + ")");
+        test::require(std::get<4>(plain) ==
+                          (c.store_base != kData + 0x40 ||
+                           c.load_base != kData + 0x80),
+                      "the multiword cases fault where intended");
+    }
+}
+#endif
+
 void test_dispatch_accounting() {
     // The census counts executor dispatches. The lean loop counts every
     // dispatch the full loop would have made; chained edges are not
@@ -713,16 +964,30 @@ void test_dispatch_accounting() {
                   "chained tails replace dispatches");
     // nxguest: B7's blr return re-enters B1 in the block itself.
     const Outcome indirect = run(kModes[8], Scenario::normal, big, big);
+#if NWIIU_CHAIN_PINNED
+    // Pinned bodies chain indirectly only through a table of pinned bodies
+    // (NWIIU_PINNED_ENTRY=1): without it the tail falls back to a return.
+    test::require(indirect.dispatches == chained.dispatches,
+                  "pinned indirect tails need pinned table entries");
+    if (kFast) {
+        const Outcome pin_chained = run(kModes[11], Scenario::normal, big, big);
+        const Outcome pin_indirect = run(kModes[14], Scenario::normal, big, big);
+        test::require(pin_indirect.dispatches < pin_chained.dispatches,
+                      "pinned indirect tails replace the return dispatches");
+    }
+#else
     test::require(kFast ? indirect.dispatches < chained.dispatches
                         : indirect.dispatches == chained.dispatches,
                   "indirect tails replace the return dispatches (only with "
                   "--indirect-chain code)");
+#endif
     // NWIIU_EXIT_CAUSES: the unchained returns are counted as `ret`.
     Executor::set_exit_causes(true);
     const auto before = Executor::exit_causes();
-    run(kModes[6], Scenario::normal, big, big);
+    // Pinned builds: the indirect tails need the pinned table (modes 11/14).
+    run(kModes[kPinned ? 11 : 6], Scenario::normal, big, big);
     const auto mid = Executor::exit_causes();
-    run(kModes[8], Scenario::normal, big, big);
+    run(kModes[kPinned ? 14 : 8], Scenario::normal, big, big);
     const auto after = Executor::exit_causes();
     Executor::set_exit_causes(false);
     test::require(mid.ret > before.ret, "blr re-dispatches are counted as ret");
@@ -868,6 +1133,17 @@ int main() {
     if (kFast) ::setenv("NWIIU_GMEM_FAST", "1", 1);
     ::unsetenv("NWIIU_CHAIN_LEAVES");
     test_generator_output();
+#if NWIIU_CHAIN_PINNED
+    // NWIIU_CHAIN_LEAVES is refused with --pinned-args (a leaf call would need
+    // the pinned values back from the callee).
+    test_parity();
+    test_fault_every_index();
+    test_multiword();
+    test_dispatch_accounting();
+    test_tail_needs_executor_and_flag();
+    std::puts("chain_pinned_test ok");
+    return 0;
+#endif
     ::setenv("NWIIU_CHAIN_LEAVES", "1", 1);
     const auto with_leaf = generate_shards(true, kBatch, kLean, kFast);
     const auto no_chain = generate_shards(false, kBatch, kLean, kFast);

@@ -738,6 +738,69 @@ void GuestMemory::trace_sync_write(uint32_t address, uint32_t width,
     }
 }
 
+// hotcold NWII_HOT_LAYOUT: miss side of the one-test inline accessors.
+uint8_t GuestMemory::read8_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        return flat_base_[address];
+    }
+    return read8_slow(address, pc);
+}
+void GuestMemory::write8_cold(uint32_t address, uint8_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        mutable_flat()[address] = value;
+        return;
+    }
+    write8_slow(address, value, pc);
+}
+uint16_t GuestMemory::read16_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        uint16_t raw;
+        std::memcpy(&raw, flat_base_ + address, sizeof raw);
+        return NWII_BSWAP16(raw);
+    }
+    return read16_slow(address, pc);
+}
+void GuestMemory::write16_cold(uint32_t address, uint16_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        const uint16_t raw = NWII_BSWAP16(value);
+        std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+        return;
+    }
+    write16_slow(address, value, pc);
+}
+uint32_t GuestMemory::read32_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        uint32_t raw;
+        std::memcpy(&raw, flat_base_ + address, sizeof raw);
+        return NWII_BSWAP32(raw);
+    }
+    return read32_slow(address, pc);
+}
+void GuestMemory::write32_cold(uint32_t address, uint32_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        const uint32_t raw = NWII_BSWAP32(value);
+        std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+        return;
+    }
+    write32_slow(address, value, pc);
+}
+uint64_t GuestMemory::read64_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        uint64_t raw;
+        std::memcpy(&raw, flat_base_ + address, sizeof raw);
+        return NWII_BSWAP64(raw);
+    }
+    return read64_slow(address, pc);
+}
+void GuestMemory::write64_cold(uint32_t address, uint64_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        const uint64_t raw = NWII_BSWAP64(value);
+        std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+        return;
+    }
+    write64_slow(address, value, pc);
+}
+
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
     gmemcensus::count_read(1);
     if (arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {

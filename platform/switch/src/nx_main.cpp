@@ -20,6 +20,8 @@
 
 #include <array>
 #include "nx/features_line.h"
+// nxpsq0: registry.cpp of an export generated with codegen options defines it (features line).
+extern "C" [[gnu::weak]] const char nwiiu_codegen_words[];
 #include "nx/bench.h"
 #include "nx/gpu_busy.h"
 #include "runtime/exec_counters.h"
@@ -563,7 +565,8 @@ void run_title(void*) {
         std::unique_ptr<NxRenderer> scan_display;
         std::unique_ptr<runtime::WiiURenderer> gpu_display;
         {   // boot_markf holds 200 chars: print the line in <=180-char pieces
-            const std::string f = nwii::nx::features::line([](const char* k) { return static_cast<const char*>(std::getenv(k)); });
+            std::string f = nwii::nx::features::line([](const char* k) { return static_cast<const char*>(std::getenv(k)); });
+            f += nwii::nx::features::codegen_suffix(nwiiu_codegen_words);
             for (size_t at = 0; at < f.size(); at += 180) nx::boot_markf("%s%s", at ? "features+ " : "", f.substr(at, 180).c_str());
         }
         nx::boot_markf("title: creating renderer (%s: deko3d device/queue/swapchain/memblocks)", gpu ? "gpu" : "scan");

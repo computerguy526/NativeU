@@ -38,6 +38,24 @@ struct NativeBlockOptions {
     bool indirect_chain{false};
     bool lean_pc{false};  // nxguest --lean-pc (project_generator.h)
     bool bail_miss{false};  // nxguest --bail-miss (project_generator.h)
+    bool psq_gqr0{false};   // nxpsq0 --psq-gqr0 (project_generator.h)
+    // Recompiler option --hot-order (hotcold): block starts a profile saw
+    // running; their functions carry NWII_HOT_BLOCK (runtime/hot_layout.h).
+    // Empty = unchanged output.
+    std::set<uint32_t> hot_blocks;
+    // --hot-tiers (nxcode): blocks of tier 2+ carry NWII_WARM_BLOCK instead.
+    std::set<uint32_t> warm_blocks;
+    // Recompiler option --pinned-args (pinregs): blocks take the pinned
+    // convention of runtime/pinned_args.h (memory table, budget and five hot
+    // GPRs as tail-call arguments); the plain symbol stays as the entry.
+    // Needs chain + batch_accounting + lean_guard.
+    bool pinned_args{false};
+    // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
+    // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
+    // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part
+    // .text.hot.nwii_t<tier>_<symbol> and one SORT_BY_NAME statement per tier
+    // packs the tiers (hot_sections.ld).
+    std::map<uint32_t, uint8_t> tier_names;
     std::set<uint32_t> leaf_targets;
     // Only supply decoded, unrelocated blocks without hooks/imports/overrides.
     // Supplied targets still have to match the decoded CFG and chain_targets.

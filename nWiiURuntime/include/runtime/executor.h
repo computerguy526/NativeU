@@ -68,6 +68,9 @@ struct ExecutionSlice {
 };
 
 using NativeThunk = void (*)(CPUContext&, GuestMemory&);
+// pinregs: a block body in the pinned convention of runtime/pinned_args.h,
+// type-erased so this header does not need that one.
+using PinnedBlock = void (*)();
 
 // Host-thread mode (NWIIU_HOST_THREADS): every HLE call runs inside this gate
 // so Cafe OS state (scheduler, sync objects, heaps, FS, GX2) is only touched
@@ -87,6 +90,23 @@ public:
     // dispatcher around it); NWIIU_NATIVE_CHAIN=2 enters it directly.
     void register_native(uint32_t address, uint64_t instruction_count,
                          NativeThunk thunk, NativeThunk block = nullptr);
+    // pinregs: blocks generated with --pinned-args also hand over their
+    // pinned-convention body. With NWIIU_PINNED_ENTRY=1 (default off) the
+    // direct-entry paths (NWIIU_NATIVE_CHAIN=2) call it from the dispatch loop
+    // instead of going through `block` (the standard entry, which pays
+    // pin::enter's register saves on every dispatch). Same decisions, same
+    // state at every return; without the word nothing changes.
+    template<class Pinned>
+    void register_native(uint32_t address, uint64_t instruction_count,
+                         NativeThunk thunk, NativeThunk block, Pinned* pinned) {
+        register_native_pinned(address, instruction_count, thunk, block,
+                               reinterpret_cast<PinnedBlock>(pinned));
+    }
+    void register_native_pinned(uint32_t address, uint64_t instruction_count,
+                                NativeThunk thunk, NativeThunk block,
+                                PinnedBlock pinned);
+    bool pinned_entry() const { return pinned_entry_; }
+    void set_pinned_entry(bool enabled) { pinned_entry_ = enabled; }  // tests, before registration
     void register_patch(uint32_t address, NativeThunk thunk);
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
@@ -195,5 +215,11 @@ private:
     int native_chain_{};
     uint32_t slice_slack_{};
     bool indirect_chain_{};
+    // pinregs NWIIU_PINNED_ENTRY: RegisteredNative::block holds the pinned
+    // body (bit-cast) for every block registered with one. A build is either
+    // all pinned or all plain, so one flag describes every `block`.
+    bool pinned_entry_{};
+    bool pinned_blocks_{};
+    bool plain_blocks_{};
 };
 } // namespace nwii::runtime

@@ -316,6 +316,10 @@ GameConfig parse_game_config(std::string_view text,
                 config.generator_lean_pc = decode_bool(value, number);
             } else if (key == "bail_miss") {
                 config.generator_bail_miss = decode_bool(value, number);
+            } else if (key == "psq_gqr0") {
+                config.generator_psq_gqr0 = decode_bool(value, number);
+            } else if (key == "hot_layout") {
+                config.generator_hot_layout = decode_bool(value, number);
             } else {
                 config_error(number, "unknown [generator] key '" + key + "'");
             }
