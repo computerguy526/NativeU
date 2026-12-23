@@ -234,9 +234,8 @@ int Presenter::present_gpu_image(const void* dk_image) {
     return slot;
 }
 
-bool Presenter::read_back(std::vector<uint8_t>& out) {
-    auto& s = *impl_;
-    if (s.last_slot < 0) return false;
+static bool readback_image(Presenter::Impl& s, const DkImage* img, std::vector<uint8_t>& out) {
+    constexpr uint32_t kWidth = Presenter::kWidth, kHeight = Presenter::kHeight;
     if (!s.readback) {
         DkMemBlockMaker maker;
         dkMemBlockMakerDefaults(&maker, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
@@ -244,7 +243,7 @@ bool Presenter::read_back(std::vector<uint8_t>& out) {
         s.readback = dkMemBlockCreate(&maker);
     }
     DkImageView view;
-    dkImageViewDefaults(&view, &s.framebuffers[s.last_slot]);
+    dkImageViewDefaults(&view, img);
     const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
     const DkCopyBuf target{dkMemBlockGetGpuAddr(s.readback), 0, 0};
     DkCmdBuf rc = s.shared ? s.rb_cmd : s.cmdbuf;
@@ -257,6 +256,16 @@ bool Presenter::read_back(std::vector<uint8_t>& out) {
     const auto* bytes = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(s.readback));
     out.assign(bytes, bytes + kFrameBytes);
     return true;
+}
+
+bool Presenter::read_back(std::vector<uint8_t>& out) {
+    auto& s = *impl_;
+    if (s.last_slot < 0) return false;
+    return readback_image(s, &s.framebuffers[s.last_slot], out);
+}
+
+bool Presenter::read_gpu_image(const void* dk_image, std::vector<uint8_t>& out) {
+    return dk_image != nullptr && readback_image(*impl_, static_cast<const DkImage*>(dk_image), out);
 }
 
 bool write_ppm(const char* path, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t step) {

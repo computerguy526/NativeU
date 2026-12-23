@@ -28,6 +28,8 @@ public:
     int present_gpu_image(const void* dk_image);
     // Reads the last presented image back (RGBA8, 1280x720), for the self-capture.
     bool read_back(std::vector<uint8_t>& out);
+    // nxsplash: reads any 1280x720 RGBA8 DkImage of the shared device back to the CPU (waits for the queue).
+    bool read_gpu_image(const void* dk_image, std::vector<uint8_t>& out);
     uint64_t presents() const { return presents_; }
 
     struct Impl;
