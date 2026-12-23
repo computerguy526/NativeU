@@ -176,7 +176,11 @@ if(NWIIU_NX_GENERATED)
     if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
         file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
         file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
-            ".text : {\n  KEEP (*(.crt0))\n${nx_hot_sections}}\n")
+            ".text : {\n  KEEP (*(.crt0))\n${nx_hot_sections}"
+            # The runtime goes right after the tiers: a recompiled block calls it on every guest access (no
+            # arena in an NRO), and from the front of a ~400 MB .text it would be out of CALL26 range at the end
+            # (every call through a long-branch stub: A run 1, ~1.7 MB of stubs, slower than the base).
+            "  *libnwiiu_runtime.a:*(.text.unlikely .text.unlikely.* .text.hot .text.hot.* .text .text.*)\n}\n")
         # The hot/cold split moves every partitioned block's cold part (.text.unlikely) and every tier body to the
         # front of a ~400 MB .text, so far more CALL26/JUMP26 branches need long-branch stubs. With the default stub
         # group (~127 MB) GNU ld 2.46 placed some stubs out of reach ("relocation truncated to fit"); 32 MB groups
