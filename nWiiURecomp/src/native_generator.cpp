@@ -1446,14 +1446,23 @@ std::string generate_native(
         }
         output << "#endif\n";
     }
+    // --hot-tiers: tier 0/1 bodies carry a tier-prefixed name; `name` is an
+    // alias (or, without ELF aliases, a forwarding entry) emitted after it.
+    const auto tier = options != nullptr ? options->tier_names.find(start_address)
+                                         : std::map<uint32_t, uint8_t>::const_iterator{};
+    const bool tiered = options != nullptr && tier != options->tier_names.end();
+    const std::string body_name =
+        tiered ? "nwii_t" + std::to_string(tier->second) + "_" + std::string(name)
+               : std::string(name);
     if (pin_abi)
         output << pinned::head(name, pin_form,
-                               hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "");
+                               hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "",
+                               tiered ? body_name + "_p" : std::string{});
     else
     output << "\n"
               "extern \"C\" "
            << (hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "") << "void "
-           << name
+           << body_name
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"
               "    (void)memory;\n";
@@ -1651,6 +1660,10 @@ std::string generate_native(
     if (pin_form)
         output << "    cpu.flush_exit(" << instructions.size() << ");\n";
     output << "}\n";
+    if (tiered && pin_abi)
+        output << "NWII_TIER_ALIAS_PIN(" << pinned::symbol(name) << ", " << body_name << "_p)\n";
+    else if (tiered)
+        output << "NWII_TIER_ALIAS(" << name << ", " << body_name << ")\n";
     if (pin_abi) output << pinned::entry(name);
     return output.str();
 }

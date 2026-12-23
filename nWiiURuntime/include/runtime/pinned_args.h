@@ -117,6 +117,22 @@
         nwii::runtime::pin::load_gpr(cpu, 3),                                 \
         nwii::runtime::pin::load_gpr(cpu, 4)
 
+// nxcode --hot-tiers: the pinned symbol `name` of a tier 0/1 body emitted as
+// `body` (see hot_layout.h NWII_TIER_ALIAS).
+#if defined(__ELF__) && defined(__GNUC__) && !defined(__clang__)
+#define NWII_TIER_ALIAS_PIN(name, body) \
+    extern "C" NWII_PIN_CC void name(NWII_PIN_TYPES) __attribute__((alias(#body), copy(body)));
+#elif defined(__ELF__)
+#define NWII_TIER_ALIAS_PIN(name, body) \
+    extern "C" NWII_PIN_CC void name(NWII_PIN_TYPES) __attribute__((alias(#body)));
+#else
+#define NWII_TIER_ALIAS_PIN(name, body)                                                     \
+    extern "C" NWII_PIN_CC void name(NWII_PIN_PARAMS) {                                      \
+        NWII_MUSTTAIL return body(nwii_pin_cpu, nwii_pin_attr, nwii_pin_base, nwii_pin_budget, \
+                                  nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4); \
+    }
+#endif
+
 namespace nwii::runtime::pin {
 inline constexpr size_t kPins = 5;
 inline constexpr uint32_t kPinned[kPins] = {NWII_PIN_G0, NWII_PIN_G1,

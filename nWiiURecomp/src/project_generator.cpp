@@ -800,9 +800,11 @@ ProjectSummary generate_native_project(
             if (!starts.contains(pc) || block_options.hot_blocks.contains(pc) ||
                 block_options.warm_blocks.contains(pc))
                 continue;  // first mention wins
-            if (hot_order_tier(options, i) <= 1)
+            if (hot_order_tier(options, i) <= 1) {
                 block_options.hot_blocks.insert(pc);
-            else
+                if (!options.hot_order_tiers.empty())
+                    block_options.tier_names.emplace(pc, static_cast<uint8_t>(hot_order_tier(options, i)));
+            } else
                 block_options.warm_blocks.insert(pc);
         }
     }
@@ -1057,20 +1059,23 @@ ProjectSummary generate_native_project(
         for (const auto& block : translated) symbols.emplace(block.block.start, &block.symbol);
         std::set<uint32_t> seen;
         std::string macho, elf, sections;
+        bool tiers_used[2] = {false, false};
         for (size_t i = 0; i < options.hot_order.size(); ++i) {
             const uint32_t pc = options.hot_order[i];
             const auto found = symbols.find(pc);
             if (found == symbols.end() || !seen.insert(pc).second) continue;
             macho += "_" + *found->second + "\n";
             elf += *found->second + "\n";
-            // --hot-tiers: GCC names the hot part of an `hot` function
-            // .text.hot.<symbol> under -ffunction-sections.
             if (!options.hot_order_tiers.empty() && hot_order_tier(options, i) <= 1)
-                // --pinned-args: the code that runs is the pinned body.
-                sections += "  *(.text.hot." + *found->second +
-                            (options.pinned_args ? "_p" : "") + ")\n";
+                tiers_used[hot_order_tier(options, i)] = true;
             ++hot_blocks;
         }
+        // --hot-tiers: GCC names the hot part of a tier body
+        // .text.hot.nwii_t<tier>_<symbol>; one sorted statement per tier (a
+        // statement per block makes GNU ld 2.46 quadratic: minutes -> hours).
+        for (int t = 0; t < 2; ++t)
+            if (tiers_used[t])
+                sections += "  *(SORT_BY_NAME(.text.hot.nwii_t" + std::to_string(t) + "_*))\n";
         if (hot_blocks != 0) {
             files.emplace_back("hot_order.txt", std::move(macho));
             files.emplace_back("hot_order.elf.txt", std::move(elf));
