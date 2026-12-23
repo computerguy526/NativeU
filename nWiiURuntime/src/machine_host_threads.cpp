@@ -346,6 +346,15 @@ CopyGuard::CopyGuard() : taken(g_gx2_active.load(std::memory_order_relaxed)) {
 CopyGuard::~CopyGuard() {
     if (taken) gx2_unlock();
 }
+namespace {
+bool (*g_escalate)(void*) = nullptr;
+std::atomic<void*> g_escalate_host{nullptr};
+}  // namespace
+bool escalate_to_big() {
+    if (escalation_disabled_for_test().load(std::memory_order_relaxed)) return false;
+    void* host = g_escalate_host.load(std::memory_order_acquire);
+    return host != nullptr && g_escalate(host);
+}
 }  // namespace gx2gate
 
 struct Machine::HostThreads final : HleGate {
@@ -382,6 +391,15 @@ struct Machine::HostThreads final : HleGate {
         const uint8_t took = t_depth < kDepth ? t_took[t_depth] : 1;
         if (took != 1) gx2_unlock();
         if (took != 2) big.unlock();
+    }
+    // nxL3 gx2gate::escalate_to_big: innermost enter() took only the GX2 lock -> big gate + GX2 lock.
+    bool escalate() {
+        if (t_depth == 0 || t_depth > kDepth || t_took[t_depth - 1] != 2 || t_gx2_depth != 1) return false;
+        gx2_unlock();
+        big.lock();
+        gx2_lock();
+        t_took[t_depth - 1] = 3;
+        return true;
     }
     // First guest thread with an own-kind call owns the GX2 fast path; others are logged once and gated.
     bool owner_ok() {
@@ -1109,6 +1127,8 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
         host_.reset(new HostThreads(*this));
         host_->main_id = std::this_thread::get_id();
         executor_.set_hle_gate(host_.get());
+        gx2gate::g_escalate = [](void* h) { return static_cast<HostThreads*>(h)->escalate(); };
+        gx2gate::g_escalate_host.store(host_.get(), std::memory_order_release);
         // nxgate: one boot line for the gate words (off = nothing changes).
         {
             const bool want_gx2 = gx2gate::word_on();

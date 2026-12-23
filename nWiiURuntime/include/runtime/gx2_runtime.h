@@ -591,6 +591,17 @@ private:
                           payload_size, indexless_payload_size, max_index_size, recorded_swap)
         // live_barrier is not saved: it is a render-ring ticket of the saving process (the
         // new renderer's ring starts at 0; a stale barrier parks the guest on its first replay).
+        // nxL3 NWIIU_NX_DL_MEMO (not saved): the replay block that already holds this
+        // recording's payload bytes, written by a complete earlier replay. A new recording
+        // replaces the whole entry (memo_valid false again); every path that takes the block
+        // away zeroes replay_address / replay_capacity, which no longer match.
+        uint32_t memo_address{};
+        uint32_t memo_capacity{};
+        bool memo_valid{};
+        // nxL3 NWIIU_GX2_GATE=draw: the list holds a command that is not an own/draw-tier
+        // import (or calls another list), so its replay must hold the big gate.
+        bool gate_big{};
+        bool gate_checked{};  // gate_big computed for this recording (lazily, at the first call)
     };
     Gx2DisplayListContext& current_display_list();
     friend struct Gx2RuntimeTestAccess;
@@ -888,6 +899,30 @@ private:
     // nxrerec NWIIU_DL_RERECORD_ORPHAN=1 (default off): a re-recorded list whose
     // old replay block is still behind the render thread moves to a fresh block
     // instead of fencing (kFenceListRerecord). Counters for the DL-RERECORD line.
+    // nxL3 NWIIU_NX_DL_MEMO=1|verify|check (default off): replays of an unchanged recording
+    // skip the payload copy into its replay block (the bytes are already there), so the
+    // block's write generation stays put and the nxgen store / scan memo / span signatures
+    // can reuse what they captured from it. verify = compare where the memo would skip and
+    // write anyway (no behaviour change); check = skip, but compare first and rewrite on a
+    // mismatch. NWIIU_NX_DL_PREFETCH (default = on with the memo word): prefetch the next
+    // recorded commands while a handler runs (hw40: 5.5 ms/f of cache misses on them).
+    enum : uint8_t { kDlMemoOff = 0, kDlMemoFast = 1, kDlMemoVerify = 2, kDlMemoCheck = 3 };
+    uint8_t dl_memo_mode_{};
+    bool dl_prefetch_{};
+    struct DlMemoStats {
+        uint64_t lists{}, older{}, commands{}, data_commands{};
+        uint64_t skip_lists{}, skip_bytes{}, write_lists{}, write_bytes{};
+        uint64_t why_new{}, why_moved{}, why_transient{}, why_empty{};
+        uint64_t checked{}, bad{};  // cumulative (verify / check)
+        uint64_t gate_escalations{};
+        uint64_t last_swap{};
+        uint32_t logged{};
+    } dl_memo_stats_;
+    std::vector<uint8_t> dl_memo_scratch_;
+    void dl_memo_report();
+    // nxL3: gx2gate kind per recordable handler (index = command - 1), for gate_big.
+    std::vector<uint8_t> display_list_gate_kind_;
+    bool list_needs_big_gate(const std::vector<RecordedDisplayListCommand>& commands);
     bool rerecord_orphan_{};
     uint64_t stat_rerecord_orphans_{0};
     uint64_t stat_rerecord_waits_{0};

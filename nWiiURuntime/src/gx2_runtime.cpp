@@ -2021,6 +2021,21 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
     // nxrerec NWIIU_DL_RERECORD_ORPHAN=1 (default off): see replay below.
     if (const char* orphan = NWII_CACHED_GETENV("NWIIU_DL_RERECORD_ORPHAN"))
         rerecord_orphan_ = orphan[0] == '1';
+    // nxL3 NWIIU_NX_DL_MEMO=1|verify|check, NWIIU_NX_DL_PREFETCH=0|1 (read per runtime: tests run several forms).
+    if (const char* memo = std::getenv("NWIIU_NX_DL_MEMO")) {
+        const std::string_view v(memo);
+        dl_memo_mode_ = v == "1" ? kDlMemoFast : v == "verify" ? kDlMemoVerify
+                      : v == "check" ? kDlMemoCheck : kDlMemoOff;
+        if (dl_memo_mode_ == kDlMemoOff && v != "0" && !v.empty())
+            std::fprintf(stderr, "dlmemo: NWIIU_NX_DL_MEMO=%s not understood (1|verify|check): off\n", memo);
+    }
+    dl_prefetch_ = dl_memo_mode_ != kDlMemoOff;
+    if (const char* pf = std::getenv("NWIIU_NX_DL_PREFETCH"))
+        dl_prefetch_ = pf[0] == '1' && pf[1] == '\0';
+    if (dl_memo_mode_ != kDlMemoOff || dl_prefetch_)
+        std::fprintf(stderr, "dlmemo: mode=%s prefetch=%d\n",
+                     dl_memo_mode_ == kDlMemoFast ? "fast" : dl_memo_mode_ == kDlMemoVerify ? "verify"
+                     : dl_memo_mode_ == kDlMemoCheck ? "check" : "off", dl_prefetch_ ? 1 : 0);
     // Reuse part of the existing mapping; retain the stack-argument page.
     if (transient_indices_) replay_data_cursor_ += 16u << 20;
     try {
@@ -2594,6 +2609,7 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
         copy->replay_address = 0;
         copy->replay_capacity = 0;
         copy->live_barrier = 0;
+        copy->memo_valid = false;  // nxL3: no block yet
         copy->last_used = state_.swap_count;
     }
 
@@ -3255,6 +3271,50 @@ void Gx2Runtime::refresh_prepared_replay() {
     }
 }
 
+bool Gx2Runtime::list_needs_big_gate(const std::vector<RecordedDisplayListCommand>& commands) {
+    // 1 = own / draw tier (GX2 lock is enough), 2 = needs the big gate. A nested list call is 2:
+    // its target is only known at replay time, when the gate can no longer be traded.
+    if (display_list_gate_kind_.size() != display_list_handler_names_.size()) {
+        const bool sampler_value = gx2gate::sampler_value_word();
+        display_list_gate_kind_.resize(display_list_handler_names_.size());
+        for (size_t i = 0; i < display_list_handler_names_.size(); ++i) {
+            const auto& name = display_list_handler_names_[i];
+            const auto kind = gx2gate::classify("gx2", name, sampler_value);
+            const bool nested = name == "GX2CallDisplayList" || name == "GX2DirectCallDisplayList";
+            display_list_gate_kind_[i] =
+                (kind == gx2gate::kOwn || (kind == gx2gate::kOwnDraw && !nested)) ? 1 : 2;
+        }
+    }
+    for (const auto& c : commands)
+        if (c.command == 0 || c.command > display_list_gate_kind_.size() ||
+            display_list_gate_kind_[c.command - 1] != 1) return true;
+    return false;
+}
+
+void Gx2Runtime::dl_memo_report() {
+    auto& st = dl_memo_stats_;
+    const double f = static_cast<double>(std::max<uint64_t>(1, state_.swap_count - st.last_swap));
+    std::fprintf(stderr,
+        "dlmemo: swap=%llu mode=%s lists/f=%.1f older/f=%.1f cmds/f=%.0f data_cmds/f=%.0f | "
+        "skip lists/f=%.1f KB/f=%.1f | write lists/f=%.1f KB/f=%.1f | "
+        "miss/f new=%.1f moved=%.1f transient=%.1f empty=%.1f | checked=%llu bad=%llu gate_big/f=%.1f\n",
+        static_cast<unsigned long long>(state_.swap_count),
+        dl_memo_mode_ == kDlMemoFast ? "fast" : dl_memo_mode_ == kDlMemoVerify ? "verify"
+            : dl_memo_mode_ == kDlMemoCheck ? "check" : "off",
+        st.lists / f, st.older / f, st.commands / f, st.data_commands / f,
+        st.skip_lists / f, st.skip_bytes / 1024.0 / f, st.write_lists / f, st.write_bytes / 1024.0 / f,
+        st.why_new / f, st.why_moved / f, st.why_transient / f, st.why_empty / f,
+        static_cast<unsigned long long>(st.checked), static_cast<unsigned long long>(st.bad),
+        st.gate_escalations / f);
+    const uint64_t checked = st.checked, bad = st.bad;
+    const uint32_t logged = st.logged;
+    st = DlMemoStats{};
+    st.checked = checked;
+    st.bad = bad;
+    st.logged = logged;
+    st.last_swap = state_.swap_count;
+}
+
 void Gx2Runtime::apply_prepared_command(
     PreparedCommand kind, const RecordedDisplayListCommand& recorded,
     uint32_t data_address, uint32_t pc) {
@@ -3418,11 +3478,36 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         }
         list->live_barrier = 0;
     }
+    // nxL3 NWIIU_NX_DL_MEMO: the block must be the one a complete replay of this very
+    // recording filled, before and after the reservation (a block that was given back and
+    // taken again went through address 0 in between).
+    const bool memo_on = dl_memo_mode_ != kDlMemoOff;
+    const bool memo_block_before = memo_on && list->memo_valid && list->replay_capacity != 0 &&
+        list->replay_address == list->memo_address && list->replay_capacity == list->memo_capacity;
     reserve_display_list_replay(*list, address, pc, transient_indices);
     if (slow.on) slow.pre_ns = SlowDiag::since(slow.t0);
     list->last_used = state_.swap_count;
     ++stat_lists_replayed_;
     stat_replays_older_ += list->recorded_swap != state_.swap_count;
+    const bool memo_hit = memo_block_before && !transient_indices &&
+        list->replay_address == list->memo_address && list->replay_capacity == list->memo_capacity;
+    // fast: skip the writes. check: skip unless the compare fails. verify: compare, write anyway.
+    const bool memo_skip = memo_hit && dl_memo_mode_ != kDlMemoVerify;
+    const bool memo_compare = memo_hit && dl_memo_mode_ != kDlMemoFast;
+    uint64_t memo_bytes = 0;
+    bool memo_complete = true;  // every payload of the list is in the block after this replay
+    if (memo_on) {
+        auto& st = dl_memo_stats_;
+        ++st.lists;
+        st.older += list->recorded_swap != state_.swap_count;
+        if (!memo_hit) {
+            if (transient_indices) ++st.why_transient;
+            else if (list->payload_size == 0) ++st.why_empty;
+            else if (!list->memo_valid) ++st.why_new;
+            else ++st.why_moved;
+        }
+        list->memo_valid = false;  // set again below, after a complete replay
+    }
     const auto& display_list = *list;
     // Opt-in, bounded wall-time attribution. Nested list calls contribute to
     // their parent's inclusive time but are subtracted from its self time.
@@ -3468,7 +3553,22 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
 
     if (slow.on) slow.line.cmds = static_cast<uint32_t>(display_list.commands.size());
     uint32_t slow_index = 0;
+    const RecordedDisplayListCommand* const commands_end =
+        display_list.commands.data() + display_list.commands.size();
     for (const auto& recorded : display_list.commands) {
+        if (dl_prefetch_) {
+            // hw40: the walk misses the cache on every 152-B command (3 lines) and on its
+            // payload; ask for the command two ahead and the next payload while this handler runs.
+            const RecordedDisplayListCommand* const ahead = &recorded + 2;
+            if (ahead < commands_end) {
+                const char* const a = reinterpret_cast<const char*>(ahead);
+                __builtin_prefetch(a);
+                __builtin_prefetch(a + 64);
+                __builtin_prefetch(a + sizeof(RecordedDisplayListCommand) - 1);
+            }
+            if (!memo_skip && &recorded + 1 < commands_end && !(&recorded + 1)->data.empty())
+                __builtin_prefetch((&recorded + 1)->data.data());
+        }
         struct SlowCmd {
             SlowDiag& d; uint32_t index, command;
             std::chrono::steady_clock::time_point t0{};
@@ -3522,7 +3622,34 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                                  data_address, recorded.data.size(), pc,
                                  MemoryAccess::write);
             }
-            memory_.write_bytes(data_address, recorded.data, pc);
+            bool write = !memo_skip;
+            if (memo_compare) {
+                // verify / check: the block must still hold exactly the recorded bytes.
+                auto& st = dl_memo_stats_;
+                dl_memo_scratch_.resize(recorded.data.size());
+                memory_.read_bytes(data_address, dl_memo_scratch_, pc);
+                ++st.checked;
+                if (std::memcmp(dl_memo_scratch_.data(), recorded.data.data(),
+                                recorded.data.size()) != 0) {
+                    ++st.bad;
+                    write = true;
+                    if (st.logged < 24) {
+                        ++st.logged;
+                        size_t at = 0;
+                        while (dl_memo_scratch_[at] == recorded.data[at]) ++at;
+                        std::fprintf(stderr,
+                            "dlmemo-mismatch list=%08X cmd=%s block=%08X addr=%08X size=%zu first=+%zu "
+                            "swap=%llu\n", address, display_list_handler_names_[command - 1].c_str(),
+                            display_list.replay_address, data_address, recorded.data.size(), at,
+                            static_cast<unsigned long long>(state_.swap_count));
+                    }
+                }
+            }
+            if (write) memory_.write_bytes(data_address, recorded.data, pc);
+            if (memo_on) {
+                ++dl_memo_stats_.data_commands;
+                memo_bytes += recorded.data.size();
+            }
             if (!scratch_index)
                 replay_data_offset += static_cast<uint32_t>(recorded.data.size());
         }
@@ -3630,8 +3757,26 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             timings.completed_self_ns += self;
         }
         if (size == 0) {
+            // a caller-truncated replay stops here: later payloads were not placed
+            memo_complete = &recorded + 1 == commands_end;
             break;
         }
+    }
+    if (memo_on) {
+        auto& st = dl_memo_stats_;
+        st.commands += display_list.commands.size();
+        if (memo_skip) {
+            ++st.skip_lists;
+            st.skip_bytes += memo_bytes;
+        } else if (memo_bytes != 0) {
+            ++st.write_lists;
+            st.write_bytes += memo_bytes;
+        }
+        // A skipped replay leaves the block as the earlier complete replay filled it.
+        list->memo_valid = !transient_indices && list->replay_capacity != 0 &&
+                           (memo_complete || memo_hit);
+        list->memo_address = list->replay_address;
+        list->memo_capacity = list->replay_capacity;
     }
     if (profile && timings.depth == 1) {
         const auto now = std::chrono::steady_clock::now();
@@ -4339,6 +4484,8 @@ runtime.register_handler(
                 stat_last_draws_ = state_.draw_count;
                 stat_display_list_calls_ = 0;
             }
+            if ((dl_memo_mode_ != kDlMemoOff || gx2gate::word_level() >= 2) && state_.swap_count % 300 == 0)
+                dl_memo_report();
             // nxrerec: re-record barriers per frame, waited vs orphaned.
             if (rerecord_orphan_ && render_live_ && state_.swap_count % 300 == 0) {
                 std::fprintf(stderr,
@@ -4966,6 +5113,19 @@ runtime.register_handler(
         // Never cache misses. A patched list may change the recording table,
         // so replay resolves a miss again after applying patches.
         auto* list = find_list(cpu.gpr[3]);
+        // nxL3 NWIIU_GX2_GATE=draw: this call may hold only the GX2 lock. A list with commands
+        // outside the own/draw tier (or none recorded: the PM4 path) trades up to the big gate
+        // before anything is touched; the table is read again afterwards.
+        if (gx2gate::word_level() >= 2) {
+            if (list != nullptr && !list->gate_checked) {
+                list->gate_big = list_needs_big_gate(list->commands);
+                list->gate_checked = true;
+            }
+            if ((list == nullptr || list->gate_big) && gx2gate::escalate_to_big()) {
+                ++dl_memo_stats_.gate_escalations;
+                list = find_list(cpu.gpr[3]);
+            }
+        }
         if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
             std::fprintf(stderr, "DLCALL address=%08X size=%u recorded=%u lr=%08X w0=%08X w1=%08X\n",
                          cpu.gpr[3], cpu.gpr[4], list != nullptr ? 1u : 0u, cpu.lr,
