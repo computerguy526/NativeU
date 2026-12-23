@@ -4,8 +4,13 @@ function(nwiiu_nx_nro name)
     target_link_libraries(${name} PRIVATE nwiiu_recomp ${DEKO3D_LIB})
     target_link_options(${name} PRIVATE -Wl,--gc-sections -Wl,-Map,${name}.map)
     # pmnx: hbmenu title + icon per title build (NWIIU_NX_APP_TITLE / NWIIU_NX_ICON, a 256x256 JPEG made from the
-    # USER's own meta/iconTex.tga; never in the repo). Default: the target name and the libnx icon.
-    set(app_title "${name}")
+    # USER's own meta/iconTex.tga; never in the repo). NACP name: NWIIU_NX_APP_TITLE, else "NativeU - <Game>"
+    # (NWIIU_NX_GAME_NAME), else "NativeU - <target>". Default icon: the libnx one.
+    if(NWIIU_NX_GAME_NAME)
+        set(app_title "NativeU - ${NWIIU_NX_GAME_NAME}")
+    else()
+        set(app_title "NativeU - ${name}")
+    endif()
     if(NWIIU_NX_APP_TITLE AND NOT name MATCHES "_interp$|selftest")
         set(app_title "${NWIIU_NX_APP_TITLE}")
     endif()
