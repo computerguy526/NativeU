@@ -925,6 +925,13 @@ void test_content_open_probe_count() {
                   "missing content file is not found");
     test::require(open_close("/vol/content/Model/Nope/Mario/Tex/Body.bfres") == kNotFound,
                   "missing directory is not found");
+    {
+        const auto m0 = fixture.filesystem.resolve_stats();
+        test::require(open_close("/vol/content/Model/Common/Mario/Tex/Other.bfres") == kNotFound,
+                      "second miss is not found");
+        const auto m1 = fixture.filesystem.resolve_stats();
+        test::require(m1.slow == m0.slow, "a miss skips weakly_canonical");
+    }
     // A directory is not a file.
     test::require(open_close("/vol/content/Model/Common") == kFatal ||
                       open_close("/vol/content/Model/Common") != kOk,

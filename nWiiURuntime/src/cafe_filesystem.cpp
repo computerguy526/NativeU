@@ -474,6 +474,13 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
             detail = kErrorOk;
             return resolved;
         }
+        if (missing && !linked && !allow_missing) {
+            // nxload: a probe for a file that is not there (locale aliases,
+            // optional assets) needs no canonicalisation to say so.
+            ++stats_.fast;
+            detail = kErrorNotFound;
+            return std::nullopt;
+        }
         ++stats_.slow;
         const auto candidate =
             std::filesystem::weakly_canonical(resolved, error);
