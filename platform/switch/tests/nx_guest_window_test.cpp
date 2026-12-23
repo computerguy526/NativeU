@@ -169,9 +169,26 @@ void test_small_granule_slab() {
     check(FakeHeap::calls.size() == 1 && FakeHeap::calls[0].first == g, "slab aligned to the granule");
     check(s.take(g / 2) == nullptr, "half a granule refused");
 }
+// pmwin: NWIIU_NX_WINDOW_CHECK_ONLY / NWIIU_NX_WINDOW_LOG_BIG_MB, and the arena split for the nxm4 line.
+void test_check_words_and_budget() {
+    using nwii::nx::parse_window_check;
+    auto c = parse_window_check(nullptr, nullptr);
+    check(c.check_only && c.log_big_bytes == (uint64_t{64} << 20), "unset: check-only on, log >= 64 MiB");
+    check(!parse_window_check("0", nullptr).check_only && !parse_window_check("off", nullptr).check_only, "0/off");
+    check(parse_window_check("1", nullptr).check_only && parse_window_check("", nullptr).check_only, "1/empty = on");
+    check(parse_window_check(nullptr, "0").log_big_bytes == 0, "log 0 = off");
+    check(parse_window_check(nullptr, "16").log_big_bytes == (uint64_t{16} << 20), "log 16 MiB");
+    check(parse_window_check(nullptr, "1x").log_big_bytes == (uint64_t{64} << 20), "junk -> default");
+    check(parse_window_check(nullptr, "99999").log_big_bytes == (uint64_t{64} << 20), "too big -> default");
+    // b5PW numbers: arena 1458 MiB with 1118 MiB of window backing inside it = 340 MiB of everything else.
+    const nwii::nx::WindowBudget b{uint64_t{1458} << 20, uint64_t{1118} << 20};
+    check(b.non_window() == (uint64_t{340} << 20), "non-window part of the arena");
+    check(nwii::nx::WindowBudget{10, 20}.non_window() == 0, "no underflow");
+}
 }  // namespace
 
 int main() {
+    test_check_words_and_budget();
     test_words();
     test_slab_carving();
     test_slab_low_memory();

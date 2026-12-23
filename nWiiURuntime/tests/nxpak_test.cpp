@@ -9,6 +9,8 @@
 #include <cstring>
 #include <map>
 #include <fstream>
+#include <thread>
+#include <atomic>
 #include <random>
 
 namespace {
@@ -202,7 +204,54 @@ void test_symlinked_stage_keys() {
 
 }  // namespace
 
+// nxprewarm: descriptor reads (NWIIU_NX_PAK_FDREAD=1) return the same bytes as stdio reads, also from several threads
+// at once (the prewarm workers), and the reader counters count every read.
+void test_fdread_concurrent() {
+    test::require(nxpak::fd_read_requested("1") && !nxpak::fd_read_requested("0") && !nxpak::fd_read_requested(nullptr),
+                  "FDREAD word parse");
+    for (const bool z : {false, true}) {
+        auto s = make_set(z ? "fdz" : "fdr");
+        nxpak::PackOptions o;
+        o.zstd = z;
+        o.level = 3;
+        const auto out = s.base / "shaders.nxpak";
+        test::require(nxpak::pack_dirs(s.base, {"dksh_fc", "shcache_fc"}, out, o).ok, "pack for fd reads");
+        for (const char* word : {"1", "0"}) {
+            ::setenv("NWIIU_NX_PAK_FDREAD", word, 1);
+            auto rd = nxpak::Reader::open(out);
+            ::unsetenv("NWIIU_NX_PAK_FDREAD");
+            test::require(rd != nullptr, "open with FDREAD word");
+            std::atomic<int> bad{0};
+            std::vector<std::thread> pool;
+            for (int t = 0; t < 4; ++t) {
+                pool.emplace_back([&] {
+                    for (int round = 0; round < 20; ++round) {
+                        for (const auto& [k, v] : s.files) {
+                            const auto* e = rd->find(k);
+                            std::vector<uint8_t> got;
+                            if (!e || !rd->read(*e, got, true) || got != v) bad.fetch_add(1);
+                            if (v.size() > 10 && e) {
+                                std::vector<uint8_t> part(7);
+                                if (!rd->read_range(*e, 3, 7, part.data()) ||
+                                    std::memcmp(part.data(), v.data() + 3, 7) != 0) bad.fetch_add(1);
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& t : pool) t.join();
+            test::require(bad.load() == 0, std::string("concurrent reads equal (FDREAD=") + word + ")");
+            const auto st = rd->stats();
+            test::require(st.reads >= 4 * 20 * s.files.size() && st.hits >= 4 * 20 * (s.files.size() - 1),
+                          "reader counters count the reads");
+            test::require(st.read_max_us <= st.read_us, "slowest read within the total");
+        }
+        fs::remove_all(s.base);
+    }
+}
+
 int main() {
+    test_fdread_concurrent();
     test_xxh64_vectors();
     test_pack_both_methods();
     test_aligned_raw();

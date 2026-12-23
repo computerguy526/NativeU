@@ -1,6 +1,8 @@
 #include "runtime/gx2_gate.h"
 #include "runtime/cheats.h"
+#include "runtime/dmae_copy.h"
 #include "runtime/memory_watch.h"
+#include "runtime/memory_commit.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/frame_log.h"
 #include "runtime/gx2_clear_fill.h"
@@ -2633,8 +2635,14 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
     }
     if (copy) {
         recorded_display_lists_.try_emplace(it, destination, std::move(*copy));
+        dl_page_sync(destination);
         retire_stale_display_lists();
     }
+}
+
+void Gx2Runtime::enable_dl_page_map() {
+    dl_pages_.enable();
+    dl_page_rebuild();
 }
 
 bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) const {
@@ -3898,6 +3906,18 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         "dmae", "DMAECopyMem", [this](CPUContext& cpu, GuestMemory&) {
             const uint32_t dst = cpu.gpr[3], src = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5], endian = cpu.gpr[6];
+            // pmnx2: the opening movie's per-frame blit (count in the 100k words) ran word by word through the checked
+            // paged store: 23 ms/frame at Switch speed vs 3 ms on a Mac. NWIIU_MEMCPY_FAST=1: read the source whole, swap in
+            // place, write page-sized bulk; ranges that overlap, or memories that refuse bulk writes, keep the word loop.
+            static const bool fast = [] {
+                const char* e = std::getenv("NWIIU_MEMCPY_FAST");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
+            if (fast && count >= 64 && count <= (0x20000000u >> 2) && dmae_copy_bulk(memory_, dst, src, count, endian, cpu.pc)) {
+                cpu.gpr[3] = 0;
+                cpu.gpr[4] = 1;
+                return HleAction::return_to_lr;
+            }
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t v = memory_.read32(src + i * 4, cpu.pc);
                 if (endian == 2) {
@@ -5349,6 +5369,7 @@ runtime.register_handler(
                 entry.live_barrier = live_ticket_();
             entry.last_used = state_.swap_count;
             entry.recorded_swap = state_.swap_count;
+            dl_page_sync(display_list.address);
             ++stat_lists_recorded_;
             retire_stale_display_lists();
             if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
@@ -5887,6 +5908,7 @@ runtime.register_handler(
                 // image pointer is still null. Nothing to make coherent then.
                 try {
                     const WatchQuiet quiet;  // sogpu: coherency hint, no data (memory_watch.h)
+                    const ArenaCheckOnly check_only;  // pmwin: nothing is dereferenced here
                     memory_.validate_range(buffer, size, cpu.pc,
                                            MemoryAccess::read);
                 } catch (const GuestFault&) {
@@ -7574,6 +7596,7 @@ void Gx2Runtime::state_io(state::Archive& ar) {
     // (the frame pin, if on, re-applies its floor at the next swap).
     guest_swap_interval_ = state_.swap_interval;
     frame_pinned_ = false;
+    dl_page_rebuild();
     replay_quarantine_.clear();
     for (const auto& [capacity, address] : quarantine) arena_add_free(capacity, address);
     g_synth.fast_cache.clear();

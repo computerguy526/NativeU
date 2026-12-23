@@ -60,7 +60,7 @@ public:
     bool on_yield(uint32_t thread, uint32_t lr, uint64_t instructions) {
         ++stats_.yields;
         auto& r = threads_[thread];
-        r.parked = false;
+        set_parked(r, false);
         const bool empty = r.seen && r.lr == lr &&
                            instructions >= r.instructions &&
                            instructions - r.instructions <= config_.max_instructions;
@@ -76,7 +76,7 @@ public:
         r.cur = {};
         if (r.streak < config_.streak || released_) return false;
         r.streak = 0;
-        r.parked = true;
+        set_parked(r, true);
         r.rearm = config_.event;
         ++stats_.parks;
         return true;
@@ -98,7 +98,7 @@ public:
         for (auto& [address, r] : threads_) {
             if (!r.parked || address == thread) continue;
             if (std::find(r.wait.begin(), r.wait.end(), mutex) == r.wait.end()) continue;
-            r.parked = false;
+            set_parked(r, false);
             wake.push_back(address);
             ++stats_.early_wakes;
         }
@@ -113,7 +113,7 @@ public:
         if (!config_.event || parked_count() == 0) return wake;
         for (auto& [address, r] : threads_) {
             if (!r.parked) continue;
-            r.parked = false;
+            set_parked(r, false);
             wake.push_back(address);
         }
         return wake;
@@ -124,7 +124,7 @@ public:
         std::vector<uint32_t> wake;
         for (auto& [address, r] : threads_) {
             if (!r.parked) continue;
-            r.parked = false;
+            set_parked(r, false);
             r.rearm = false;
             wake.push_back(address);
         }
@@ -134,15 +134,26 @@ public:
     void count_event_wake() { ++stats_.event_wakes; }
 
     // A thread the policy parked was woken or retired elsewhere.
-    void forget(uint32_t thread) { threads_.erase(thread); }
+    void forget(uint32_t thread) {
+        if (const auto it = threads_.find(thread); it != threads_.end()) {
+            set_parked(it->second, false);
+            threads_.erase(it);
+        }
+    }
     bool parked(uint32_t thread) const {
         const auto it = threads_.find(thread);
         return it != threads_.end() && it->second.parked;
     }
-    size_t parked_count() const {
-        size_t n = 0;
-        for (const auto& [address, r] : threads_) n += r.parked;
-        return n;
+    // pmstall: O(1) (every OSFastMutex / OSMutex unlock asks); kept exact by set_parked.
+    size_t parked_count() const { return parked_n_; }
+    // pmstall: a parked thread other than `thread` would wake on an unlock of `mutex` (on_unlock's test).
+    bool parked_on(uint32_t mutex, uint32_t thread) const {
+        if (parked_n_ == 0) return false;
+        for (const auto& [address, r] : threads_) {
+            if (r.parked && address != thread && std::find(r.wait.begin(), r.wait.end(), mutex) != r.wait.end())
+                return true;
+        }
+        return false;
     }
 
 private:
@@ -153,9 +164,16 @@ private:
         std::array<uint32_t, 4> cur{};   // mutexes locked since the last yield (0 = none)
         std::array<uint32_t, 4> wait{};  // the set of the last poll (wake keys while parked)
     };
+    void set_parked(Record& r, bool parked) {
+        if (r.parked == parked) return;
+        r.parked = parked;
+        if (parked) ++parked_n_;
+        else --parked_n_;
+    }
     Config config_;
     Stats stats_;
     bool released_ = false;
+    size_t parked_n_ = 0;
     std::unordered_map<uint32_t, Record> threads_;
 };
 

@@ -25,4 +25,12 @@ inline std::string dir_name(const char* entry) {
     return out;
 }
 
+// pmcs13: kFiles names the first port's title log ("yoshi_log.txt"); another title's NRO writes <slug>_log.txt
+// (nx/title_paths.h), so the move uses the running title's name. Other names pass through.
+inline std::string file_for(const char* name, const std::string& slug) {
+    const std::string n{name};
+    if (n == "yoshi_log.txt" && !slug.empty()) return slug + "_log.txt";
+    return n;
+}
+
 }  // namespace nwii::nx::entrylog

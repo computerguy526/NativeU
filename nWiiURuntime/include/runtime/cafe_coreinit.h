@@ -396,7 +396,8 @@ struct FastMutexState {
     ExpandedHeap& expanded_heap(uint32_t handle, uint32_t pc);
     const ExpandedHeap& expanded_heap(uint32_t handle, uint32_t pc) const;
     MutexState& mutex(uint32_t address, uint32_t pc);
-FastMutexState& fast_mutex(uint32_t address, uint32_t pc);
+FastMutexState& fast_mutex(uint32_t address, uint32_t pc);  // caller holds fm_spin_
+void init_fast_mutex_locked(uint32_t address, uint32_t name, uint32_t pc);
 void mirror_fast_mutex(uint32_t address, const FastMutexState& state,
                        uint32_t pc);
 HleAction lock_fast_mutex(uint32_t address, CPUContext& cpu);
@@ -436,6 +437,16 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     GuestMemory& memory_;
     Machine* machine_{};
     taskwait::Registry task_wait_;
+    // pmstall NWIIU_HOT_IMPORT (hot_imports.h): fast_mutexes_ and task_wait_'s registry are guarded by this spin
+    // (as well as the HLE gate), so OSFastMutex_Lock / _Unlock may run gate-free when uncontended.
+    TinySpin fm_spin_;
+    CafeRuntime* hot_runtime_ = nullptr;
+public:
+    // Gate-free fast paths (true = completed, false = declined, nothing touched). Tests call them directly.
+    bool hot_fast_lock(CPUContext& cpu);
+    bool hot_fast_unlock(CPUContext& cpu);
+    bool hot_copy(CPUContext& cpu, GuestMemory& memory);
+private:
     std::map<uint32_t, FrameHeap> frame_heaps_;
     uint32_t mem1_base_{abi::kMem1Heap};
     uint32_t fg_base_{abi::kFgHeap};

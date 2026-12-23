@@ -36,6 +36,11 @@ public:
     }
     void register_handler(std::string module, std::string symbol,
                           HleHandler handler);
+    // pmstall NWIIU_HOT_IMPORT: a gate-free fast path for module::symbol, bound next to its handler by
+    // register_imports (never for guest redirects or missing-import stubs).
+    void register_fast_handler(const std::string& module, const std::string& symbol, FastHleBinding binding) {
+        fast_handlers_[module + "::" + symbol] = binding;
+    }
     // best5d: AX voice calls made with a NULL voice (ignored, return 0) - see is_ax_voice_call.
     uint64_t ax_null_voice_calls() const { return ax_null_voice_calls_.load(std::memory_order_relaxed); }
     // snd_core functions whose first argument is an AXVoice* (not acquire / global queries).
@@ -269,5 +274,6 @@ private:
     CafeAct act_;
     Gx2Runtime gx2_;
     std::map<std::string, std::map<std::string, HleHandler>> handlers_;
+    std::map<std::string, FastHleBinding> fast_handlers_;  // "module::symbol"
 };
 } // namespace nwii::runtime

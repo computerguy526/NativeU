@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/hot_imports.h"
 
 #include "runtime/execution_image.h"
 #include "runtime/block_chain.h"
@@ -165,6 +166,10 @@ public:
     static void set_exit_causes(bool enabled);
     static ExitCauses exit_causes();
     void register_hle(uint32_t address, HleHandler handler);
+    // pmstall NWIIU_HOT_IMPORT (hot_imports.h): a gate-free fast handler tried before the registered handler on
+    // the lean import path; it completes the call (true) or declines without side effects (false).
+    void register_fast_hle(uint32_t address, FastHleBinding binding);
+    const std::map<uint32_t, FastHleBinding>& fast_hle_handlers() const { return fast_hle_; }
     void set_trace_enabled(bool enabled) { trace_enabled_ = enabled; }
     void snapshot_trace(ExecutionStop& stop, uint32_t active_thread) const;
     void step(CPUContext& cpu);
@@ -221,5 +226,7 @@ private:
     bool pinned_entry_{};
     bool pinned_blocks_{};
     bool plain_blocks_{};
+    // Last member: shard objects built against the previous header keep every other offset (runtime-only relinks).
+    std::map<uint32_t, FastHleBinding> fast_hle_;
 };
 } // namespace nwii::runtime

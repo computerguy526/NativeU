@@ -4050,11 +4050,14 @@ private:
         if (hold && !pretr_on && !cache->read_only()) {
             const char* spec = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_PRIORITY");
             const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
-            if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && list != nullptr &&
-                list[0] != '\0' && list[0] != '0') {
-                const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
+            const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
+            // nxprewarm: an explicit sidecar (NWIIU_PREWARM_PRIORITY_FILE) is enough, the journal-only Switch packs
+            // have no NWIIU_PREWARM_LIST (the sidecar default path <list>.nwpr needs one).
+            const bool have_list = list != nullptr && list[0] != '\0' && list[0] != '0';
+            const bool have_file = f != nullptr && f[0] != '\0';
+            if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && (have_list || have_file)) {
                 const char* save_root = NWII_CACHED_GETENV("NWIIU_SAVE_ROOT");  // set by the runner (--save-root)
-                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "",
+                const auto sel = plist::select_priority(spec, have_list ? list : "", f != nullptr ? f : "",
                                                         save_root != nullptr ? save_root : "");
                 if (sel.on) {
                     prio_tag = sel.tag;
@@ -10082,6 +10085,12 @@ private:
             }
             if (scan_direct_) {
                 const auto& t = gpu_source->second;
+                // pmbest7: RGB10A2 (NWIIU_SCAN_DIRECT_RGB10) or R11G11B10F (NWIIU_SCAN_DIRECT_FLOAT)
+                // sources are sRGB-encoded on the GPU into the presented texture (scan_async.h).
+                const ScanEncodeKind encode_kind = scan_gpu_encode_kind(value.format);
+                const bool encode_host =
+                    (encode_kind == ScanEncodeKind::rgb10a2 && t.format == HostFormat::rgb10a2) ||
+                    (encode_kind == ScanEncodeKind::r11g11b10f && t.format == HostFormat::r11g11b10f);
                 const DirectScan scan{scan_target, scan_w, scan_h, t.scale, scan_up,
                     t.format == HostFormat::rgba8 && value.format == 0x1Au &&
                         t.width == scan_w && t.height == scan_h,
@@ -10090,11 +10099,23 @@ private:
                     movie_active() || movie_present_.has_value(),
                     NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr ||
                         NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr,
-                    value.format == 0x19 && t.format == HostFormat::rgb10a2 &&
-                        t.width == scan_w && t.height == scan_h &&
+                    encode_host && t.width == scan_w && t.height == scan_h &&
                         scan_xfer == ScanTransfer::encode && !shader_async::enabled() &&
-                        prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
+                        scan_gpu_encode_allowed(encode_kind, scan_direct_rgb10_on_,
+                                                scan_direct_float_on_)};
                 if (direct_scan(destination, t, scan)) return;
+                // pmbest7: say once per target why the GPU-direct scan copy was not taken (the
+                // fallback is a GPU idle wait + readback + CPU encode/copy every frame).
+                if (scan_direct_declines_logged_ < 4 && !(scan_direct_declined_mask_ & (1u << (scan_target & 7)))) {
+                    scan_direct_declined_mask_ |= 1u << (scan_target & 7);
+                    ++scan_direct_declines_logged_;
+                    std::fprintf(stderr,
+                                 "SCAN-DIRECT declined target=%u fmt=%X host=%u src=%ux%u scan=%ux%u scale=%u up=%u "
+                                 "plain=%d xfer=%d encode_gpu=%d popup=%d movie=%d capture=%d\n",
+                                 scan_target, value.format, unsigned(t.format), t.width, t.height, scan_w,
+                                 scan_h, t.scale, scan_up, int(scan.plain_rgba8), int(scan.transfer),
+                                 int(scan.encode_rgb10), int(scan.popup), int(scan.movie), int(scan.capture));
+                }
             }
             if (destination.direct || destination.texture == nullptr ||
                 destination.width != scan_w ||
@@ -14766,6 +14787,11 @@ private:
         }
     }
     bool scan_direct_{};
+    // pmbest7: GPU sRGB encode words for the direct scan copy (scan_async.h scan_gpu_encode_allowed)
+    bool scan_direct_rgb10_on_{prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
+    bool scan_direct_float_on_{prep_gate("NWIIU_SCAN_DIRECT_FLOAT")};
+    uint32_t scan_direct_declines_logged_{};
+    uint32_t scan_direct_declined_mask_{};
     bool scan_timing_{scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_TIMING"))};
     struct ScanCost {
         uint64_t copy_ns{}, acquire_ns{}, submit_ns{}, fence_ns{}, present_ns{};

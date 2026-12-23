@@ -1,9 +1,10 @@
 // nxm1: Switch (libnx) entry point of a NativeU title. Mirrors the generated runner (project_generator.cpp
 // runner_source) with the SDL window replaced by the deko3d presenter. Paths on the SD card:
-//   sdmc:/switch/nxport-yoshi/content/   the USER's own dump (code/ content/ meta/, update merged), never bundled
-//   sdmc:/switch/nxport-yoshi/env.txt    optional NWIIU_* settings, K=V per line
-//   sdmc:/switch/nxport-yoshi/save/      saves
-//   sdmc:/nxport/                        log, stdout, self-captured frames
+//   sdmc:/switch/nxport-<slug>/content/  the USER's own dump (code/ content/ meta/, update merged), never bundled
+//                                        (or content.wua; see nx/title_paths.h; slug = CMake NWIIU_NX_TITLE)
+//   sdmc:/switch/nxport-<slug>/env.txt   optional NWIIU_* settings, K=V per line
+//   sdmc:/switch/nxport-<slug>/save/     saves
+//   sdmc:/nxport/                        log (<slug>_log.txt), stdout, self-captured frames
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
@@ -16,6 +17,8 @@
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
 #include "runtime/mem_budget.h"
+#include "runtime/memory_commit.h"
+#include "nx/guest_window.h"
 #include <mutex>
 #include <thread>
 
@@ -42,6 +45,8 @@ extern "C" const char* nwiiu_export_codegen() __attribute__((weak));
 #include "nx/soft_canvas.h"
 #include "nx/sdl_nx.h"
 #include "nx/clock_plan.h"
+#include "nx/title_paths.h"
+#include "runtime/wua_vfs.h"
 #include "nx/overlay_text.h"
 
 #include <switch.h>
@@ -279,7 +284,7 @@ using Clock = std::chrono::steady_clock;
 
 // POSIX-style absolute paths: libnx resolves "/..." on the default device (sdmc), and std::filesystem
 // treats them as absolute (a "sdmc:/" prefix would read as a relative first component).
-constexpr const char* kRoot = "/switch/nxport-yoshi";
+const std::string kRoot = nx::title::root();  // pmnx: /switch/nxport-<slug>
 
 // Receives GX2 events on the guest thread; presents every swap of the TV scan buffer.
 class NxRenderer {
@@ -526,10 +531,37 @@ void run_title(void*) {
             nx::log("nxspeed: render thread %s", live ? "on (this thread renders, guest on its own thread)" : "off");
         }
         nwiiu::recomp::RunnerOptions options;
-        options.input = std::string(kRoot) + "/content/code/pj023.rpx";
-        if (const char* rpx = std::getenv("NWIIU_NX_RPX")) options.input = rpx;
-        options.title_root = std::filesystem::path(options.input).parent_path().parent_path();
-        options.save_root = std::string(kRoot) + "/save";
+        {   // pmnx: per-title input (nx/title_paths.h): NWIIU_NX_RPX, content.wua, content/code/<rpx>
+            const auto in = nx::title::resolve_input(
+                kRoot, std::getenv("NWIIU_NX_RPX"), NWIIU_NX_RPX_NAME,
+                [](const std::string& p) { std::error_code ec; return std::filesystem::exists(p, ec); },
+                [](const std::string& dir) {
+                    std::vector<std::string> out;
+                    std::error_code ec;
+                    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+                        if (e.path().extension() == ".rpx") out.push_back(e.path().filename().string());
+                    return out;
+                });
+            if (!in.error.empty()) nx::log("pmnx: input: %s", in.error.c_str());
+            options.input = in.rpx;
+            options.title_root = in.title_root;
+            if (in.wua) {
+                // the executable is extracted once to a cache file beside the archive (NWIIU_WUA_CACHE)
+                if (!std::getenv("NWIIU_WUA_CACHE")) setenv("NWIIU_WUA_CACHE", (kRoot + "/wuacache").c_str(), 1);
+                std::string error;
+                const auto rpx = runtime::wua::extract_main_rpx(in.rpx, &error);
+                if (!rpx) throw std::runtime_error(".wua: " + error);
+                options.input = *rpx;
+            }
+            nx::log("pmnx: title %s root %s input %s%s", nx::title::slug(), options.title_root.string().c_str(),
+                    options.input.string().c_str(), in.wua ? " (wua)" : "");
+            // the Wii U shared font (CafeStd.ttf; Color Splash draws its text with it) when the card has one
+            const char* font = std::getenv("NWIIU_SHARED_FONT");
+            const std::string font_path = font && font[0] ? font : kRoot + "/CafeStd.ttf";
+            std::error_code ec;
+            if (std::filesystem::exists(font_path, ec)) options.shared_font = font_path;
+        }
+        options.save_root = kRoot + "/save";
         options.max_instructions = ~uint64_t{0};
         const uint64_t exit_swap = std::getenv("NWIIU_EXIT_SWAP") ? std::strtoull(std::getenv("NWIIU_EXIT_SWAP"), nullptr, 10) : 0;
 
@@ -586,6 +618,7 @@ void run_title(void*) {
         }
         nx::log("nxm2: renderer=%s", gpu ? "gpu (wiiu_renderer + deko3d SDL_GPU shim)" : "scan (M1)");
         nx::boot_mark("title: renderer created", true);
+        nx_sdl_gpu_prewarm_stats("renderer-created");
         // nxm2b: the renderer's built-in GLSL (view/copy helpers, not game shaders) goes through the same offline
         // SPIR-V lookup as Latte stages. Ask for all of them once so a miss is dumped to sdmc:/nxport/glsl on the
         // first run (NWIIU_NX_BUILTINS=1 is a bring-up default; a miss is logged, never fatal).
@@ -960,6 +993,17 @@ void run_title(void*) {
                         static_cast<unsigned long long>(ws.pieces),
                         static_cast<unsigned long long>(ws.backing_reserved >> 20),
                         static_cast<unsigned long long>(ws.granule >> 10));
+                {
+                    // pmwin: arena minus window backing, and the validate-time commit accounting (memory_commit.h).
+                    const nx::WindowBudget wb{mi.arena, ws.backing_reserved};
+                    const auto cs = runtime::arena_commit_stats();
+                    nx::log("nxm4: pmwin nonwin=%llu MiB validate_commits=%llu validate=%llu MiB largest=%llu MiB "
+                            "touch_commits=%llu check_only_skips=%llu skipped=%llu MiB",
+                            (unsigned long long)(wb.non_window() >> 20), (unsigned long long)cs.validate_commits,
+                            (unsigned long long)(cs.validate_bytes >> 20), (unsigned long long)(cs.largest_validate >> 20),
+                            (unsigned long long)cs.touch_commits, (unsigned long long)cs.check_only_skips,
+                            (unsigned long long)(cs.check_only_skipped_bytes >> 20));
+                }
                 nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
                         (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
                         (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,
@@ -1071,8 +1115,9 @@ int main(int, char**) {
             const std::string dir = "sdmc:/nxport/runs/" + nx::entrylog::dir_name(prev);
             mkdir("sdmc:/nxport/runs", 0777);
             mkdir(dir.c_str(), 0777);
-            for (const char* name : nx::entrylog::kFiles) {
-                const std::string from = std::string("sdmc:/nxport/") + name, to = dir + "/" + name;
+            for (const char* kname : nx::entrylog::kFiles) {
+                const std::string name = nx::entrylog::file_for(kname, nx::title::slug());  // pmcs13: <slug>_log.txt
+                const std::string from = "sdmc:/nxport/" + name, to = dir + "/" + name;
                 std::remove(to.c_str());
                 std::rename(from.c_str(), to.c_str());
             }
@@ -1092,7 +1137,7 @@ int main(int, char**) {
         nx::overlay::enabled() = true;
         nx::overlay::store().set(0, "NativeU overlay on - waiting for the first guest frame");
     }
-    nx::log_open("sdmc:/nxport/yoshi_log.txt");
+    nx::log_open(nx::title::log_file("log.txt").c_str());  // pmnx: <slug>_log.txt
     nx::boot_mark("main: stdout/stderr/log open");
     // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
     if (const char* u = std::getenv("NWIIU_NX_USBLOG"); u != nullptr && u[0] == '1') {

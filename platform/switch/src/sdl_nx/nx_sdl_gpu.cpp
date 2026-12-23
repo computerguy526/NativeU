@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -813,7 +814,7 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     }
     nwii::nx::log("nxspeed2: async submit depth=%u (NWIIU_NX_ASYNC_SUBMIT, 0 = wait idle per submit)", d->ring.depth());
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
-    d->dksh_dir = dir && dir[0] ? dir : "/switch/nxport-yoshi/dksh";
+    d->dksh_dir = dir && dir[0] ? std::string(dir) : nwii::nx::title::path("dksh");
     mkdir("sdmc:/nxport/spv", 0777);
     if (const auto* pk = nwii::runtime::nxpak::init_for(d->dksh_dir))  // shaders.nxpak next to the DKSH folder (NWIIU_NX_PAK=0 disables)
         nwii::nx::log("nxpak: %s/shaders.nxpak open, %zu entries, %llu bytes", pk->root().string().c_str(), pk->count(),
@@ -1070,18 +1071,47 @@ void* SDL_MapGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t, bool 
 void SDL_UnmapGPUTransferBuffer(SDL_GPUDevice*, SDL_GPUTransferBuffer*) {}
 
 // ---------------------------------------------------------------- shaders / pipelines
+// nxprewarm (default off): NWIIU_NX_SHADER_PREFETCH=1 hashes the SPIR-V and reads the packed DKSH BEFORE the global
+// lock (SDL_CreateGPUShader from the prewarm threads), so the SD read of one worker no longer blocks the others' pipeline
+// creation; the lock only covers the code allocation + dkShaderInitialize. NWIIU_NX_PREWARM_STATS=1 logs the lock wait /
+// hold, the unlocked prefetch time and the pack reader counters ("nxprewarm:" lines).
+namespace {
+const bool g_shader_prefetch = nx_env_on("NWIIU_NX_SHADER_PREFETCH");
+const bool g_prewarm_stats = nx_env_on("NWIIU_NX_PREWARM_STATS");
+struct PrewarmStats {
+    std::atomic<uint64_t> calls{0}, lock_wait_us{0}, lock_hold_us{0}, prefetch_us{0}, prefetched{0}, dup{0};
+};
+PrewarmStats g_pws;
+struct ShaderPrefetch {  // the packed DKSH read ahead of the lock (whole entry decoded, control + code)
+    bool have = false;
+    uint64_t hash = 0, key = 0;
+    std::vector<uint8_t> file;
+    size_t total = 0;
+};
+uint64_t pws_us() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+
+static uint64_t shader_key_of(uint64_t hash, int kind) {
+    return hash ^ (kind == 0 ? 0 : kind == 1 ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full);
+}
+
 // kind: 0 vertex, 1 fragment, 2 compute. The DKSH is <fnv1a64(SPIR-V)>.<vert|frag|comp>.dksh.
-static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t code_size, int kind) {
+static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t code_size, int kind,
+                                  ShaderPrefetch* pre = nullptr) {
     const bool vertex = kind == 0;
     if (code_size == 0) {
         ++d->stats.shader_misses;
         set_error("nx: empty SPIR-V (GLSL not compiled offline yet, see sdmc:/nxport/glsl)");
         return nullptr;
     }
-    const uint64_t hash = dkmap::code_hash({code, code_size});
-    const uint64_t key = hash ^ (kind == 0 ? 0 : kind == 1 ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full);
+    const uint64_t hash = pre ? pre->hash : dkmap::code_hash({code, code_size});
+    const uint64_t key = shader_key_of(hash, kind);
     if (auto it = d->shaders.find(key); it != d->shaders.end()) {
         ++it->second->refs;
+        if (pre) g_pws.dup.fetch_add(1, std::memory_order_relaxed);
         return it->second;
     }
     char hex[17];
@@ -1093,7 +1123,10 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     namespace pk = nwii::runtime::nxpak;
     const pk::Reader* pak = pk::global();
     const pk::Entry* pe = nullptr;
-    if (pak) {
+    const bool prefetched = pre != nullptr && pre->have;
+    if (prefetched) {
+        // read ahead of the lock: whole decoded entry, handled like a zstd / loose file below
+    } else if (pak) {
         const std::string k = pak->key_for(path);
         if (!k.empty()) pe = pak->find(k);
         if (!pe) pak->note_miss();
@@ -1101,7 +1134,10 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     std::vector<uint8_t> file;       // whole DKSH (loose / zstd) or just header+control (raw pack entry)
     size_t total = 0;                // full DKSH size
     bool raw_pack = false;
-    if (pe) {
+    if (prefetched) {
+        file = std::move(pre->file);
+        total = pre->total;
+    } else if (pe) {
         raw_pack = pk::Reader::is_raw(*pe);
         total = pe->raw_len;
         if (raw_pack) {
@@ -1248,9 +1284,68 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     return s;
 }
 
+static void pws_log(const char* why) {
+    const auto st = nwii::runtime::nxpak::global() ? nwii::runtime::nxpak::global()->stats()
+                                                  : nwii::runtime::nxpak::Reader::Stats{};
+    nwii::nx::log("nxprewarm: %s calls=%llu prefetched=%llu dup=%llu lock_wait_ms=%llu lock_hold_ms=%llu prefetch_ms=%llu "
+                  "pack reads=%llu read_ms=%llu read_max_ms=%llu reader_wait_ms=%llu bytes=%llu",
+                  why, static_cast<unsigned long long>(g_pws.calls.load()),
+                  static_cast<unsigned long long>(g_pws.prefetched.load()), static_cast<unsigned long long>(g_pws.dup.load()),
+                  static_cast<unsigned long long>(g_pws.lock_wait_us.load() / 1000),
+                  static_cast<unsigned long long>(g_pws.lock_hold_us.load() / 1000),
+                  static_cast<unsigned long long>(g_pws.prefetch_us.load() / 1000),
+                  static_cast<unsigned long long>(st.reads), static_cast<unsigned long long>(st.read_us / 1000),
+                  static_cast<unsigned long long>(st.read_max_us / 1000),
+                  static_cast<unsigned long long>(st.wait_us / 1000), static_cast<unsigned long long>(st.bytes));
+}
+
+extern "C++" void nx_sdl_gpu_prewarm_stats(const char* why) {
+    if (g_prewarm_stats) pws_log(why);
+}
+
 SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice* d, const SDL_GPUShaderCreateInfo* info) {
+    const int kind = info->stage == SDL_GPU_SHADERSTAGE_VERTEX ? 0 : 1;
+    if (!g_shader_prefetch && !g_prewarm_stats) {
+        NX_LOCK;
+        return load_shader(d, info->code, info->code_size, kind);
+    }
+    ShaderPrefetch pre;
+    const uint64_t t0 = pws_us();
+    if (g_shader_prefetch && info->code_size != 0) {
+        pre.hash = dkmap::code_hash({info->code, info->code_size});
+        pre.key = shader_key_of(pre.hash, kind);
+        bool known;
+        {
+            NX_LOCK;
+            known = d->shaders.count(pre.key) != 0;
+        }
+        namespace pk = nwii::runtime::nxpak;
+        if (!known) {
+            if (const pk::Reader* pak = pk::global()) {
+                char hex[17];
+                dkmap::hex16(pre.hash, hex);
+                const std::string path = d->dksh_dir + "/" + hex + "." + (kind == 0 ? "vert" : "frag") + ".dksh";
+                const std::string k = pak->key_for(path);
+                if (const pk::Entry* pe = k.empty() ? nullptr : pak->find(k)) {
+                    if (pak->read(*pe, pre.file)) {
+                        pre.total = pe->raw_len;
+                        pre.have = true;
+                        g_pws.prefetched.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    }
+    const uint64_t t1 = pws_us();
+    g_pws.prefetch_us.fetch_add(t1 - t0, std::memory_order_relaxed);
     NX_LOCK;
-    return load_shader(d, info->code, info->code_size, info->stage == SDL_GPU_SHADERSTAGE_VERTEX ? 0 : 1);
+    const uint64_t t2 = pws_us();
+    SDL_GPUShader* s = load_shader(d, info->code, info->code_size, kind, pre.hash != 0 ? &pre : nullptr);
+    const uint64_t t3 = pws_us();
+    g_pws.lock_wait_us.fetch_add(t2 - t1, std::memory_order_relaxed);
+    g_pws.lock_hold_us.fetch_add(t3 - t2, std::memory_order_relaxed);
+    if (g_prewarm_stats && g_pws.calls.fetch_add(1, std::memory_order_relaxed) % 2000 == 1999) pws_log("progress");
+    return s;
 }
 
 void SDL_ReleaseGPUShader(SDL_GPUDevice*, SDL_GPUShader* s) {

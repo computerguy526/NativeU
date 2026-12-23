@@ -20,6 +20,10 @@ int main() {
     CHECK(dir_name("pipe\n") == "pipe");           // entry.txt line end
     CHECK(dir_name(std::string(80, 'x').c_str()).size() == 32);
     CHECK(sizeof(kFiles) / sizeof(kFiles[0]) == 6);
+    CHECK(file_for("yoshi_log.txt", "yoshi") == "yoshi_log.txt");   // first port unchanged
+    CHECK(file_for("yoshi_log.txt", "pmcs") == "pmcs_log.txt");     // pmcs13: Color Splash NRO
+    CHECK(file_for("stderr.txt", "pmcs") == "stderr.txt");
+    CHECK(file_for("yoshi_log.txt", "") == "yoshi_log.txt");
     if (g_failures) { std::fprintf(stderr, "nx_entry_logs_test: %d failures\n", g_failures); return 1; }
     std::puts("nx_entry_logs_test ok");
     return 0;

@@ -7,6 +7,7 @@
 #include "runtime/write_gen.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,36 @@ void commit_guest(uint8_t* arena, uint64_t address, uint64_t size) {
     if (!g_commit_hooks.commit(arena + (uint64_t{1} << 20) + address, size)) {
         throw std::runtime_error("guest memory commit failed (out of memory)");
     }
+}
+// pmwin memory_commit.h ArenaCheckOnly + accounting.
+thread_local bool t_check_only = false;
+std::atomic<uint64_t> g_validate_commits{0}, g_validate_bytes{0}, g_touch_commits{0}, g_check_only_skips{0},
+    g_check_only_skipped_bytes{0}, g_largest_validate{0};
+std::atomic<int> g_big_lines{0};
+void log_big(const char* what, uint64_t address, uint64_t size, uint32_t pc) {
+    if (g_commit_hooks.log_big_bytes == 0 || size < g_commit_hooks.log_big_bytes) return;
+    if (g_big_lines.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+    std::fprintf(stderr, "pmwin: %s guest %08llX +%llu MiB pc=%08X\n", what, static_cast<unsigned long long>(address),
+                 static_cast<unsigned long long>(size >> 20), pc);
+}
+// A validate (validate_slow / validate_range_slow) is about to hand the range to a caller that may dereference it.
+// Returns true when it backed the bytes (false: empty or a check-only scope; nxfault marks only backed bytes).
+bool commit_validated(uint8_t* arena, uint64_t address, uint64_t size, uint32_t pc) {
+    if (size == 0) return false;
+    if (t_check_only && g_commit_hooks.check_only_scopes) {
+        g_check_only_skips.fetch_add(1, std::memory_order_relaxed);
+        g_check_only_skipped_bytes.fetch_add(size, std::memory_order_relaxed);
+        log_big("check-only validate (nothing backed)", address, size, pc);
+        return false;
+    }
+    log_big("validate backs", address, size, pc);
+    commit_guest(arena, address, size);
+    g_validate_commits.fetch_add(1, std::memory_order_relaxed);
+    g_validate_bytes.fetch_add(size, std::memory_order_relaxed);
+    uint64_t seen = g_largest_validate.load(std::memory_order_relaxed);
+    while (size > seen && !g_largest_validate.compare_exchange_weak(seen, size, std::memory_order_relaxed)) {
+    }
+    return true;
 }
 // Separate from the read/write flags. A touched, wholly executable page
 // allows an aligned instruction fetch without a second mapping lookup.
@@ -200,6 +231,27 @@ NWII_FORCE_INLINE bool legacy_fast(const std::atomic<uint8_t>* perms, const std:
 
 void set_arena_commit_hooks(const ArenaCommitHooks& hooks) { g_commit_hooks = hooks; }
 const ArenaCommitHooks& arena_commit_hooks() { return g_commit_hooks; }
+
+ArenaCheckOnly::ArenaCheckOnly() : previous_(t_check_only) { t_check_only = true; }
+ArenaCheckOnly::~ArenaCheckOnly() { t_check_only = previous_; }
+
+ArenaCommitStats arena_commit_stats() {
+    ArenaCommitStats out;
+    out.validate_commits = g_validate_commits.load(std::memory_order_relaxed);
+    out.validate_bytes = g_validate_bytes.load(std::memory_order_relaxed);
+    out.touch_commits = g_touch_commits.load(std::memory_order_relaxed);
+    out.check_only_skips = g_check_only_skips.load(std::memory_order_relaxed);
+    out.check_only_skipped_bytes = g_check_only_skipped_bytes.load(std::memory_order_relaxed);
+    out.largest_validate = g_largest_validate.load(std::memory_order_relaxed);
+    return out;
+}
+
+void reset_arena_commit_stats() {
+    for (auto* c : {&g_validate_commits, &g_validate_bytes, &g_touch_commits, &g_check_only_skips,
+                    &g_check_only_skipped_bytes, &g_largest_validate})
+        c->store(0, std::memory_order_relaxed);
+    g_big_lines.store(0, std::memory_order_relaxed);
+}
 
 GmemMode GuestMemory::mode_from_env() {
     const char* v = std::getenv("NWIIU_GMEM_FAST");
@@ -554,8 +606,8 @@ void GuestMemory::validate_slow(uint32_t address, uint32_t width, uint32_t pc,
     check(address, width, pc, access);
     // nxmem: the caller dereferences the arena next; back the bytes first (policy touch).
     if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
-        commit_guest(arena_, address, width);
-        if (fault_on()) visit_bytes(address, width, 0, fault::FaultCommitted{});  // nxfault
+        if (commit_validated(arena_, address, width, pc) && fault_on())
+            visit_bytes(address, width, 0, fault::FaultCommitted{});  // nxfault
     }
 }
 
@@ -604,8 +656,8 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
         if (current == end) {
             // nxmem: the range is valid and the caller dereferences the arena next (policy touch: back it).
             if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
-                commit_guest(arena_, address, size);
-                if (fault_on()) visit_bytes(address, size, 0, fault::FaultCommitted{});  // nxfault
+                if (commit_validated(arena_, address, size, pc) && fault_on())
+                    visit_bytes(address, size, 0, fault::FaultCommitted{});  // nxfault
             }
             return;
         }
@@ -710,6 +762,7 @@ void GuestMemory::touch_page(uint32_t page_index) {
     // nxmem: a touched page is dereferenced through the arena from now on (fast bits, page()): back it first.
     if (commit_on_touch() && !t_fault_marking && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0) {
         commit_guest(arena_, uint64_t{page_index} << 12, kPageSize);
+        g_touch_commits.fetch_add(1, std::memory_order_relaxed);
         if (fault_on()) visit_bytes(page_index << 12, kPageSize, 0, fault::FaultCommitted{});  // nxfault
     }
     uint8_t bits = kTouched;

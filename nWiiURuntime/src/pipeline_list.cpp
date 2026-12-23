@@ -382,6 +382,40 @@ std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,
     return {got.begin(), got.end()};
 }
 
+std::vector<uint64_t> priority_ids_from_use_log(const std::vector<PipelineRecord>& records,
+                                                std::string_view text, size_t max_distinct) {
+    using Key = std::tuple<uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, std::array<uint32_t, 7>>;
+    std::map<Key, std::vector<uint64_t>> by_key;
+    for (const auto& r : records) {
+        by_key[{r.pipeline_hash, r.blend_word, r.format_pack, r.raster_key, r.mrt_masks, r.mrt_blend}]
+            .push_back(record_identity(r));
+    }
+    std::set<uint64_t> got;
+    std::set<std::string> seen;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos) eol = text.size();
+        const std::string line(text.substr(pos, eol - pos));
+        pos = eol + 1;
+        const auto at = line.find("PIPELINE-USED hash=");
+        if (at == std::string::npos) continue;
+        unsigned long long hash = 0, fmt = 0, raster = 0;
+        unsigned blend = 0, mrt = 0, b[7] = {};
+        if (std::sscanf(line.c_str() + at,
+                        "PIPELINE-USED hash=%16llx blend=%8x fmt=%16llx raster=%16llx mrt=%8x "
+                        "b=%8x%8x%8x%8x%8x%8x%8x",
+                        &hash, &blend, &fmt, &raster, &mrt, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6]) != 12) {
+            continue;
+        }
+        if (!seen.insert(line.substr(at)).second) continue;
+        if (max_distinct != 0 && seen.size() > max_distinct) break;
+        const Key k{hash, blend, fmt, raster, mrt, {b[0], b[1], b[2], b[3], b[4], b[5], b[6]}};
+        if (const auto it = by_key.find(k); it != by_key.end()) got.insert(it->second.begin(), it->second.end());
+    }
+    return {got.begin(), got.end()};
+}
+
 std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>& sources) {
     std::vector<PipelineRecord> out;
     std::map<std::vector<uint8_t>, size_t> index;
