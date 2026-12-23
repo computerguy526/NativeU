@@ -23,6 +23,8 @@
 
 #include <memory>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -1363,6 +1365,55 @@ uint64_t shader_fingerprint(const Mem& mem, uint32_t descriptor,
     return h;
 }
 
+// The renderer's parsed fetch rates per fetch shader. Every byte of the
+// program is compared on lookup; no guest pointer is retained.
+struct FetchRateEntry {
+    std::vector<uint8_t> program;
+    std::vector<LatteFetchRate> rates;
+};
+using FetchRateCache = std::map<uint32_t, FetchRateEntry>;
+
+// `size` (1..0x10000) program bytes at `address`. nxF3a `bulk`
+// (NWIIU_NX_SHADER_BULK): compare the live span with the stored copy instead
+// of copying the program out first; a refused span takes the copy path.
+template <class Mem>
+const std::vector<LatteFetchRate>& cached_fetch_rates(const Mem& mem, FetchRateCache& cache,
+                                                      std::vector<uint8_t>& scratch, uint32_t fs,
+                                                      uint32_t address, uint32_t size, bool bulk) {
+    if constexpr (requires { mem.live_span(address, uint64_t{size}); }) {
+        if (bulk) {
+            const uint8_t* live = mem.live_span(address, uint64_t{size});
+            const auto it = live != nullptr ? cache.find(fs) : cache.end();
+            if (it != cache.end() && it->second.program.size() == size &&
+                std::memcmp(it->second.program.data(), live, size) == 0)
+                return it->second.rates;
+        }
+    }
+    scratch.resize(size);
+    mem.read_bytes(address, scratch, 0);
+    if (cache.size() > 4096) cache.clear();
+    auto& e = cache[fs];
+    if (e.program != scratch) {
+        e.rates = latte_fetch_rates(scratch);
+        e.program.swap(scratch);
+    }
+    return e.rates;
+}
+
+// nxF3a: a program's descriptor and code as private copies, so a stored hash
+// is the hash of exactly the stored bytes (the guest may write live memory).
+struct ShaderCopyMem {
+    uint32_t descriptor{};
+    const uint8_t* desc{};
+    uint32_t desc_bytes{};
+    uint32_t data{};
+    const uint8_t* program{};
+    uint32_t read32(uint32_t a, uint32_t) const {
+        const uint8_t* q = a - descriptor < desc_bytes ? desc + (a - descriptor) : program + (a - data);
+        return (uint32_t{q[0]} << 24) | (uint32_t{q[1]} << 16) | (uint32_t{q[2]} << 8) | uint32_t{q[3]};
+    }
+};
+
 struct ShaderMemoStats {
     uint64_t hits{};      // component lookups answered from the memo
     uint64_t rehashes{};  // component hashes computed
@@ -1436,6 +1487,23 @@ public:
         gen_verify_ = verify;
         gen_counters_ = counters;
     }
+    // nxF3a NWIIU_NX_SHADER_BULK (default off), needs `mem.live_span`:
+    //  - the descriptor compare / copy above use the live span;
+    //  - fetch shaders (kind 2) keep their descriptor and program bytes, and
+    //    equal live bytes = the stored hash, on every draw, without nxgen.
+    // Anything the span refuses, and a program above kFetchProgramCap, takes
+    // the word path. `verify` re-hashes every fetch reuse (counted in the
+    // shader kind's checked / bad).
+    void set_bulk(bool on, bool verify = false, wgen::KindCounters* counters = nullptr) {
+        bulk_ = on;
+        bulk_verify_ = verify;
+        bulk_counters_ = counters;
+    }
+    bool bulk() const { return bulk_; }
+    // Fetch-shader byte memo (read by the guest thread for the nxgen line).
+    uint64_t fetch_hits() const { return fetch_hits_.load(std::memory_order_relaxed); }
+    uint64_t fetch_fresh() const { return fetch_fresh_.load(std::memory_order_relaxed); }
+    static constexpr uint32_t kFetchProgramCap = 1024;
     // Render thread, per command (~0u = bytes are read now: sync mode).
     void set_gen_epoch(uint32_t epoch) { gen_epoch_ = epoch; }
     // Descriptor bytes an entry covers: registers, size word, data word.
@@ -1455,12 +1523,23 @@ private:
         uint32_t gen_prog{};
         uint32_t desc_bytes{};
         std::array<uint8_t, kDescBytes> desc{};  // raw (big-endian) descriptor bytes
+        // nxF3a fetch byte memo: the program bytes `hash` was taken from
+        // (empty = not a byte-memo entry); `desc` holds its descriptor.
+        std::vector<uint8_t> program;
     };
     // The descriptor's first `bytes` bytes, raw, the way the hash reads them.
     template <class Mem>
-    static bool descriptor_equal(const Mem& mem, uint32_t descriptor, uint32_t bytes,
-                                 const uint8_t* stored) {
-        if (const auto* object = shader_span(mem, descriptor, bytes))
+    const uint8_t* descriptor_span(const Mem& mem, uint32_t descriptor, uint32_t bytes) const {
+        if constexpr (requires { mem.live_span(descriptor, uint64_t{bytes}); }) {
+            if (bulk_)
+                if (const uint8_t* p = mem.live_span(descriptor, uint64_t{bytes})) return p;
+        }
+        return shader_span(mem, descriptor, bytes);
+    }
+    template <class Mem>
+    bool descriptor_equal(const Mem& mem, uint32_t descriptor, uint32_t bytes,
+                                 const uint8_t* stored) const {
+        if (const auto* object = descriptor_span(mem, descriptor, bytes))
             return std::memcmp(object, stored, bytes) == 0;
         for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
             const uint32_t v = (uint32_t{stored[i]} << 24) | (uint32_t{stored[i + 1]} << 16) |
@@ -1470,8 +1549,8 @@ private:
         return true;
     }
     template <class Mem>
-    static void descriptor_copy(const Mem& mem, uint32_t descriptor, uint32_t bytes, uint8_t* out) {
-        if (const auto* object = shader_span(mem, descriptor, bytes)) {
+    void descriptor_copy(const Mem& mem, uint32_t descriptor, uint32_t bytes, uint8_t* out) const {
+        if (const auto* object = descriptor_span(mem, descriptor, bytes)) {
             std::memcpy(out, object, bytes);
             return;
         }
@@ -1486,6 +1565,10 @@ private:
     template <class Mem>
     uint64_t component(const Mem& mem, uint32_t descriptor,
                        const ShaderLayout& l, uint32_t kind, uint64_t swap) {
+        if constexpr (requires { mem.live_span(descriptor, uint64_t{4}); }) {
+            uint64_t bytes_hash = 0;
+            if (kind == 2 && bulk_ && fetch_by_bytes(mem, descriptor, l, swap, bytes_hash)) return bytes_hash;
+        }
         const uint32_t desc_bytes = descriptor_bytes(l);
         if (gen_map_ == nullptr || kind == 2 || desc_bytes > kDescBytes || (desc_bytes & 3) != 0 ||
             !gen_map_->usable())
@@ -1565,6 +1648,63 @@ private:
         }
         return hash;
     }
+    // nxF3a: false = not handled (a span refused, or the program is empty or
+    // above the cap): the caller takes the word path.
+    template <class Mem>
+    bool fetch_by_bytes(const Mem& mem, uint32_t descriptor, const ShaderLayout& l,
+                        uint64_t swap, uint64_t& out) {
+        const uint32_t desc_bytes = descriptor_bytes(l);
+        const uint8_t* desc = mem.live_span(descriptor, uint64_t{desc_bytes});
+        if (desc == nullptr || desc_bytes > kDescBytes) return false;
+        const auto key = std::pair{descriptor, uint32_t{2}};
+        const auto it = map_.find(key);
+        if (it != map_.end() && !it->second.program.empty() && it->second.desc_bytes == desc_bytes &&
+            std::memcmp(desc, it->second.desc.data(), desc_bytes) == 0) {
+            const Entry& e = it->second;
+            const uint8_t* program = mem.live_span(e.ranges[1].begin, uint64_t{e.program.size()});
+            if (program != nullptr && std::memcmp(program, e.program.data(), e.program.size()) == 0) {
+                if (bulk_verify_ && bulk_counters_ != nullptr) {
+                    wgen::KindCounters::inc(bulk_counters_->checked[wgen::kShader]);
+                    const uint64_t fresh = shader_component_hash(mem, descriptor, l);
+                    if (fresh != e.hash) {
+                        wgen::KindCounters::inc(bulk_counters_->bad[wgen::kShader]);
+                        if (wgen::mismatch_log_slot())
+                            std::fprintf(stderr, "nxgen-mismatch kind=shader addr=%08X size=%zu fetch-bytes swap=%llu\n",
+                                         e.ranges[1].begin, e.program.size(), static_cast<unsigned long long>(swap));
+                        map_.erase(key);
+                        out = fresh;
+                        return true;
+                    }
+                }
+                ++stats_.hits;
+                fetch_hits_.fetch_add(1, std::memory_order_relaxed);
+                out = e.hash;
+                return true;
+            }
+        }
+        Entry e;
+        std::memcpy(e.desc.data(), desc, desc_bytes);
+        e.desc_bytes = desc_bytes;
+        const uint32_t size = be32(e.desc.data() + l.size_offset);
+        const uint32_t data = be32(e.desc.data() + l.data_offset);
+        if (size > kFetchProgramCap || size < 4) return false;
+        const uint32_t words = size & ~3u;
+        const uint8_t* program = mem.live_span(data, uint64_t{words});
+        if (program == nullptr) return false;
+        e.program.assign(program, program + words);
+        e.hash = shader_component_hash(
+            ShaderCopyMem{descriptor, e.desc.data(), desc_bytes, data, e.program.data()}, descriptor, l);
+        // never a fingerprint hit: if a later draw has to take the word path,
+        // it hashes again instead of trusting an unfingerprinted entry
+        e.swap = ~uint64_t{0};
+        e.ranges[0] = {descriptor, descriptor + desc_bytes};
+        e.ranges[1] = {data, data + size};
+        ++stats_.rehashes;
+        fetch_fresh_.fetch_add(1, std::memory_order_relaxed);
+        out = e.hash;
+        map_[key] = std::move(e);
+        return true;
+    }
     static uint32_t be32(const uint8_t* p) {
         return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | uint32_t{p[3]};
     }
@@ -1617,6 +1757,9 @@ private:
     bool gen_fast_{}, gen_verify_{};
     wgen::KindCounters* gen_counters_{};
     uint32_t gen_epoch_{~0u};
+    bool bulk_{}, bulk_verify_{};
+    wgen::KindCounters* bulk_counters_{};
+    std::atomic<uint64_t> fetch_hits_{}, fetch_fresh_{};
 };
 
 // NWIIU_TRANSLATION_CAP: in-memory translation memo size. Unset, invalid or

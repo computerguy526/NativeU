@@ -909,6 +909,12 @@ public:
         }
         return false;
     }
+    // True when no captured range covers any byte of [address, address + size).
+    // nxF3a: a range inside the cached gap is answered without the linear scan.
+    bool clear_of(uint32_t address, uint64_t size) const {
+        if (size && address >= gap_begin_ && address + size <= gap_end_) return true;
+        return !overlaps(address, size);
+    }
     // index of the range that served the last successful find()
     size_t last() const { return last_; }
     const uint8_t* find(uint32_t address, uint64_t size) const {

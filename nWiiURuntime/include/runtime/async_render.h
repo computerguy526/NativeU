@@ -444,6 +444,16 @@ public:
             return nullptr;
         return live_.fast_read_span(address, size);
     }
+    // nxF3a (NWIIU_NX_SHADER_BULK): the live bytes of a whole range, only when
+    // every read32 of it would come from live memory too: no snapshot, no
+    // verify, no captured byte in the range, every page fast-readable. Null
+    // otherwise (the caller reads word by word). Borrow for one compare / copy.
+    const uint8_t* live_span(uint32_t address, uint64_t size) const {
+        if (size == 0 || snapshot_ != nullptr || check_ != nullptr ||
+            (overlay_ != nullptr && !overlay_->clear_of(address, size)))
+            return nullptr;
+        return live_.fast_read_span(address, size);
+    }
     // A captured contiguous span is immutable for this command's lifetime.
     // Signatures can hash it directly without copying the draw data again.
     const uint8_t* flat_span(uint32_t address, uint64_t size) const {
