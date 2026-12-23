@@ -14,6 +14,13 @@ lean_guard      = true
 
 [hle_hooks]
 "0233C76C" = "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=0233CB44)"
+# pmload 2026-12-23: the single-file .lz loader (function 0233B774, fs::Manager loadDoneManager thread: data/*.elf.lz,
+# *.bfres.lz, Effect/*.ptcl.lz, messages) inlines the same LZ11 loop twice behind the byte flag at 100B5180 (fast-copy
+# variant 0233B7E4, byte-copy variant 0233BA8C). In place: stream at dst + [obj+28C]. Both exit to 0233B7A0 (re-loads
+# dst/len from the object, DCFlushRange, optional delay loop, return), so dst may be left in r3 (the fast variant
+# advances r30 instead, so NWIIU_HLE_LZ11=verify reports r3 on 0233B7E4; output bytes are what it checks).
+"0233B7E4" = "Lz11Loop(src=r7,skip=8,cur=r26,dst=r3,len=r31,exit=0233B7A0)"
+"0233BA8C" = "Lz11Loop(src=r7,skip=8,cur=r7,dst=r3,len=r31,exit=0233B7A0)"
 # nxtaskwait 2026-12-23: sys::task::Manager workers (loop 025E20D0: run_queued_task(mgr); while (!mgr->quit@77)
 # { OSYieldThread(); run_queued_task(mgr); }) poll the queue head [[mgr+14]] all the time; pushes run under the
 # manager's OSFastMutex at mgr+3C (submit 025E2A24/2A74/2A8C). Same idea as Cemu's "Improve Performance" pack
