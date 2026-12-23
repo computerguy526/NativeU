@@ -17,7 +17,11 @@
 // The arena plays Horizon (memory_commit.h hooks): the guest part starts
 // PROT_NONE and the commit hook opens 64 KiB granules, so on this Mac the
 // unchecked accesses fault exactly where the Switch window would.
-// Regenerate the fixture: NWIIU_REGEN_FIXTURE=1 ./fault_access_test, rebuild.
+// Regenerate the fixture: NWIIU_REGEN_FIXTURE=1 ./fault_access_test, rebuild
+// (and NWIIU_REGEN_FIXTURE=1 ./fault_access_combo_test for the combo fixture).
+#ifndef NWIIU_FAULT_COMBO
+#define NWIIU_FAULT_COMBO 0
+#endif
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "runtime/execution_image.h"
@@ -145,6 +149,9 @@ nwiiu::recomp::NativeBlockOptions pinned_options(bool fault) {
     o.batch_accounting = o.lean_pc = true;
     o.chain = o.lean_guard = o.fast_guard = o.pinned_args = true;
     o.fault_access = fault;
+    // best7p combo build (fault_access_combo_test): the same cases with --lean-pc2 and --psq-gqr0 on in both
+    // the reference and the fault blocks (the options the best7p NRO ships together).
+    o.lean_pc2 = o.psq_gqr0 = NWIIU_FAULT_COMBO != 0;
     return o;
 }
 
@@ -192,7 +199,7 @@ void test_generator() {
         const std::string fault = function_text(generated, "fa_fault_" + std::to_string(i) + "_p");
         test::require(plain.find("pin::fault::") == std::string::npos, "checked flavour names no fault view");
         const bool fallback = plain.find("pin::spill(") != std::string::npos;
-        test::require(fallback == (std::string(all[i].name) == "lswi" || std::string(all[i].name) == "psq_l"),
+        test::require(fallback == (std::string(all[i].name) == "lswi" || (!NWIIU_FAULT_COMBO && std::string(all[i].name) == "psq_l")),
                       std::string("pinned form exactly where pin-safe: ") + all[i].name);
         if (fallback) {
             test::require(fault == plain.substr(0, plain.size()) || fault.find("pin::fault::") == std::string::npos,
@@ -422,7 +429,7 @@ void test_execution() {
     size_t runs = 0, aborts = 0;
     for (size_t i = 0; i < all.size(); ++i) {
         const Case& c = all[i];
-        const bool fallback = std::string(c.name) == "lswi" || std::string(c.name) == "psq_l";
+        const bool fallback = std::string(c.name) == "lswi" || (!NWIIU_FAULT_COMBO && std::string(c.name) == "psq_l");
         for (const Scenario scenario : {kNone, kFormUnmapped, kProbeUnmapped, kFormFresh}) {
             for (int variant = 0; variant < 4; ++variant) {
                 const Inputs in = make_inputs(variant, i);

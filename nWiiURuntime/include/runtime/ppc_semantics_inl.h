@@ -1861,6 +1861,84 @@ NWII_PPC_INLINE void psq_stu(CPUContext& cpu, GuestMemory& memory, uint32_t frs,
     cpu.gpr[ra] = address;
 }
 
+// nxpsq0 (recompiler --psq-gqr0): the GQR0 float form of psq_l/psq_lu/psq_st/psq_stu as plain inline
+// loads/stores (Cemu emits the same for GQR0). The fast arm runs only when
+//   1. GQR0's type for this direction is a float type (0-3: psq_read's default case / psq_write's
+//      `type < 4` case, where the scale is ignored), and
+//   2. the whole access (8 bytes, 4 with W) passes the inline fast-page test, so it cannot fault, reach a
+//      slow path or hit a watched page (watched pages never carry the fast bits).
+// Under both, the generic helper's validate_range and its one or two 32-bit accesses have no other effect,
+// so the result is the helper's bit for bit: the same float -> double / double -> float expression per lane
+// (an sNaN is quieted by the same conversion), the lanes in address order. Otherwise they return false
+// having touched nothing (no register, no memory, no pc) and the generated code calls psq_*_miss, the
+// generic helper at the same address, which keeps every fault (pc, count, address, width), watch callback
+// and slow-path effect exactly as before. The fast arm never advances cpu.pc and never writes rA: the
+// generated code does both (the pc per --batch-accounting / --lean-pc).
+template <bool W>
+NWII_FORCE_INLINE bool psq_l_gqr0(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t address,
+                                  uint32_t pc) {
+    if (psq_type(cpu.gqr[0], true) >= 4) return false;
+    if constexpr (W) {
+        if (!memory.template fast_span_ok<uint32_t>(address, false)) [[unlikely]] return false;
+        const uint32_t word = memory.read32(address, pc);
+        cpu.fpr[frt][0] = std::bit_cast<uint64_t>(static_cast<double>(std::bit_cast<float>(word)));
+        cpu.fpr[frt][1] = std::bit_cast<uint64_t>(1.0);
+    } else {
+        if (!memory.template fast_span_ok<uint64_t>(address, false)) [[unlikely]] return false;
+        // read64 is big-endian: the high word is the lane at `address`.
+        const uint64_t pair = memory.read64(address, pc);
+        const double ps0 = static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(pair >> 32)));
+        const double ps1 = static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(pair)));
+        cpu.fpr[frt][0] = std::bit_cast<uint64_t>(ps0);
+        cpu.fpr[frt][1] = std::bit_cast<uint64_t>(ps1);
+    }
+    return true;
+}
+
+template <bool W>
+NWII_FORCE_INLINE bool psq_st_gqr0(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t address,
+                                   uint32_t pc) {
+    if (psq_type(cpu.gqr[0], false) >= 4) return false;
+    if constexpr (W) {
+        if (!memory.template fast_span_ok<uint32_t>(address, true)) [[unlikely]] return false;
+        const float ps0 = static_cast<float>(std::bit_cast<double>(cpu.fpr[frs][0]));
+        memory.write32(address, std::bit_cast<uint32_t>(ps0), pc);
+    } else {
+        if (!memory.template fast_span_ok<uint64_t>(address, true)) [[unlikely]] return false;
+        const float ps0 = static_cast<float>(std::bit_cast<double>(cpu.fpr[frs][0]));
+        const float ps1 = static_cast<float>(std::bit_cast<double>(cpu.fpr[frs][1]));
+        // One big-endian 64-bit store = lane 0 at `address`, lane 1 at `address + 4`.
+        memory.write64(address, uint64_t{std::bit_cast<uint32_t>(ps0)} << 32 | std::bit_cast<uint32_t>(ps1),
+                       pc);
+    }
+    return true;
+}
+
+// The miss arm: the generic helper on GQR0 at the already computed address (ra = 0, displacement = the
+// address: effective_address gives it back unchanged), out of line and cold. It advances cpu.pc like the
+// helper; rA of the update forms is written by the generated code afterwards, as psq_lu/psq_stu do.
+// Over the pinned views (pinned_args.h) it hands only the real context to the real helper: the address is
+// already computed and the helper reads no GPR (ra = 0), so no pinned register is needed or left stale.
+#ifndef NWII_PPC_INL_REINCLUDE
+template <bool W>
+NWII_COLD_PATH void psq_l_miss(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t address) {
+    psq_l(cpu, memory, frt, 0, W, 0, static_cast<int32_t>(address));
+}
+template <bool W>
+NWII_COLD_PATH void psq_st_miss(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t address) {
+    psq_st(cpu, memory, frs, 0, W, 0, static_cast<int32_t>(address));
+}
+#elif !defined(NWII_PPC_NOPC_REINCLUDE)  // lean-pc2 keeps psq sites as emitted: no PcView copy needed
+template <bool W>
+NWII_FORCE_INLINE void psq_l_miss(CPUContext& cpu, GuestMemory&, uint32_t frt, uint32_t address) {
+    ::nwii::runtime::ppc::psq_l_miss<W>(cpu.real, ::nwii::runtime::pin::memory_object(), frt, address);
+}
+template <bool W>
+NWII_FORCE_INLINE void psq_st_miss(CPUContext& cpu, GuestMemory&, uint32_t frs, uint32_t address) {
+    ::nwii::runtime::ppc::psq_st_miss<W>(cpu.real, ::nwii::runtime::pin::memory_object(), frs, address);
+}
+#endif
+
 NWII_PPC_INLINE uint32_t relocated_branch_target(const GuestMemory& memory, uint32_t address,
                                  uint32_t original, uint32_t fallback) {
     const uint32_t current = memory.read32(address, address);

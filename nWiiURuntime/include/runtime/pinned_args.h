@@ -343,6 +343,12 @@ public:
         }
         slow_write64(address, value, pc);
     }
+    // nxpsq0 (--psq-gqr0): the access-wide fast test of psq_l_gqr0 / psq_st_gqr0 (the in-page form of
+    // GuestMemory::fast_span_ok: the view has no span bits). True = read64/write64 above take their fast arm.
+    template <class T>
+    NWII_PIN_ALWAYS_INLINE bool fast_span_ok(uint32_t address, bool write) const {
+        return fast(address, write ? kFastWrite : kFastRead, sizeof(T));
+    }
     // Rare helpers (dcbz, lwarx/stwcx., string moves): the real object.
     void validate(uint32_t address, uint32_t width, uint32_t pc,
                   MemoryAccess access) const {

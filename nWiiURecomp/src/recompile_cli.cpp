@@ -268,6 +268,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> lean_pc;
     std::optional<bool> lean_pc2;
     std::optional<bool> bail_miss;
+    std::optional<bool> psq_gqr0;
     std::optional<bool> hot_layout;
     std::string_view hot_order_path;
     bool hot_tiers = false;
@@ -315,6 +316,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             bail_miss = true;
         } else if (arguments[index] == "--no-bail-miss") {
             bail_miss = false;
+        } else if (arguments[index] == "--psq-gqr0") {
+            psq_gqr0 = true;
+        } else if (arguments[index] == "--no-psq-gqr0") {
+            psq_gqr0 = false;
         } else if (arguments[index] == "--hot-layout") {
             hot_layout = true;
         } else if (arguments[index] == "--no-hot-layout") {
@@ -368,7 +373,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--pinned-args] [--fault-access] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -399,6 +404,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         project_options.lean_pc = lean_pc.value_or(config.generator_lean_pc);
         project_options.lean_pc2 = lean_pc2.value_or(config.generator_lean_pc2);
         project_options.bail_miss = bail_miss.value_or(config.generator_bail_miss);
+        project_options.psq_gqr0 = psq_gqr0.value_or(config.generator_psq_gqr0);
         project_options.hot_layout =
             hot_layout.value_or(config.generator_hot_layout);
         if (!hot_order_path.empty()) {
@@ -476,6 +482,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                      ? " lean-pc2=on" : "")
              << (project_options.bail_miss && project_options.batch_accounting
                      ? " bail-miss=on" : "")
+             << (project_options.psq_gqr0 ? " psq-gqr0=on" : "")
              << (project_options.hot_layout ? " hot-layout=on" : "")
              << (project_options.pinned_args ? " pinned-args=on" : "")
              << (project_options.fault_access ? " fault-access=on" : "")

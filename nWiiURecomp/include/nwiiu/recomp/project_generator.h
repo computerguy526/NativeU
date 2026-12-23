@@ -80,6 +80,14 @@ struct ProjectOptions {
     // to the fast path: blocks without other calls lose their frame and the
     // register reloads after cold calls.
     bool bail_miss{false};
+    // --psq-gqr0 (nxpsq0): psq_l/psq_lu/psq_st/psq_stu with GQR index 0 test
+    // GQR0's type and the access's fast page inline and then move the float
+    // lanes as one plain 64-bit (32-bit with W) access; any other case runs
+    // the generic helper at the same address (ppc_semantics_inl.h
+    // psq_l_gqr0 / psq_l_miss). With --lean-pc the pc store moves into the
+    // helper arm; with --pinned-args such blocks can take the pinned form.
+    // Off = unchanged output.
+    bool psq_gqr0{false};
     // --pinned-args (pinregs): blocks pass the memory table, the budget and
     // five hot GPRs to each other as tail-call arguments
     // (runtime/pinned_args.h). Needs the three options above. Off = unchanged.

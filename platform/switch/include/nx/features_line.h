@@ -56,4 +56,10 @@ std::string line(Get get, const char* codegen = "") {
     return on + " | off:" + off;
 }
 
+// nxpsq0: recompiler options baked into the generated blocks (registry.cpp's nwiiu_codegen_words, a weak
+// reference: null for an export without such options). " | codegen: psq_gqr0", or "" when there are none.
+inline std::string codegen_suffix(const char* words) {
+    return words && *words ? std::string(" | codegen: ") + words : std::string();
+}
+
 }  // namespace nwii::nx::features

@@ -31,6 +31,9 @@ int main() {
     env["NWIIU_PINNED_ENTRY"] = "1";
     l = nwii::nx::features::line(get);
     req(l.find(" bench=BPEA pinned_entry |") != std::string::npos, "pinned_entry on, last word");
+    req(nwii::nx::features::codegen_suffix(nullptr).empty() && nwii::nx::features::codegen_suffix("").empty(),
+        "no codegen words: nothing appended");
+    req(nwii::nx::features::codegen_suffix("psq_gqr0") == " | codegen: psq_gqr0", "codegen words appended");
     if (!fails) std::printf("nx_features_line_test: ok\n");
     return fails ? 1 : 0;
 }

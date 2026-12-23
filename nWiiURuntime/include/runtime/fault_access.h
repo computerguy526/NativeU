@@ -1,4 +1,5 @@
 #pragma once
+#define NWII_FAULT_ACCESS_INCLUDED 1
 
 // nxfault (2026-12-23, fable-nxcg T7): unchecked guest memory accesses for
 // pinned-form blocks, with a resumable data abort as the slow path.
@@ -194,6 +195,11 @@ public:
     NWII_PIN_ALWAYS_INLINE void write32(uint32_t a, uint32_t v, uint32_t pc) { view().write32(a, v, pc); }
     NWII_PIN_ALWAYS_INLINE void write64(uint32_t a, uint64_t v, uint32_t pc) { view().write64(a, v, pc); }
 #endif
+    // nxpsq0 GQR0 fast arm (ppc_semantics_inl.h psq_*_gqr0): always taken here. Its read64/write64 are the
+    // unchecked accesses above, so a span that is not backed faults into the checked read64/write64 (same pc,
+    // address, width 8 as the generic helper); permissions inside committed memory follow the Cemu model above.
+    template <class T>
+    NWII_PIN_ALWAYS_INLINE bool fast_span_ok(uint32_t, bool) const { return true; }
     // Rare helpers (dcbz, lwarx/stwcx., string moves): the real object, checked.
     void validate(uint32_t address, uint32_t width, uint32_t pc, MemoryAccess access) const {
         memory_object().validate(address, width, pc, access);
