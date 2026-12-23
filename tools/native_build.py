@@ -18,9 +18,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 if __package__:
-    from . import native_archive, wiiu_region as regions
+    from . import native_archive, window_title, wiiu_region as regions
 else:
-    import native_archive, wiiu_region as regions
+    import native_archive, window_title, wiiu_region as regions
 
 ROOT = Path(__file__).resolve().parents[1]
 WII = ROOT / "backends/wii"
@@ -512,6 +512,7 @@ export WII_RECOMP_TITLE_DATA="$data/title-data" WII_RECOMP_CACHE="$data/native-c
 export WII_RECOMP_GAPS="$data/gaps.txt" WII_RECOMP_REMOTE_SLOTS="$data/remotes.txt"
 export WII_RECOMP_CONTROLLERS="$data/controllers.ini" WII_RECOMP_CERTIFICATES="$data/certificates"
 export WII_RECOMP_SHOP_SERVER=off
+# @WINDOW_TITLE@
 export VK_ICD_FILENAMES="@BREW@/etc/vulkan/icd.d/MoltenVK_icd.json"
 if [[ -f "$bin/../Resources/controls.ini" && ! -e "$WII_RECOMP_CONTROLLERS" ]]; then
     cp -n "$bin/../Resources/controls.ini" "$WII_RECOMP_CONTROLLERS"
@@ -640,7 +641,6 @@ export NWIIU_TEX_SIG_FAST="${NWIIU_TEX_SIG_FAST-1}"
 export NWIIU_NATIVE_MOVIE="${NWIIU_NATIVE_MOVIE-2}"
 export NWIIU_NATIVE_MOVIE_MATRIX="${NWIIU_NATIVE_MOVIE_MATRIX-bt601_full}"
 export NWIIU_NATIVE_MOVIE_GAMMA="${NWIIU_NATIVE_MOVIE_GAMMA-2.2}"
-export NWIIU_WINDOW_TITLE="${NWIIU_WINDOW_TITLE-Paper Mario: Color Splash}"
 # The renderer checks presence, so translate a zero override into an unset flag.
 if [[ "${NWIIU_DRC_PRESENT-1}" == 0 ]]; then unset NWIIU_DRC_PRESENT; else export NWIIU_DRC_PRESENT=1; fi
 if [[ "${NWIIU_KEEP_DIAGNOSTICS:-0}" != 1 ]]; then
@@ -885,10 +885,44 @@ export NWIIU_UPSCALE_DEFER="${NWIIU_UPSCALE_DEFER-1}"
 fi'''.replace("@folder@", folder)
 
 
+def wiiu_window_title(config, source, fallback):
+    """'NativeU - <Game>': profile display_name/project_name, else meta.xml longname, else the key."""
+    name = None
+    try:
+        if config is not None and Path(config).is_file():
+            name = window_title.profile_name(Path(config).read_text())
+        if name is None and source.parent.name.lower() == "code":
+            meta = source.parent.parent / "meta" / "meta.xml"
+            if meta.is_file():
+                name = window_title.meta_longname(meta.read_bytes())
+    except (OSError, ValueError):
+        pass
+    return window_title.resolve(name, fallback=fallback)
+
+
+def wii_window_title(source, fallback):
+    """Disc header name (ISO, RVZ or WBFS) as 'NativeU - <Game>'; the disc ID if unreadable."""
+    name = None
+    base = {".iso": 0, ".rvz": 0x70, ".wbfs": 0x200}.get(source.suffix.lower())
+    try:
+        if base is not None and source.is_file():
+            with source.open("rb") as fp:
+                fp.seek(base)
+                name = window_title.wii_disc_name(fp.read(0x60))
+        elif source.is_dir() and (source / "sys/boot.bin").is_file():
+            name = window_title.wii_disc_name((source / "sys/boot.bin").read_bytes()[:0x60])
+    except OSError:
+        pass
+    return window_title.resolve(name or fallback)
+
+
 def package(app, platform, code, runner, source, brew, sideways=False, *,
             identity=None, identity_path=None, fast_digest=None, compatibility=False,
             title_config=None, fast_profile=None, disc=None, release=None, wua_layers=None,
-            splash_extended=False):
+            splash_extended=False, title=None):
+    title = title or window_title.format_title(None)
+    title_line = window_title.shell_default_export(
+        "WII_RECOMP_WINDOW_TITLE" if platform == "wii" else "NWIIU_WINDOW_TITLE", title)
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -930,7 +964,7 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
                             + settings)
             if title_config is None and not compatibility:
                 settings += "\n" + package_fast_recipe(res, release, fast_digest)
-            launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", settings)
+            launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", title_line + "\n" + settings)
             profile_settings = ""
             if title_config is not None:
                 title_config = title_config.expanduser().resolve()
@@ -1018,10 +1052,10 @@ export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_
                 "one = 1\ntwo = 2\nshake = q\n")
         (contents / "Info.plist").write_bytes(plistlib.dumps(dict(
             CFBundleExecutable="Launch", CFBundleIdentifier=f"local.nwiiurecomp.{platform}.{code}",
-            CFBundleName=app.stem, CFBundlePackageType="APPL", CFBundleVersion="1",
+            CFBundleName=title, CFBundleDisplayName=title, CFBundlePackageType="APPL", CFBundleVersion="1",
             NSHighResolutionCapable=True, NSBluetoothAlwaysUsageDescription="Connect Wii Remotes.")))
         script = mac / "Launch"
-        script.write_text(launcher.replace("@ID@", code).replace("@BREW@", str(brew)))
+        script.write_text(launcher.replace("# @WINDOW_TITLE@", title_line).replace("@ID@", code).replace("@BREW@", str(brew)))
         script.chmod(0o755)
         run(["codesign", "--force", "-s", "-", binary])
         run(["codesign", "--force", "-s", "-", target])
@@ -1071,7 +1105,8 @@ def wii(source, args, brew):
         if not image.is_file() or not runner.is_file():
             raise ValueError("Wii backend did not produce both the runner and packed disc")
         if args.app:
-            return package(args.app, "wii", code, runner, image, brew, args.sideways, disc=release)
+            return package(args.app, "wii", code, runner, image, brew, args.sideways, disc=release,
+                           title=wii_window_title(source, code))
         print(f"Wii runner: {runner}")
         return image
 
@@ -1203,7 +1238,8 @@ def main():
                                  identity_path=identity_path, release=release, wua_layers=layers,
                                  fast_digest=digest if args.wiiu_fast else None, compatibility=mp10,
                                  fast_profile=selected_config, splash_extended=args.splash_extended,
-                                 title_config=selected_config if bundled else None)
+                                 title_config=selected_config if bundled else None,
+                                 title=wiiu_window_title(selected_config, source, key))
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Build stopped: {exc}\n")
