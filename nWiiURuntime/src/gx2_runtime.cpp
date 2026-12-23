@@ -2016,6 +2016,9 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
         NWII_CACHED_GETENV("NWIIU_ALPHA_LOG_FROM") != nullptr;
     const char* scratch = NWII_CACHED_GETENV("NWIIU_DL_INDEX_SCRATCH");
     transient_indices_ = scratch != nullptr && scratch[0] == '1';
+    // nxrerec NWIIU_DL_RERECORD_ORPHAN=1 (default off): see replay below.
+    if (const char* orphan = NWII_CACHED_GETENV("NWIIU_DL_RERECORD_ORPHAN"))
+        rerecord_orphan_ = orphan[0] == '1';
     // Reuse part of the existing mapping; retain the stack-argument page.
     if (transient_indices_) replay_data_cursor_ += 16u << 20;
     try {
@@ -3386,8 +3389,27 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     } active_replay{active_replay_lists_};
     if (list->live_barrier != 0) {
         // csrender F4: re-recorded over its own replay block.
-        if (render_live_)
-            live_wait_(list->live_barrier, rthread::kFenceListRerecord);
+        // nxrerec NWIIU_DL_RERECORD_ORPHAN=1: when the renderer has not yet
+        // executed the commands queued before the re-record, give the old
+        // block back (quarantined with the current ticket, F5, or retained
+        // while a binding points into it) and let the reservation below take
+        // a fresh one, instead of parking the guest until the render thread
+        // catches up (hw27: 30-40 ms/f at the hubs once DD_PIPE removed the
+        // DrawDone drain). Renderer already past the barrier: block reused.
+        if (render_live_) {
+            if (rerecord_orphan_ && list->replay_capacity != 0 &&
+                live_completed_() < list->live_barrier) {
+                release_replay_block(list->replay_address, list->replay_capacity);
+                list->replay_address = 0;
+                list->replay_capacity = 0;
+                ++stat_rerecord_orphans_;
+                stat_rerecord_last_ = address;
+            } else {
+                live_wait_(list->live_barrier, rthread::kFenceListRerecord);
+                ++stat_rerecord_waits_;
+                stat_rerecord_last_ = address;
+            }
+        }
         list->live_barrier = 0;
     }
     reserve_display_list_replay(*list, address, pc, transient_indices);
@@ -4308,6 +4330,15 @@ runtime.register_handler(
                 stat_lists_recorded_ = stat_lists_replayed_ = stat_replays_older_ = 0;
                 stat_last_draws_ = state_.draw_count;
                 stat_display_list_calls_ = 0;
+            }
+            // nxrerec: re-record barriers per frame, waited vs orphaned.
+            if (rerecord_orphan_ && render_live_ && state_.swap_count % 300 == 0) {
+                std::fprintf(stderr,
+                    "DL-RERECORD swap=%llu orphan=%.2f/f wait=%.2f/f quarantine=%zu last_list=%08X\n",
+                    static_cast<unsigned long long>(state_.swap_count),
+                    stat_rerecord_orphans_ / 300.0, stat_rerecord_waits_ / 300.0,
+                    replay_quarantine_.size(), stat_rerecord_last_);
+                stat_rerecord_orphans_ = stat_rerecord_waits_ = 0;
             }
             state_.last_flip =
                 machine_ == nullptr

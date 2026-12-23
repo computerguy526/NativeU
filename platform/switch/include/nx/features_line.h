@@ -29,6 +29,7 @@ inline constexpr Word kWords[] = {
     {"pad_latch", "NWIIU_PAD_LATCH_FRAMES"},
     {"window", "NWIIU_NX_GUEST_WINDOW"},
     {"granule_kb", "NWIIU_NX_WINDOW_GRANULE_KB"},
+    {"dl_orphan", "NWIIU_DL_RERECORD_ORPHAN"},  // nxrerec
     {"splash", "NWIIU_SPLASH"},
     {"target_fps", "NWIIU_NX_TARGET_FPS"},
     {"audio", "NWIIU_NX_AUDIO"},

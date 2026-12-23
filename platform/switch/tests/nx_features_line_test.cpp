@@ -16,6 +16,10 @@ int main() {
     l = nwii::nx::features::line(get);
     req(l.find("features: bpe ring=1024 rewrites=taskmgr_wait splash |") == 0, "values shown when not 1, order kept");
     req(l.find(" uni_hash") != std::string::npos && l.find("uni_hash") > l.find("| off:"), "=0 counts as off");
+    env["NWIIU_DL_RERECORD_ORPHAN"] = "1";
+    l = nwii::nx::features::line(get);
+    req(l.find(" dl_orphan splash |") != std::string::npos, "nxrerec word listed when on");
+    env.erase("NWIIU_DL_RERECORD_ORPHAN");
     env["NWIIU_BENCH"] = "BPEA";
     l = nwii::nx::features::line(get);
     req(l.find(" splash bench=BPEA |") != std::string::npos, "bench alone keeps the splash on (passive logging)");

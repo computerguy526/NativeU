@@ -885,6 +885,13 @@ private:
     uint64_t stat_lists_recorded_{0};
     uint64_t stat_lists_replayed_{0};
     uint64_t stat_replays_older_{0};
+    // nxrerec NWIIU_DL_RERECORD_ORPHAN=1 (default off): a re-recorded list whose
+    // old replay block is still behind the render thread moves to a fresh block
+    // instead of fencing (kFenceListRerecord). Counters for the DL-RERECORD line.
+    bool rerecord_orphan_{};
+    uint64_t stat_rerecord_orphans_{0};
+    uint64_t stat_rerecord_waits_{0};
+    uint32_t stat_rerecord_last_{0};  // guest address of the last list that hit the barrier
     // Replay blocks released by re-recorded display lists: (address, size).
     // capacity -> address, allowing a best-fit lookup without a full scan.
     std::multimap<uint32_t, uint32_t> replay_free_blocks_;
