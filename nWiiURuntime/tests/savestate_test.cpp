@@ -8,6 +8,9 @@
 #include "runtime/savestate.h"
 #include "runtime/state_archive.h"
 #include "test_support.h"
+#if __has_include("runtime/write_gen.h")
+#include "runtime/write_gen.h"
+#endif
 
 #include <array>
 #include <atomic>
@@ -555,6 +558,194 @@ void test_save_and_load_file() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// ---- nustate2: schema key, v2 -> v3 header, derived caches ------------------
+
+struct FieldsAB {
+    uint32_t a{};
+    uint32_t b{};
+    NWII_STATE_FIELDS(a, b)
+};
+struct FieldsBA {
+    uint32_t a{};
+    uint32_t b{};
+    NWII_STATE_FIELDS(b, a)
+};
+struct FieldsGrown {
+    uint32_t a{};
+    uint64_t b{};
+    NWII_STATE_FIELDS(a, b)
+};
+struct Tree {
+    uint32_t value{};
+    std::vector<Tree> kids;
+    NWII_STATE_FIELDS(value, kids)
+};
+template <class T>
+uint64_t schema_of(T& v, std::string* text = nullptr) {
+    state::Archive ar(state::Archive::SchemaTag{}, text);
+    ar.io(v);
+    test::require(ar.buffer().empty(), "a schema walk writes no bytes");
+    return ar.schema_hash();
+}
+
+void test_schema_walk() {
+    Everything filled;
+    fill(filled);
+    Everything empty;
+    state::Archive before;
+    before.io(filled);
+    std::string text;
+    const uint64_t key = schema_of(filled, &text);
+    test::require(key == schema_of(empty), "the schema key is type level: contents do not move it");
+    state::Archive after;
+    after.io(filled);
+    test::require(before.buffer() == after.buffer(), "a schema walk leaves the object untouched");
+    test::require(text.find("raw 8") != std::string::npos && text.find("vector<raw> 8") != std::string::npos &&
+                      text.find("string") != std::string::npos && text.find("map") != std::string::npos,
+                  "the schema trace lists field kinds and sizes");
+    FieldsAB ab;
+    FieldsAB ab2;
+    ab2.a = 7;
+    FieldsBA ba;
+    FieldsGrown grown;
+    test::require(schema_of(ab) == schema_of(ab2), "same type, same key");
+    test::require(schema_of(ab) != schema_of(ba), "a reordered field list changes the key");
+    test::require(schema_of(ab) != schema_of(grown), "a grown field changes the key");
+    std::vector<FieldsAB> none;
+    std::vector<FieldsAB> some(3);
+    test::require(schema_of(none) == schema_of(some), "containers are walked through one default element");
+    Tree tree;
+    tree.kids.resize(2);
+    std::string tree_text;
+    (void)schema_of(tree, &tree_text);
+    test::require(tree_text.find("recursive") != std::string::npos, "a self-holding type ends the walk");
+    state::Archive versioned(std::vector<uint8_t>{});
+    versioned.set_version(2);
+    test::require(versioned.version() == 2 && state::Archive().version() > 1000,
+                  "a reader carries the file's format version; a writer is 'current'");
+}
+
+// The header a 12-22 play build wrote (format v2; USER state user-busy14, env cut to three rows).
+constexpr uint8_t kRecordedV2Header[] = {
+    0x4e, 0x57, 0x55, 0x53, 0x54, 0x41, 0x54, 0x31, 0x02, 0x00, 0x00, 0x00, 0x10, 0x01, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x75, 0x75, 0x69, 0x64,
+    0x2d, 0x65, 0x30, 0x34, 0x33, 0x31, 0x65, 0x62, 0x66, 0x62, 0x64, 0x66, 0x32, 0x33, 0x30, 0x32,
+    0x35, 0x61, 0x32, 0x65, 0x66, 0x33, 0x66, 0x31, 0x33, 0x62, 0x39, 0x36, 0x66, 0x63, 0x38, 0x61,
+    0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc4, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x30, 0x32, 0x36, 0x2d, 0x31, 0x32,
+    0x2d, 0x32, 0x32, 0x20, 0x31, 0x35, 0x3a, 0x34, 0x39, 0x3a, 0x31, 0x35, 0x07, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x53, 0x68, 0x69, 0x66, 0x74, 0x2b, 0x3d, 0x03, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4e, 0x57, 0x49, 0x49, 0x55,
+    0x5f, 0x46, 0x50, 0x53, 0x5f, 0x43, 0x41, 0x50, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x36, 0x30, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4e, 0x57, 0x49, 0x49, 0x55, 0x5f,
+    0x48, 0x4f, 0x53, 0x54, 0x5f, 0x54, 0x48, 0x52, 0x45, 0x41, 0x44, 0x53, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x30, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4e, 0x57, 0x49,
+    0x49, 0x55, 0x5f, 0x50, 0x52, 0x4f, 0x46, 0x49, 0x4c, 0x45, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x79, 0x6f, 0x73, 0x68, 0x69, 0x2d, 0x66, 0x61, 0x73, 0x74, 0x73, 0x5f, 0x60, 0x25,
+    0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x79, 0x6f, 0x73, 0x68,
+    0x69, 0x2d, 0x65, 0x75, 0x2d, 0x76, 0x31, 0x36, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x33, 0x37, 0x61, 0x34, 0x35, 0x62, 0x34, 0x38, 0x61, 0x61, 0x39, 0x35, 0x36, 0x64, 0x66, 0x39,
+};
+
+void test_v2_header_migration() {
+    std::vector<uint8_t> file(std::begin(kRecordedV2Header), std::end(kRecordedV2Header));
+    const auto v2 = savestate::decode_header(file);
+    test::require(v2.version == 2 && v2.swap == 6852 && v2.title == "yoshi-eu-v16" &&
+                      v2.layout == "37a45b48aa956df9" && v2.note == "Shift+=" &&
+                      v2.build_id == "uuid-e0431ebfbdf23025a2ef3f13b96fc8ac" && v2.env.size() == 3 &&
+                      v2.payload_bytes == 627072883 && v2.schema.empty(),
+                  "a recorded v2 header still reads (no schema key)");
+    auto image = make_image();
+    Machine m(image);
+    const std::string mine = savestate::schema_key(m);
+    test::require(mine.size() == 16, "this build has a schema key");
+    // THE PIN. If this fails a change moved the state layout: old states would be misread. See
+    // "schema" in savestate.cpp (new key = the one printed here) and add a migration if bytes changed.
+    if (!savestate::schema_reads("", mine))
+        std::fprintf(stderr, "savestate_test: state schema moved, this build's key is %s\n%s", mine.c_str(),
+                     savestate::schema_text(m).c_str());
+    test::require(savestate::schema_reads("", mine),
+                  "schema is pinned: this build still reads v2 states (see the key printed above)");
+    test::require(!savestate::refusal(v2, {"uuid-new-build", v2.layout, mine}),
+                  "v2 state + same guest layout + pinned schema: loads in a newer build");
+    const auto moved = savestate::refusal(v2, {"uuid-new-build", v2.layout, "0123456789abcdef"});
+    test::require(moved && moved->find("state layout differs") != std::string::npos &&
+                      moved->find("0123456789abcdef") != std::string::npos &&
+                      moved->find("e0431ebf") != std::string::npos,
+                  "v2 state in a build whose layout moved: refused, names the schema and the writer");
+    test::require(savestate::refusal(v2, {"uuid-new-build", "ffffffffffffffff", mine}).has_value(),
+                  "v2 state for another guest layout: still refused");
+    // v3 round trip + rules.
+    savestate::Header h = v2;
+    h.version = savestate::kFormatVersion;
+    h.schema = mine;
+    const std::vector<uint8_t> payload(5000, 3);
+    const auto [r3, p3] = savestate::decode(savestate::encode(h, payload));
+    test::require(r3.version == 3 && r3.schema == mine && r3.layout == v2.layout && p3 == payload,
+                  "v3 header carries the schema key");
+    test::require(!savestate::refusal(r3, {"uuid-new-build", v2.layout, mine}), "v3: same schema loads");
+    savestate::Header other = r3;
+    other.schema = "fedcba9876543210";
+    const auto why = savestate::refusal(other, {"uuid-new-build", v2.layout, mine});
+    test::require(why && why->find("fedcba9876543210") != std::string::npos && why->find(mine) != std::string::npos,
+                  "v3: another schema is refused with both keys");
+    setenv("NWIIU_STATE_FORCE", "1", 1);
+    test::require(!savestate::refusal(other, {"uuid-new-build", v2.layout, mine}), "NWIIU_STATE_FORCE=1 tries anyway");
+    unsetenv("NWIIU_STATE_FORCE");
+    test::require(savestate::schema_reads(mine, mine) && !savestate::schema_reads("fedcba9876543210", mine) &&
+                      savestate::schema_reads("anything", ""),
+                  "schema_reads: own key yes, unknown key no, unchecked yes");
+}
+
+int g_restore_calls = 0;
+
+void test_round_trip_equivalence_and_derived_caches() {
+    savestate::set_build_id_for_tests("uuid-roundtrip-test");
+    auto image_a = make_image();
+    Machine a(image_a);
+    std::vector<uint32_t> ids;
+    setup_threads(a, ids);
+    a.run(4000, 41);
+    auto image_b = make_image();
+    Machine b(image_b);
+    test::require(savestate::schema_key(a) == savestate::schema_key(b),
+                  "the schema key is the same for a running and a freshly booted machine");
+    const auto payload = savestate::capture(a);
+    test::require(savestate::capture(a) == payload, "capture is repeatable (the schema walk had no side effect)");
+    const uint64_t epoch = savestate::restore_epoch();
+    savestate::on_restore([] { ++g_restore_calls; });
+    g_restore_calls = 0;
+#if __has_include("runtime/write_gen.h")
+    auto* gens = nwii::runtime::wgen::activate();
+    const uint32_t gen_before = gens->range_gen(0x10100000, 64);
+#endif
+    savestate::restore(b, payload);
+    test::require(savestate::restore_epoch() == epoch + 1 && g_restore_calls == 1,
+                  "a load bumps the restore epoch and runs the on_restore callbacks once");
+#if __has_include("runtime/write_gen.h")
+    test::require(gens->range_gen(0x10100000, 64) > gen_before && gens->range_gen(0x4FF00000, 4) > gen_before,
+                  "a load moves every write generation (generation stores and signature memos rebuild)");
+#endif
+    const auto again = savestate::capture(b);
+    test::require(again == payload, "save -> load -> save gives the same bytes (nothing lost, nothing invented)");
+    // The restored machine keeps running exactly like the original.
+    a.run(3000, 41);
+    b.run(3000, 41);
+    for (const auto id : ids) {
+        const auto& x = a.context(id);
+        const auto& y = b.context(id);
+        test::require(x.gpr == y.gpr && x.pc == y.pc && x.instruction_count == y.instruction_count,
+                      "a restored state continues to run like the machine it was taken from");
+    }
+    test::require(savestate::capture(a) == savestate::capture(b), "and stays equal after running on");
+    // A payload cut short never half-loads silently.
+    auto cut = payload;
+    cut.resize(cut.size() / 2);
+    auto image_c = make_image();
+    Machine c(image_c);
+    test::require(throws_state_error([&] { savestate::restore(c, cut); }), "a truncated payload is refused");
+}
+
 }  // namespace
 
 // lock60: an executable mapping that does not start on a page boundary is
@@ -662,6 +853,9 @@ int main() {
     test_blocked_mutex_survives_save_load();
     test_fs_reopen_under_other_root();
     test_save_and_load_file();
+    test_schema_walk();
+    test_v2_header_migration();
+    test_round_trip_equivalence_and_derived_caches();
     test_layout_unaligned_exec_mapping();
     test_paced_guest_time_restored();
     test_render_ticket_not_restored();
