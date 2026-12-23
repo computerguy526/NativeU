@@ -141,6 +141,9 @@ class WiiURenderer {
 public:
     WiiURenderer(ExecutionImage& image, CafeRuntime& cafe)
         : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
+#if defined(__APPLE__) && !defined(NWIIU_PLATFORM_SWITCH)
+        membudget::start_host_governor();  // nxmembudget NWIIU_MEMBUDGET (off by default; no-op then)
+#endif
         SDL_WindowFlags launch_flags = SDL_WINDOW_RESIZABLE;
 #if defined(__APPLE__)
         const auto* desktop_setting = NWII_CACHED_GETENV("NWIIU_DESKTOP_ONLY");

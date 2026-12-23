@@ -26,7 +26,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <vector>
+
+#if defined(__APPLE__) && !defined(NWIIU_PLATFORM_SWITCH)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 
 namespace nwii::runtime::membudget {
 
@@ -336,5 +343,72 @@ inline Mode env_mode() {
     static const Mode m = mode_from(std::getenv("NWIIU_MEMBUDGET"));
     return m;
 }
+
+// ---------------------------------------------------------------- Mac host governor
+// NWIIU_MEMBUDGET_MB=<n>: the process budget on the Mac (default: half the physical memory). Headroom = budget -
+// physical footprint (what Activity Monitor shows as Memory). The renderer starts it (wiiu_renderer.h) with the
+// texture trimmer; the Switch drives the governor from nx_main with the libnx heap instead.
+inline uint64_t budget_from(const char* mb, uint64_t physical) {
+    if (mb != nullptr && mb[0] != '\0') {
+        const unsigned long long v = std::strtoull(mb, nullptr, 10);
+        if (v > 0) return uint64_t{v} * kMiB;
+    }
+    return physical / 2;
+}
+inline uint64_t headroom_of(uint64_t budget, uint64_t footprint) { return budget > footprint ? budget - footprint : 0; }
+
+#if defined(__APPLE__) && !defined(NWIIU_PLATFORM_SWITCH)
+inline uint64_t host_footprint() {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &n) != KERN_SUCCESS) return 0;
+    return info.phys_footprint;
+}
+inline uint64_t host_physical() {
+    uint64_t mem = 0;
+    size_t len = sizeof mem;
+    return sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 ? mem : 0;
+}
+// Starts once (idempotent). Samples every 250 ms; logs "nxmb:" to stderr every 10 s and at level changes.
+inline void start_host_governor() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (env_mode() == Mode::off) return;
+        auto& g = global();
+        g.set_mode(env_mode());
+        g.set_thresholds(thresholds_from(std::getenv("NWIIU_MEMBUDGET_LEVELS")));
+        g.add_source("footprint", [] { return host_footprint(); });
+        g.add_source("tex", [] { return textures().bytes(); });
+        g.add_trimmer("tex", Level::low, [](uint64_t want, Level level) {
+            const uint64_t have = textures().bytes();
+            if (have == 0) return uint64_t{0};
+            textures().post(want, level);
+            return std::min(want, have);
+        });
+        const uint64_t budget = budget_from(std::getenv("NWIIU_MEMBUDGET_MB"), host_physical());
+        std::thread([budget] {
+            const auto t0 = std::chrono::steady_clock::now();
+            Level logged = Level::ok;
+            uint64_t min_h = ~uint64_t{0}, last_log = 0;
+            for (;;) {
+                const uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - t0).count()) + 1;
+                const uint64_t h = headroom_of(budget, host_footprint());
+                min_h = std::min(min_h, h);
+                const auto st = global().step(h, ms);
+                if (st.level != logged || ms >= last_log + 10000) {
+                    logged = st.level;
+                    last_log = ms;
+                    std::fprintf(stderr, "nxmb: level=%s headroom=%llu min=%llu budget=%llu MiB | %s | %s tex_released=%.1f\n",
+                                 level_name(st.level), (unsigned long long)(h >> 20), (unsigned long long)(min_h >> 20),
+                                 (unsigned long long)(budget >> 20), global().census_line().c_str(),
+                                 global().trim_line().c_str(), double(textures().released()) / double(kMiB));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        }).detach();
+    });
+}
+#endif
 
 }  // namespace nwii::runtime::membudget

@@ -212,7 +212,24 @@ static void requests() {
     CHECK(r.take(w, l) && w == 3 && l == Level::high);
 }
 
+static void host_budget() {
+    CHECK(budget_from(nullptr, 16 * 1024 * kMiB) == 8 * 1024 * kMiB);  // default: half the RAM
+    CHECK(budget_from("", 16 * 1024 * kMiB) == 8 * 1024 * kMiB);
+    CHECK(budget_from("6000", 16 * 1024 * kMiB) == 6000 * kMiB);
+    CHECK(budget_from("0", 8 * 1024 * kMiB) == 4 * 1024 * kMiB);
+    CHECK(headroom_of(1000, 400) == 600);
+    CHECK(headroom_of(400, 1000) == 0);
+#if defined(__APPLE__) && !defined(NWIIU_PLATFORM_SWITCH)
+    const uint64_t fp = host_footprint();
+    CHECK(fp > kMiB && fp < host_physical());
+    std::vector<uint8_t> big(64 * kMiB, 1);  // touched: the footprint grows
+    asm volatile("" : : "r"(big.data()) : "memory");
+    CHECK(host_footprint() >= fp + 48 * kMiB);
+#endif
+}
+
 int main() {
+    host_budget();
     words();
     levels();
     accounting();
