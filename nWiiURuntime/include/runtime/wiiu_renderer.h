@@ -3587,9 +3587,17 @@ private:
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, out.size_bytes())) {
                     std::memcpy(out.data(), bytes, out.size_bytes());
+                    uni_up_words_[0] += out.size();
+                    return;
+                }
+                // nxrender NWIIU_UNIFORM_BULK: plain live memory = one bulk copy of the guest bytes
+                if (uniform_bulk_ && mem_.plain_live()) {
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data()), out.size_bytes()), 0);
+                    uni_up_words_[1] += out.size();
                     return;
                 }
             }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += out.size();
             for (size_t i = 0; i < out.size(); ++i)
                 out[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         };
@@ -3633,9 +3641,16 @@ private:
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, words.size_bytes())) {
                     std::memcpy(words.data(), bytes, words.size_bytes());
+                    uni_up_words_[0] += words.size();
+                    return;
+                }
+                if (uniform_bulk_ && mem_.plain_live()) {  // nxrender NWIIU_UNIFORM_BULK
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(words.data()), words.size_bytes()), 0);
+                    uni_up_words_[1] += words.size();
                     return;
                 }
             }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += words.size();
             for (size_t i = 0; i < words.size(); ++i)
                 words[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         });
@@ -13326,6 +13341,11 @@ private:
     }
 
     void live_stats() {
+        // nxrender: where uniform block words came from (captured span / bulk live / per-word live / per-word overlay)
+        std::fprintf(stderr, "UNI-UPLOAD swap=%llu kw/f span=%.1f bulk=%.1f word_live=%.1f word_overlay=%.1f\n",
+                     static_cast<unsigned long long>(swap_count_), uni_up_words_[0] / 300e3,
+                     uni_up_words_[1] / 300e3, uni_up_words_[2] / 300e3, uni_up_words_[3] / 300e3);
+        uni_up_words_ = {};
         const auto ring = live_ring_->stats();
         std::string fences;
         for (int kind = 0; kind < rthread::kFenceKinds; ++kind) {
@@ -13798,6 +13818,8 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, SharedTranslation>
         shader_translations_;
     uint64_t current_shader_hash_{};
+    std::array<uint64_t, 4> uni_up_words_{};  // nxrender UNI-UPLOAD counters (render thread)
+    const bool uniform_bulk_{drawmemo::parse_on(std::getenv("NWIIU_UNIFORM_BULK"))};  // nxrender
     // nxrender R4 NWIIU_SHADER_DRAW_MEMO (draw_memo.h)
     const bool shader_draw_memo_on_{drawmemo::parse_on(std::getenv("NWIIU_SHADER_DRAW_MEMO"))};
     drawmemo::ShaderDrawMemo<const LatteTranslation*> shader_draw_memo_;
