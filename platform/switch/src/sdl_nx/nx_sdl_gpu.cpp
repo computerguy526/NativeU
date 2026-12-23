@@ -715,7 +715,7 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     d->ring.set_depth(nwii::nx::submit::depth_from_env(std::getenv("NWIIU_NX_ASYNC_SUBMIT"), 0));
     nwii::nx::log("nxspeed2: async submit depth=%u (NWIIU_NX_ASYNC_SUBMIT, 0 = wait idle per submit)", d->ring.depth());
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
-    d->dksh_dir = dir && dir[0] ? dir : "/switch/nxport-yoshi/dksh";
+    d->dksh_dir = dir && dir[0] ? std::string(dir) : nwii::nx::title::path("dksh");
     mkdir("sdmc:/nxport/spv", 0777);
     if (const auto* pk = nwii::runtime::nxpak::init_for(d->dksh_dir))  // shaders.nxpak next to the DKSH folder (NWIIU_NX_PAK=0 disables)
         nwii::nx::log("nxpak: %s/shaders.nxpak open, %zu entries, %llu bytes", pk->root().string().c_str(), pk->count(),

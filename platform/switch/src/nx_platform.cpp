@@ -17,6 +17,11 @@
 #include "runtime/guest_cores.h"
 #include "runtime/guest_cores_policy.h"
 
+#ifndef NWIIU_NX_TITLE_SLUG
+#define NWIIU_NX_TITLE_SLUG "yoshi"
+#endif
+const char* nwii::nx::title::slug() { return NWIIU_NX_TITLE_SLUG; }  // pmnx: nx/title_paths.h
+
 #include <switch.h>
 #include <malloc.h>
 #include <sys/mman.h>
@@ -457,7 +462,7 @@ void boot_mark(const char* stage, bool full) {
     static FILE* kept = nullptr;  // nxboot3: open for good once the sync thread commits it (register_sync_file)
     if (act.keep_open && kept == nullptr) {
         mkdir("sdmc:/nxport", 0777);
-        kept = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a");
+        kept = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a");
         if (kept != nullptr) {
             std::setvbuf(kept, nullptr, _IOFBF, 8192);
             register_sync_file(kept);
@@ -473,7 +478,7 @@ void boot_mark(const char* stage, bool full) {
     } else {
         if (kept != nullptr) std::fflush(kept);  // keep order if the rule changes mid-run
         mkdir("sdmc:/nxport", 0777);
-        if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
+        if (FILE* f = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a")) {
             if (seq == 1) std::fprintf(f, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
             std::fprintf(f, "%s\n", line);
             std::fflush(f);
@@ -524,12 +529,12 @@ namespace {
 int g_early_env_lines = -2;
 __attribute__((constructor(101))) void nx_early_env() {
     boot_mark("ctor101: sdmc mounted, libnx init done (first user code)", true);
-    g_early_env_lines = load_env_file("/switch/nxport-yoshi/env.txt");
+    g_early_env_lines = load_env_file(nwii::nx::title::path("env.txt").c_str());
     // nxbest4: a variant NRO in its own folder (own hbmenu entry) adds <its folder>/env.txt on top (overlay keys win).
     // hbloader passes argv[0] = the NRO path; libnx builds __system_argv in __libnx_init before the constructors run.
     {
         const char* argv0 = (__system_argc > 0 && __system_argv != nullptr) ? __system_argv[0] : nullptr;
-        const std::string ov = nwii::nx::envov::overlay_path(argv0, "/switch/nxport-yoshi");
+        const std::string ov = nwii::nx::envov::overlay_path(argv0, nwii::nx::title::root());
         if (!ov.empty()) {
             const int n = load_env_file(ov.c_str());
             boot_markf("ctor101: env overlay %s keys=%d (argv0=%s)", ov.c_str(), n, argv0);
@@ -797,7 +802,7 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
         std::fflush(g_log);
         fsync(fileno(g_log));
     }
-    if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
+    if (FILE* f = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a")) {
         std::fprintf(f, "%s\n", text);
         std::fflush(f);
         fsync(fileno(f));

@@ -37,7 +37,7 @@ SpvCompilationResult Compiler::CompileGlslToSpv(const std::string& source, shade
     char hex[17];
     nwii::nx::hex16(key, hex);
     const char* dir = std::getenv("NWIIU_NX_SPV_DIR");
-    const std::string path = std::string(dir && dir[0] ? dir : "/switch/nxport-yoshi/spv") + "/" + hex + ".spv";
+    const std::string path = (dir && dir[0] ? std::string(dir) : nwii::nx::title::path("spv")) + "/" + hex + ".spv";
     // nxcpak: spare SPIR-V packed into shaders.nxpak (key spv/<hex>.spv) -> no per-shader SD open; loose file fallback.
     {
         // the renderer opened the pack (nxpak::init_for(dksh dir)) before any shader is compiled; no pack -> loose

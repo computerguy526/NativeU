@@ -38,3 +38,33 @@ list       = "configs/color-splash/color-splash.nwpl"
 signatures = "configs/color-splash/color-splash.nwsg"
 gates      = "raster,formats"
 allow      = "configs/color-splash/live-allow.tsv"
+
+# pmnx 2026-12-22: Switch (NX) play profile, NWIIU_PROFILE=color-splash-nx in
+# sdmc:/switch/nxport-pmcs/env.txt. The Mac-validated sets (shared speed sets + the Color Splash correctness and
+# speed rows) minus what has no deko3d meaning, as the Yoshi Switch profile does:
+#  - GPU_BACKEND vulkan: the Switch SDL_GPU shim takes SPIR-V (offline DKSH keyed by its hash); metal would ask
+#    for MSL. UPSCALE off (MetalFX), SHADER_OPTIMIZE / MSL_SCALAR_REGS / MSL_STATIC_VS_REGS /
+#    METAL_PARALLEL_STAGES off (Metal or optimiser only; an optimised module would miss its DKSH).
+#  - RENDER_THREAD ring 256 slots, one texture preload thread, SCAN_SKIP_DRC (GamePad picture never shown).
+#  - INDIRECT_CHAIN / SLICE_SLACK: the NX export is built --fast-guard --indirect-chain --lean-pc.
+#  - AUDIO_WALL_CLOCK 0 + SCAN_GUEST_SKIP 1: the two Switch hardware amplifiers found on Yoshi (nxbest3).
+#  - H264_PREWARM off: VideoToolbox only.
+# The shader keys follow this row set: the Switch shader set (nwiiu_shader_scan/prepare -> nx_dksh_build -> nxpak)
+# must be prepared with NWIIU_PROFILE=color-splash-nx and this file as NWIIU_TITLE_CONFIG.
+[env_profile.color-splash-nx]
+base = "nativeu-fast, nativeu-threaded, color-splash-fast"
+NWIIU_GPU_BACKEND = "vulkan"
+NWIIU_UPSCALE = "off"
+NWIIU_UPSCALE_ZEROCOPY = "0"
+NWIIU_SHADER_OPTIMIZE = "0"
+NWIIU_MSL_SCALAR_REGS = "0"
+NWIIU_MSL_STATIC_VS_REGS = "0"
+NWIIU_METAL_PARALLEL_STAGES = "0"
+NWIIU_RENDER_THREAD_RING = "256"
+NWIIU_TEX_PRELOAD_THREADS = "1"
+NWIIU_SCAN_SKIP_DRC = "1"
+NWIIU_INDIRECT_CHAIN = "1"
+NWIIU_SLICE_SLACK = "64"
+NWIIU_AUDIO_WALL_CLOCK = "0"
+NWIIU_SCAN_GUEST_SKIP = "1"
+NWIIU_H264_PREWARM = "0"
