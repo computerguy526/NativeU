@@ -619,6 +619,12 @@ void GuestMemory::touch_page(uint32_t page_index) {
 void GuestMemory::mark_written(uint32_t address, uint32_t size) {
     // nxgen: checked_span writers (FS direct reads, lzma, scan copies) call this after their write
     wgen::note_write(address, size, wgen::kSrcMemWrite);
+    mark_pages_written(address, size);
+}
+
+// nxgen2: the bulk writers (write_bytes, move_bytes, write_bytes_bulk, fill) already bump once through
+// GenNoteWrite after the bytes land; calling mark_written there bumped a second time (before the copy).
+void GuestMemory::mark_pages_written(uint32_t address, uint32_t size) {
     if (arena_ == nullptr || size == 0) {
         return;
     }
@@ -1164,7 +1170,7 @@ void GuestMemory::write_bytes(uint32_t address,
     }
     if (arena_ != nullptr) {
         if (!input.empty()) {
-            mark_written(address, static_cast<uint32_t>(input.size()));
+            mark_pages_written(address, static_cast<uint32_t>(input.size()));
             std::memcpy(arena_ + kAttrBytes + address, input.data(),
                         input.size());
         }
@@ -1188,7 +1194,7 @@ bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
     validate_range(destination, count, pc, MemoryAccess::write);
     const GenNoteWrite gen_note{destination, count};
     if (count != 0) {
-        mark_written(destination, count);
+        mark_pages_written(destination, count);
         std::memmove(arena_ + kAttrBytes + destination,
                      arena_ + kAttrBytes + source, count);
     }
@@ -1225,7 +1231,7 @@ bool GuestMemory::write_bytes_bulk(uint32_t address,
         }
         return true;
     }
-    mark_written(address, static_cast<uint32_t>(input.size()));
+    mark_pages_written(address, static_cast<uint32_t>(input.size()));
     std::memcpy(arena_ + kAttrBytes + address, input.data(), input.size());
     return true;
 }
@@ -1263,7 +1269,7 @@ void GuestMemory::fill(uint32_t address, uint32_t size,
                      pc, address, size);
     }
     if (arena_ != nullptr) {
-        mark_written(address, size);
+        mark_pages_written(address, size);
         uint8_t* destination = arena_ + kAttrBytes + address;
         fill_pattern(destination, size, pattern);
         return;

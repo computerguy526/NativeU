@@ -60,8 +60,13 @@ void check_memory_writers(GmemMode mode, const char* name) {
 
     uint32_t g = gen(kData + 0x10);
     const uint32_t g_page1 = gen(kData + 0x1000);
+    const uint64_t mw = map().bumps(wgen::kSrcMemWrite);
     memory.write_bytes(kData + 0x10, bytes, 0);
     expect(moved(kData + 0x10, g) && memory.read8(kData + 0x10, 0) == 1, "write_bytes bumps");
+    expect(map().bumps(wgen::kSrcMemWrite) == mw + 1, "write_bytes bumps exactly once (nxgen2: no mark_written double bump)");
+    const uint64_t mf = map().bumps(wgen::kSrcMemWrite);
+    memory.fill(kData + 0x200, 0x40, std::array<uint8_t, 1>{0}, 0);
+    expect(map().bumps(wgen::kSrcMemWrite) == mf + 1, "fill bumps exactly once");
     expect(gen(kData + 0x1000) == g_page1, "write_bytes leaves other pages");
 
     g = gen(kData + 0x1FF8);
