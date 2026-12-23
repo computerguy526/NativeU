@@ -98,17 +98,14 @@ int main() {
             while (!q.boosted && qt < last + 1000) q.tick(qt += 50, false, qp);
             CHECK(q.boosted && qt - last <= q.b.gap_ms + 50);
         }
-        f.tick(t += 33, false, ++p); CHECK(f.boosted);  // first present after the stall: not yet normal
-        f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p);
-        CHECK(f.boosted);                               // 3 normal presents
-        f.tick(t += 33, false, ++p); CHECK(!f.boosted); // 4th normal present: cadence back, off
+        f.tick(t += 33, false, ++p); CHECK(!f.boosted);  // best5c: the first present after the stall ends it
+        f.tick(t += 33, false, ++p); CHECK(!f.boosted);
         // slow but steady frames (200 ms each) are a cadence, not a stall
         for (int i = 0; i < 10; ++i) f.tick(t += 200, false, ++p);
         CHECK(!f.boosted);
         // several presents inside one 100 ms step count as several normal presents
         f.tick(t += 1200, false, p); CHECK(f.boosted);
-        f.tick(t += 100, false, p += 4); CHECK(f.boosted);   // one gap of 1300 ms -> cadence 0 first
-        f.tick(t += 100, false, p += 4); CHECK(!f.boosted);  // 4 more quick ones: normal
+        f.tick(t += 100, false, p += 4); CHECK(!f.boosted);  // presents again: off at once
         // cap + cooldown still apply to a stall
         f.tick(t += 1200, false, p); CHECK(f.boosted);
         const uint64_t on_at = t;
@@ -140,6 +137,22 @@ int main() {
             CHECK(s.b.stall_threshold() == 2400);
             s.tick(st += 1500, false, sp); CHECK(!s.boosted);
             s.tick(st += 1000, false, sp); CHECK(s.boosted);
+        }
+        // HW 12-23 hub lock-in: a slow scene (285 ms frames) that gets slower while boosted (FastLoad = GPU at
+        // minimum -> 700 ms frames) must not latch: one real stall boosts once, every present drops it
+        {
+            Fake s; s.b.enabled = true; s.b.gap_mode = true; uint64_t st = 0, sp = 0;
+            for (int i = 0; i < 20; ++i) s.tick(st += 285, false, ++sp);
+            for (int k = 0; k < 26; ++k) s.tick(st += 50, false, sp);  // 1300 ms load hitch
+            CHECK(s.boosted);
+            int boosted_frames = 0;
+            for (int i = 0; i < 100; ++i) {
+                const uint64_t frame = s.boosted ? 700 : 285;           // boost slows the frames
+                for (uint64_t e = 50; e < frame; e += 50) s.tick(st += 50, false, sp);
+                s.tick(st += frame % 50 == 0 ? 50 : frame % 50, false, ++sp);
+                if (s.boosted) ++boosted_frames;
+            }
+            CHECK(!s.boosted && boosted_frames == 0 && s.b.gap_boosts == 1);
         }
         // no present seen yet (before the renderer): gap mode waits for the first present (boot rule covers it)
         Fake k; k.b.enabled = true; k.b.gap_mode = true;
