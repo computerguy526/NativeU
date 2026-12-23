@@ -242,6 +242,7 @@ void sp_present_cpu(SDL_Renderer* r, const uint8_t* rgba, bool spinner, uint64_t
 // Host thread: ~15 Hz. Stall or splash hold -> draw the held picture (or splash) with the spinner, so it moves
 // even while the guest is busy for seconds.
 void sp_tick(SDL_Renderer* r) {
+    if (!sp::spinner_may_tick(nwii::runtime::loadblock::cpu_boost_flag().load(std::memory_order_relaxed))) return;
     std::lock_guard lock(g_present_mutex);
     const uint64_t now = sp_now();
     if (!g_sp.stall.tick(now, g_sp.show.holding())) return;

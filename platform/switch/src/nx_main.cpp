@@ -192,16 +192,19 @@ void load_boost_step(uint64_t draws_total) {
         if (g_boost_suspend.load()) g_lboost.suspend(); else g_lboost.resume();
     }
     const uint64_t now = boost_now_ms();
-    g_lboost.note_presents(now, nx_sdl_presents());
+    // best5d: guest swaps only (an SDL present may be the runtime's own load card / boot card)
+    g_lboost.note_presents(now, nwii::runtime::loadblock::guest_swap_count().load(std::memory_order_relaxed));
     const bool load_open = nwii::runtime::loadblock::episode_open_flag().load(std::memory_order_relaxed);
     const int d = g_lboost.step(now, load_open, draws_total);
     if (d == 0) return;
     const Result rc = appletSetCpuBoostMode(d > 0 ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
     g_lboost.applied(d, R_SUCCEEDED(rc), now);
     g_boost_hold = g_lboost.on;
-    nwii::nx::boot_markf("LOAD-BOOST %s%s swap=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu thr=%llums%s",
+    nwii::runtime::loadblock::cpu_boost_flag().store(g_lboost.on, std::memory_order_relaxed);
+    nwii::nx::boot_markf("LOAD-BOOST %s%s swap=%llu guest=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu thr=%llums%s",
                          d > 0 ? "on" : "off", d > 0 ? (load_open ? " (load)" : g_lboost.gap_stall(now) ? " (gap)" : " (boot)") : "",
                          static_cast<unsigned long long>(nx_sdl_presents()),
+                         static_cast<unsigned long long>(nwii::runtime::loadblock::guest_swap_count().load()),
                          static_cast<unsigned long long>(now), rc, static_cast<unsigned long long>(draws_total),
                          static_cast<unsigned long long>(g_lboost.transitions), static_cast<unsigned long long>(g_lboost.caps),
                          static_cast<unsigned long long>(g_lboost.stall_threshold()),
@@ -213,7 +216,8 @@ void load_boost_applet_hook(AppletHookType type, void*) {
     if (type == AppletHookType_OnFocusState) {
         const bool focused = appletGetFocusState() == AppletFocusState_InFocus;
         g_boost_suspend.store(!focused);
-        if (!focused && g_lboost.on) { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); g_lboost.on = false; g_boost_hold = false; }
+        if (!focused && g_lboost.on) { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); g_lboost.on = false; g_boost_hold = false;
+                                       nwii::runtime::loadblock::cpu_boost_flag().store(false, std::memory_order_relaxed); }
     } else if (type == AppletHookType_OnExitRequest) {
         g_boost_suspend.store(true);
         if (g_lboost.on) { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); g_lboost.on = false; g_boost_hold = false; }

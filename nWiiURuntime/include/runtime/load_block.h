@@ -132,6 +132,18 @@ inline OpenFeed& open_feed() {
 // platform loop to turn the console's load boost on/off. Written by the present path only.
 // best5 (Switch splash): true while the frame being presented is a runtime card (boot / prewarm / load card), not a
 // plain game picture. Set by the renderer before each present; the splash neither captures nor ends its hold on one.
+// best5d: guest (GX2) swaps so far, published by the renderer at each guest swap (runtime cards are not counted);
+// the Switch load boost counts these, not SDL presents (a runtime load-card frame ended the boost mid-stall).
+inline std::atomic<uint64_t>& guest_swap_count() {
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
+// best5d: the CPU boost (FastLoad: GPU at minimum) is on; the splash stall spinner pauses so it never waits on the
+// shared GPU queue under g_present_mutex (that blocked the game's own present on HW 12-23).
+inline std::atomic<bool>& cpu_boost_flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
 inline std::atomic<bool>& card_in_frame_flag() {
     static std::atomic<bool> flag{false};
     return flag;
