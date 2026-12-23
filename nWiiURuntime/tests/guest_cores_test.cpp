@@ -712,6 +712,47 @@ void test_thread_core_override() {
     test::require(seen.load() == 0, "thread core: the overridden thread runs on its new Cafe core");
 }
 
+// nxbootmc: a priority-15 yield loop on Cafe core 1 (the core-0 default thread moved there) waits for a flag that only
+// the priority-16 main thread sets. Strict priority never runs main; NWIIU_STARVE_GUARD_MS=1 must, in every mode.
+void test_starve_guard() {
+    setenv("NWIIU_STARVE_GUARD_MS", "1", 1);  // read per Machine
+    Rig rig;
+    std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
+    std::array<std::array<uint32_t, 32>, 3> regs{};
+    {
+        auto& a = progs[0];  // spinner
+        const uint32_t loop = a.here();
+        a.op(lwz(26, 0, 24));
+        a.op(11u << 26 | 26u << 16);  // cmpwi cr0, r26, 0
+        const uint32_t to_done = a.here();
+        a.op(0);
+        a.op(addi(25, 25, 1));
+        a.op(addi(20, 0, 2500));  // > YIELD_PARK max_ins between yields: not an empty poll, never parked
+        const uint32_t delay = a.here();
+        a.op(addic_dot(20, 20, -1));
+        a.bne(delay);
+        a.bl(kYield);
+        a.b(loop);
+        const uint32_t done = a.here();
+        a.b(kDone);
+        a.words[(to_done - a.base) / 4] = 16u << 26 | 4u << 21 | 2u << 16 | ((done - to_done) & 0xFFFC);
+        regs[0][24] = kFlag;
+    }
+    progs[1].op(addi(5, 0, 1));
+    progs[1].op(stw(5, 0, 24));
+    progs[1].b(kDone);
+    regs[1][24] = kFlag;
+    progs[2].b(kDone);
+    rig.start(progs, regs);
+    rig.image.memory.write32(kFlag, 0, 0);
+    rig.machine->set_thread_priority(abi::kDefaultThreadCore0, 15);
+    rig.machine->set_thread_affinity(abi::kDefaultThreadCore0, 0x2);
+    rig.run("starve guard");
+    unsetenv("NWIIU_STARVE_GUARD_MS");
+    std::printf("starve guard: grants %llu\n", static_cast<unsigned long long>(rig.machine->starve_guard_grants()));
+    test::require(rig.image.memory.read32(kFlag, 0) == 1, "starve guard: main ran under the priority-15 yield loop");
+}
+
 // ---- multicore2: GATE-COST accounting (parallel modes count real gate traffic) ----
 void test_gate_cost() {
     namespace gcost = nwii::runtime::gatecost;
@@ -758,6 +799,7 @@ int main(int argc, char** argv) {
     test_mp_task_queue();
     test_yield_park();
     test_thread_core_override();
+    test_starve_guard();
     std::printf("guest_cores_test mode %u: ok\n", g_mode);
     return 0;
 }

@@ -575,7 +575,29 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
             }
         }
     }
-    return best(0);
+    Thread* selected = best(0);
+    // nxbootmc: NWIIU_STARVE_GUARD_MS also with parallel cores (same rule as the cooperative select_ready): a
+    // lower-priority thread ready on this core for <ms> of guest time while higher-priority work kept the core gets
+    // one quantum, oldest first. Without it a priority-15 yield loop on Cafe core 1 starved the priority-16 main
+    // thread for good (Switch boot, Ryujinx HW-speed rig: no present after swap 54).
+    if (selected != nullptr && starve_guard_ticks_ != 0) {
+        const uint64_t now = current_time_ticks();
+        Thread* starved = nullptr;
+        for (auto& candidate : threads_) {
+            if (candidate.state != ThreadState::ready || (candidate.affinity & (1u << core)) == 0 ||
+                (candidate.pinned_core < 3 && candidate.pinned_core != core) || !available(candidate) ||
+                !core_available(candidate, core) || candidate.priority <= selected->priority ||
+                now < candidate.ready_tick || now - candidate.ready_tick < starve_guard_ticks_) {
+                continue;
+            }
+            if (starved == nullptr || candidate.ready_tick < starved->ready_tick) starved = &candidate;
+        }
+        if (starved != nullptr) {
+            ++starve_guard_grants_;
+            selected = starved;
+        }
+    }
+    return selected;
 }
 
 void Machine::host_worker(uint32_t worker) {
