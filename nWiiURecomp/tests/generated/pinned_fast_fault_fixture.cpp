@@ -48,36 +48,26 @@ extern "C" void batch_fault_batched(nwii::runtime::CPUContext& cpu,
     (void)memory;
     try {
     // 0x02100000: 0x38630001
-    cpu.pc = 0x02100000;
     cpu.gpr[3] = cpu.gpr[3] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x02100004: 0x80940000
-    cpu.pc = 0x02100004;
-    cpu.gpr[4] = memory.read32(cpu.gpr[20] + static_cast<uint32_t>(0), cpu.pc);
-    cpu.pc += 4;
+    cpu.gpr[4] = memory.read32(cpu.gpr[20] + static_cast<uint32_t>(0), 0x02100004);
     // 0x02100008: 0x38A50001
-    cpu.pc = 0x02100008;
     cpu.gpr[5] = cpu.gpr[5] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x0210000C: 0x80D50000
-    cpu.pc = 0x0210000C;
-    cpu.gpr[6] = memory.read32(cpu.gpr[21] + static_cast<uint32_t>(0), cpu.pc);
-    cpu.pc += 4;
+    cpu.gpr[6] = memory.read32(cpu.gpr[21] + static_cast<uint32_t>(0), 0x0210000C);
     // 0x02100010: 0x90760004
-    cpu.pc = 0x02100010;
-    memory.write32(cpu.gpr[22] + static_cast<uint32_t>(4), cpu.gpr[3], cpu.pc);
-    cpu.pc += 4;
+    memory.write32(cpu.gpr[22] + static_cast<uint32_t>(4), cpu.gpr[3], 0x02100010);
     // 0x02100014: 0x38E70001
-    cpu.pc = 0x02100014;
     cpu.gpr[7] = cpu.gpr[7] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x02100018: 0x81170000
-    cpu.pc = 0x02100018;
-    cpu.gpr[8] = memory.read32(cpu.gpr[23] + static_cast<uint32_t>(0), cpu.pc);
-    cpu.pc += 4;
+    cpu.gpr[8] = memory.read32(cpu.gpr[23] + static_cast<uint32_t>(0), 0x02100018);
     // 0x0210001C: 0x480000E5
     cpu.pc = 0x0210001C;
     nwii::runtime::ppc::b(cpu, 0x02100100, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02100000);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02100000);
         throw;
@@ -98,36 +88,27 @@ extern "C" NWII_PIN_CC void batch_fault_pinned_p(NWII_PIN_PARAMS) {
     (void)memory;
     try {
     // 0x02100000: 0x38630001
-    cpu.pc = 0x02100000;
     cpu.gpr[3] = cpu.gpr[3] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x02100004: 0x80940000
-    cpu.pc = 0x02100004;
-    cpu.gpr[4] = memory.read32(cpu.gpr[20] + static_cast<uint32_t>(0), cpu.pc);
-    cpu.pc += 4;
+    cpu.gpr[4] = memory.read32(cpu.gpr[20] + static_cast<uint32_t>(0), 0x02100004);
     // 0x02100008: 0x38A50001
-    cpu.pc = 0x02100008;
     cpu.gpr[5] = cpu.gpr[5] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x0210000C: 0x80D50000
-    cpu.pc = 0x0210000C;
-    cpu.gpr[6] = memory.read32(cpu.gpr[21] + static_cast<uint32_t>(0), cpu.pc);
-    cpu.pc += 4;
+    cpu.gpr[6] = memory.read32(cpu.gpr[21] + static_cast<uint32_t>(0), 0x0210000C);
     // 0x02100010: 0x90760004
-    cpu.pc = 0x02100010;
-    memory.write32(cpu.gpr[22] + static_cast<uint32_t>(4), cpu.gpr[3], cpu.pc);
-    cpu.pc += 4;
+    memory.write32(cpu.gpr[22] + static_cast<uint32_t>(4), cpu.gpr[3], 0x02100010);
     // 0x02100014: 0x38E70001
-    cpu.pc = 0x02100014;
     cpu.gpr[7] = cpu.gpr[7] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x02100018: 0x81170000
-    cpu.pc = 0x02100018;
-    cpu.gpr[8] = memory.read32(cpu.gpr[23] + static_cast<uint32_t>(0), cpu.pc);
-    cpu.pc += 4;
+    cpu.gpr[8] = memory.read32(cpu.gpr[23] + static_cast<uint32_t>(0), 0x02100018);
     // 0x0210001C: 0x480000E5
     cpu.pc = 0x0210001C;
     nwii::runtime::pin::ppc::b(cpu, 0x02100100, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02100000);
+        throw;
     } catch (...) {
         cpu.flush_fault();
         nwii::runtime::batch_fault(cpu.real, 0x02100000);
@@ -155,15 +136,17 @@ extern "C" void multiword_plain(nwii::runtime::CPUContext& cpu,
     cpu.pc = 0x02100200;
     nwii::runtime::ppc::stmw(cpu, memory, 29, 20, 0);
     // 0x02100204: 0x38630001
-    cpu.pc = 0x02100204;
     cpu.gpr[3] = cpu.gpr[3] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x02100208: 0xBB950000
     cpu.pc = 0x02100208;
     nwii::runtime::ppc::lmw(cpu, memory, 28, 21, 0);
     // 0x0210020C: 0x4BFFFEF5
     cpu.pc = 0x0210020C;
     nwii::runtime::ppc::b(cpu, 0x02100100, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu, 0x02100200);
+        throw;
     } catch (...) {
         nwii::runtime::batch_fault(cpu, 0x02100200);
         throw;
@@ -193,9 +176,7 @@ extern "C" NWII_PIN_CC void multiword_pinned_p(NWII_PIN_PARAMS) {
     }
     cpu.pc += 4;
     // 0x02100204: 0x38630001
-    cpu.pc = 0x02100204;
     cpu.gpr[3] = cpu.gpr[3] + static_cast<uint32_t>(1);
-    cpu.pc += 4;
     // 0x02100208: 0xBB950000
     cpu.pc = 0x02100208;
     {
@@ -209,6 +190,11 @@ extern "C" NWII_PIN_CC void multiword_pinned_p(NWII_PIN_PARAMS) {
     // 0x0210020C: 0x4BFFFEF5
     cpu.pc = 0x0210020C;
     nwii::runtime::pin::ppc::b(cpu, 0x02100100, true);
+    } catch (const nwii::runtime::GuestFault& fault) {
+        cpu.flush_fault();
+        if (fault.pc != 0) cpu.pc = fault.pc;
+        nwii::runtime::batch_fault(cpu.real, 0x02100200);
+        throw;
     } catch (...) {
         cpu.flush_fault();
         nwii::runtime::batch_fault(cpu.real, 0x02100200);

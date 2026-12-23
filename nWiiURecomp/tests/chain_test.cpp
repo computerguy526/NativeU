@@ -964,16 +964,30 @@ void test_dispatch_accounting() {
                   "chained tails replace dispatches");
     // nxguest: B7's blr return re-enters B1 in the block itself.
     const Outcome indirect = run(kModes[8], Scenario::normal, big, big);
+#if NWIIU_CHAIN_PINNED
+    // Pinned bodies chain indirectly only through a table of pinned bodies
+    // (NWIIU_PINNED_ENTRY=1): without it the tail falls back to a return.
+    test::require(indirect.dispatches == chained.dispatches,
+                  "pinned indirect tails need pinned table entries");
+    if (kFast) {
+        const Outcome pin_chained = run(kModes[11], Scenario::normal, big, big);
+        const Outcome pin_indirect = run(kModes[14], Scenario::normal, big, big);
+        test::require(pin_indirect.dispatches < pin_chained.dispatches,
+                      "pinned indirect tails replace the return dispatches");
+    }
+#else
     test::require(kFast ? indirect.dispatches < chained.dispatches
                         : indirect.dispatches == chained.dispatches,
                   "indirect tails replace the return dispatches (only with "
                   "--indirect-chain code)");
+#endif
     // NWIIU_EXIT_CAUSES: the unchained returns are counted as `ret`.
     Executor::set_exit_causes(true);
     const auto before = Executor::exit_causes();
-    run(kModes[6], Scenario::normal, big, big);
+    // Pinned builds: the indirect tails need the pinned table (modes 11/14).
+    run(kModes[kPinned ? 11 : 6], Scenario::normal, big, big);
     const auto mid = Executor::exit_causes();
-    run(kModes[8], Scenario::normal, big, big);
+    run(kModes[kPinned ? 14 : 8], Scenario::normal, big, big);
     const auto after = Executor::exit_causes();
     Executor::set_exit_causes(false);
     test::require(mid.ret > before.ret, "blr re-dispatches are counted as ret");
