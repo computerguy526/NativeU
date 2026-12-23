@@ -68,7 +68,6 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/msl_convert.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
     ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/bpe_hook.cpp ${R}/task_wait.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_prof.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp
@@ -173,6 +172,8 @@ if(NWIIU_NX_GENERATED)
     # nxfault: crt0's jump to libnx's exception entry goes through nx_fault_entry.cpp first (data aborts at fault
     # sites of a --fault-access export resume at their slow path; everything else reaches libnx unchanged). Linked
     # into every title NRO: without fault sites the table is empty and the wrapper only forwards.
+    # linked as an object of the executable: ld does not pull an archive member for a __wrap_ symbol (12-23 b1 link)
+    target_sources(yoshi_nx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp)
     target_link_options(yoshi_nx PRIVATE -Wl,--wrap=__libnx_exception_entry)
     # nxcode: an export made with `--hot-order ... --hot-tiers` carries hot_sections.ld (the hot parts of the profile's
     # tier 0/1 blocks, hottest tier first). GNU ld --section-ordering-file places them at the start of .text; the
@@ -199,6 +200,8 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
+    # linked as an object of the executable: ld does not pull an archive member for a __wrap_ symbol (12-23 b1 link)
+    target_sources(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp)
     target_link_options(yoshi_nx_interp PRIVATE -Wl,--wrap=__libnx_exception_entry)
     # nxpin5: -DNWIIU_NX_CODEGEN_TAG=<tag> (the export's codegen flavour, e.g. tiers+pinned) goes on the boot features: line.
     set(NWIIU_NX_CODEGEN_TAG "" CACHE STRING "codegen flavour named on the boot features: line (empty = not printed)")
