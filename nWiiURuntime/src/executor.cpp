@@ -1,6 +1,7 @@
 #include "runtime/executor.h"
 #include "runtime/native_lookup.h"
 #include "runtime/import_cache.h"
+#include "runtime/gx2_gate.h"
 #include "runtime/exec_profile.h"
 #include "runtime/exec_counters.h"
 #include "runtime/block_chain.h"
@@ -295,6 +296,9 @@ void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
     const auto* binding = t_import_cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_);
     import = binding ? binding->target : nullptr;
     handler = binding ? binding->handler : nullptr;
+    // nxgate: the import's GX2 gate kind for the HleGate::enter() that follows (gx2_gate.h)
+    gx2gate::t_kind = binding ? binding->gx2 : gx2gate::kNone;
+    gx2gate::t_pc = pc;
 }
 
 size_t Executor::trace_enter(uint32_t address, uint32_t thread_id,
@@ -1403,12 +1407,14 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         const ImportTarget* import_target = nullptr;
         const HleHandler* import_handler = nullptr;
         bool gate_free = false;
+        uint8_t import_kind = gx2gate::kNone;
         if (gx2lean::on(gx2lean::kImport)) {
             const auto* binding = t_import_cache.lookup(
                 cpu.pc, image_.imports, hle_handlers_, import_cache_id_);
             if (binding != nullptr) {
                 import_target = binding->target;
                 import_handler = binding->handler;
+                import_kind = binding->gx2;
                 gate_free = binding->leaf == leafimport::Kind::gate_free &&
                             leaf_imports;
             }
@@ -1441,7 +1447,11 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                 ~Gate() {
                     if (gate != nullptr) gate->leave();
                 }
-            } gate{hle_gate_};
+            };
+            // nxgate: the GX2 gate kind of this import (cached per slot) for HleGate::enter()
+            gx2gate::t_kind = import_kind;
+            gx2gate::t_pc = cpu.pc;
+            Gate gate{hle_gate_};
             framecost::census_hit(cpu.lr);
             action = (*import_handler)(cpu, image_.memory);
         }
@@ -1923,6 +1933,7 @@ ExecutionSlice Executor::run_slice(
             lookup_import_cached(cpu.pc, import_target, import_handler);
         } else if (const auto import = image_.imports.find(cpu.pc);
                    import != image_.imports.end()) {
+            gx2gate::t_kind = gx2gate::kNone;
             import_target = &import->second;
             if (const auto handler = hle_handlers_.find(cpu.pc);
                 handler != hle_handlers_.end()) {

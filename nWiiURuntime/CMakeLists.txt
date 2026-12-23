@@ -1247,3 +1247,28 @@ add_executable(dd_fast_test tests/dd_fast_test.cpp)
 target_link_libraries(dd_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(dd_fast_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME dd_fast_test COMMAND dd_fast_test)
+
+# nxgate (2026-12-23): NWIIU_GATE_HANDOFF lock stress (exclusion, no lost wakeup, FIFO, starvation bound) and
+# NWIIU_GX2_GATE=own on three Cafe cores (owner fast path, second-thread fallback, on_guest_copy lock), with and
+# without the hand-off gate; guest_cores / park_wait suites also run with the hand-off gate on.
+add_executable(gate_handoff_test tests/gate_handoff_test.cpp)
+target_include_directories(gate_handoff_test PRIVATE include)
+target_link_libraries(gate_handoff_test PRIVATE Threads::Threads)
+add_test(NAME gate_handoff_test COMMAND gate_handoff_test)
+set_tests_properties(gate_handoff_test PROPERTIES TIMEOUT 120)
+add_executable(gx2_gate_test tests/gx2_gate_test.cpp)
+target_link_libraries(gx2_gate_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_gate_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_gate_coop_test COMMAND gx2_gate_test 1)
+add_test(NAME gx2_gate_2_test COMMAND gx2_gate_test 2)
+add_test(NAME gx2_gate_3_test COMMAND gx2_gate_test 3)
+add_test(NAME gx2_gate_3_handoff_test COMMAND gx2_gate_test 3 handoff)
+set_tests_properties(gx2_gate_coop_test gx2_gate_2_test gx2_gate_3_test gx2_gate_3_handoff_test PROPERTIES TIMEOUT 120)
+add_test(NAME guest_cores_3_handoff_test COMMAND guest_cores_test 3)
+add_test(NAME park_wait_3_handoff_test COMMAND park_wait_test 3)
+set_tests_properties(guest_cores_3_handoff_test park_wait_3_handoff_test PROPERTIES TIMEOUT 120
+    ENVIRONMENT "NWIIU_GATE_HANDOFF=1")
+add_executable(nx_lock_census_test ../platform/switch/tests/nx_lock_census_test.cpp)
+target_include_directories(nx_lock_census_test PRIVATE ../platform/switch/include)
+target_link_libraries(nx_lock_census_test PRIVATE Threads::Threads)
+add_test(NAME nx_lock_census_test COMMAND nx_lock_census_test)

@@ -2,6 +2,7 @@
 
 #include "runtime/executor.h"
 #include "runtime/leaf_imports.h"
+#include "runtime/gx2_gate.h"
 
 #include <array>
 #include <bit>
@@ -19,6 +20,8 @@ struct ImportBinding {
     const HleHandler* handler;
     // nximport: leafimport::classify of the import, computed once per slot fill.
     leafimport::Kind leaf;
+    // nxgate: gx2gate::classify of the import (kNone / kGx2 / kOwn), computed once per slot fill.
+    uint8_t gx2;
 };
 
 // One cache per executor run or host thread. The import and handler maps
@@ -38,7 +41,7 @@ public:
             imports_ = imports.size();
             handlers_ = handlers.size();
             gap_end_ = 0;
-            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none});
+            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none, gx2gate::kNone});
         }
 
         // Mix module pages into the stub index. Compare the complete PC
@@ -57,11 +60,16 @@ public:
         const auto handler = handlers.find(pc);
         slot = {pc, &target->second,
                 handler == handlers.end() ? nullptr : &handler->second,
-                leafimport::classify(target->second.module, target->second.symbol)};
+                leafimport::classify(target->second.module, target->second.symbol),
+                gx2gate::classify(target->second.module, target->second.symbol, sampler_value())};
         return &slot;
     }
 
 private:
+    static bool sampler_value() {
+        static const bool v = gx2gate::sampler_value_word();
+        return v;
+    }
     uint64_t owner_{}, gap_begin_{}, gap_end_{};
     // Force initialisation even if the first lookup has two empty maps.
     size_t imports_{SIZE_MAX}, handlers_{};

@@ -13,11 +13,13 @@
 #include "runtime/memory_commit.h"
 #include "nx/usb_log.h"
 #include "nx/thread_plan.h"
+#include "nx/lock_census.h"
 #include "runtime/thread_role.h"
 #include "runtime/guest_cores.h"
 #include "runtime/guest_cores_policy.h"
 
 #include <switch.h>
+extern "C" char __start__;  // nxgate census offsets
 #include <malloc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -675,8 +677,20 @@ threadplan::Kind kind_of(nwii::runtime::threadrole::Role role) {
     return threadplan::Kind::worker;
 }
 
+}  // namespace
+void lockcensus_set_role(uint8_t role);  // nx_malloc_wrap.cpp
+bool lockcensus_enable_from_env();
+namespace {
 void role_hook(nwii::runtime::threadrole::Role role) {
     using nwii::runtime::threadrole::Role;
+    {  // nxgate census: malloc-lock counters per role (nx/lock_census.h)
+        namespace lc = nwii::nx::lockcensus;
+        nwii::nx::lockcensus_set_role(role == Role::guest    ? lc::kGuest
+                                      : role == Role::render ? lc::kRender
+                                      : role == Role::audio  ? lc::kAudio
+                                      : role == Role::loader ? lc::kLoader
+                                                             : lc::kPool);
+    }
     const bool loader = role == Role::loader;
     const bool pool_core = loader || role == Role::audio;
     const int core = g_cores.core[static_cast<size_t>(pool_core ? Role::worker : role)];
@@ -778,6 +792,7 @@ void guest_core_hook(uint32_t cafe_core) {
         log("multicore: NWIIU_NX_CAFE_CORES malformed: Cafe core %u worker not pinned", cafe_core);
         return;
     }
+    nwii::nx::lockcensus_set_role(cafe_core == 1 ? nwii::nx::lockcensus::kGuest : nwii::nx::lockcensus::kCafe);
     const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
     // nxbootmc: the worker of Cafe core 1 runs the guest main thread: guest role priority (thread_plan.h) and the
     // guest handle (promote_guest_after_first_swap); the other workers get the worker role priority.
@@ -830,6 +845,9 @@ static void probe_cores_and_plan() {
 
 bool install_thread_roles() {
     probe_cores_and_plan();
+    if (lockcensus_enable_from_env())
+        log("nxgate: lock census on (malloc lock per role + operator new callers; offsets from __start__=0x%llx)",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&__start__)));
     const char* v = std::getenv("NWIIU_NX_CORES");
     if (!nwii::runtime::threadrole::parse_cores(v, 2, g_cores)) {
         log("nxspeed: NWIIU_NX_CORES=%s: no thread pinning (every thread on the default core)", v ? v : "");
@@ -948,7 +966,10 @@ extern "C" int mprotect(void*, size_t, int) { return 0; }
 #include <new>
 #include <unwind.h>
 #include "nx/alloc_track.h"
-namespace nwii::nx { void alloc_track_dump(int); }
+namespace nwii::nx {
+void alloc_track_dump(int);
+void lockcensus_note_new(uintptr_t caller);  // nx_malloc_wrap.cpp
+}
 extern "C" int main(int, char**);
 namespace {
 constexpr std::size_t kTrackMin = std::size_t{64} << 10;
@@ -980,6 +1001,7 @@ void* operator new(std::size_t n) {
         }
         throw std::bad_alloc();
     }
+    nwii::nx::lockcensus_note_new(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));  // nxgate census
     if (g_track_on && n >= kTrackMin) {
         mutexLock(&g_track_mu);
         g_track.record(p, n, g_track_frame == 0 ? reinterpret_cast<uintptr_t>(__builtin_return_address(0)) : unwind_caller(g_track_frame));

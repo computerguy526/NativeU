@@ -39,6 +39,9 @@
 #include "runtime/guest_cores.h"
 #include "runtime/frame_cost.h"
 #include "runtime/gate_cost.h"
+#include "runtime/gate_handoff.h"
+#include "runtime/gx2_gate.h"
+#include "runtime/gx2_lean.h"
 #include "runtime/host_notify.h"
 #include <cstdlib>
 #include <string>
@@ -76,12 +79,80 @@ bool hle_wait_parking_enabled() {
 // 3 = any other host thread (the SDL main thread at the run boundary). "main" = the wait of the guest main thread
 // alone (inside its own slices). Clock reads only when the word is set.
 namespace gatecost {
-bool on() {
-    static const bool v = [] {
-        const char* e = std::getenv("NWIIU_GATE_COST");
-        return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
-    }();
+namespace {
+bool word(const char* name) {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+}
+}  // namespace
+bool census_on() {
+    static const bool v = word("NWIIU_NX_LOCK_CENSUS");
     return v;
+}
+bool on() {
+    static const bool v = word("NWIIU_GATE_COST") || census_on();
+    return v;
+}
+thread_local uint32_t t_thread = 0;
+thread_local uint32_t t_import_pc = 0;
+namespace {
+std::atomic<uint32_t> g_holder_thread{0}, g_holder_pc{0};
+std::mutex g_holder_mu;
+std::array<HolderCount, kHolderSlots> g_holders{};
+std::atomic<ExtraHook> g_extra{nullptr};
+}  // namespace
+void set_extra_hook(ExtraHook hook) { g_extra.store(hook, std::memory_order_release); }
+ExtraHook extra_hook() { return g_extra.load(std::memory_order_acquire); }
+void note_contended_start() {
+    if (!census_on() || !t_main) return;
+    totals().main_contended.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t th = g_holder_thread.load(std::memory_order_relaxed);
+    const uint32_t pc = g_holder_pc.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> g(g_holder_mu);
+    add_holder(g_holders, th, pc);
+}
+void note_slept(uint64_t sleeps, uint64_t ns) {
+    auto& t = totals();
+    t.all_sleeps.fetch_add(sleeps, std::memory_order_relaxed);
+    t.all_sleep_ns.fetch_add(ns, std::memory_order_relaxed);
+    if (t_main) {
+        t.main_sleeps.fetch_add(sleeps, std::memory_order_relaxed);
+        t.main_sleep_ns.fetch_add(ns, std::memory_order_relaxed);
+    }
+}
+void note_gx2_own() {
+    totals().gx2own[t_slot < kSlots ? t_slot : 3].fetch_add(1, std::memory_order_relaxed);
+}
+std::string take_census_line(uint64_t frames, const char* (*name)(void* ctx, uint32_t pc), void* ctx) {
+    auto& t = totals();
+    const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
+    char buf[200];
+    std::snprintf(buf, sizeof buf, " main_sleeps=%.1f main_sleep_ms=%.3f sleeps=%.1f sleep_ms=%.3f main_cont=%.1f",
+                  t.main_sleeps.exchange(0) / f, t.main_sleep_ns.exchange(0) / 1e6 / f, t.all_sleeps.exchange(0) / f,
+                  t.all_sleep_ns.exchange(0) / 1e6 / f, t.main_contended.exchange(0) / f);
+    std::string out = buf;
+    HolderCount top[5]{};
+    uint64_t total = 0;
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> g(g_holder_mu);
+        for (const auto& e : g_holders) total += e.n;
+        n = top_holders(g_holders, top, 5);
+        g_holders = {};
+    }
+    out += " holders=";
+    for (size_t i = 0; i < n; ++i) {
+        const char* sym = top[i].pc == 0 ? "sched" : (name != nullptr ? name(ctx, top[i].pc) : nullptr);
+        if (sym != nullptr)
+            std::snprintf(buf, sizeof buf, "%s%08X:%s:%.0f%%", i ? "," : "", top[i].thread, sym,
+                          total ? 100.0 * top[i].n / total : 0.0);
+        else
+            std::snprintf(buf, sizeof buf, "%s%08X:%08X:%.0f%%", i ? "," : "", top[i].thread, top[i].pc,
+                          total ? 100.0 * top[i].n / total : 0.0);
+        out += buf;
+    }
+    if (n == 0) out += "-";
+    return out;
 }
 Totals& totals() {
     static Totals t;
@@ -106,6 +177,10 @@ void note_acquired(uint64_t wait_ns, bool contended) {
         if (t_main) t.main_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
     }
     t_acquired_ns = now_ns();
+    if (census_on()) {
+        g_holder_thread.store(t_thread, std::memory_order_relaxed);
+        g_holder_pc.store(t_import_pc, std::memory_order_relaxed);
+    }
 }
 void note_released() {
     if (t_acquired_ns == 0) return;
@@ -124,9 +199,12 @@ std::string take_line(uint64_t frames) {
     for (uint32_t s = 0; s < kSlots; ++s) {
         const uint64_t w = t.wait_ns[s].exchange(0), h = t.hold_ns[s].exchange(0);
         const uint64_t a = t.acq[s].exchange(0), c = t.contended[s].exchange(0);
-        const uint64_t l = t.leaf[s].exchange(0);
+        const uint64_t l = t.leaf[s].exchange(0), g = t.gx2own[s].exchange(0);
         std::snprintf(buf, sizeof buf, " %s%u=wait:%.3f,hold:%.3f,acq:%.1f,cont:%.1f,leaf:%.1f", s < 3 ? "c" : "o",
                       s < 3 ? s : 0, w / 1e6 / f, h / 1e6 / f, a / f, c / f, l / f);
+        out += buf;
+        buf[0] = '\0';
+        if (g != 0) std::snprintf(buf, sizeof buf, ",gx2own:%.1f", g / f);
         out += buf;
     }
     std::snprintf(buf, sizeof buf, " main_wait=%.3f idle=%.1f", t.main_wait_ns.exchange(0) / 1e6 / f,
@@ -137,12 +215,25 @@ std::string take_line(uint64_t frames) {
 }  // namespace gatecost
 
 namespace {
+// nxgate NWIIU_GATE_HANDOFF=1: spin <= NWIIU_GATE_SPIN_US, then block on a condvar (gate_handoff.h) instead of the
+// 2000-turn spin + 10 us sleep loop. Default off = the loop below, byte-for-byte the old behaviour.
+bool gate_handoff_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_GATE_HANDOFF");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 // Short critical sections (scheduler pick, one HLE call) handed between three
 // busy host threads: spin briefly, then either yield (default) or park on the
 // atomic while an HLE owner is active. Satisfies Lockable for
 // condition_variable_any.
 class SpinThenBlockMutex {
 public:
+    SpinThenBlockMutex() : handoff_on_(gate_handoff_enabled()) {
+        if (handoff_on_) handoff_.set_config(gatehandoff::config_from_env());
+    }
     void lock() {
         if (gatecost::on()) {
             lock_measured();
@@ -151,18 +242,25 @@ public:
         lock_plain();
     }
     void lock_measured() {
-        if (!locked_.load(std::memory_order_relaxed) && !locked_.exchange(true, std::memory_order_acquire)) {
+        if (try_lock_raw()) {
             hle_time_profile::acquired();
             gatecost::note_acquired(0, false);
             return;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        gatecost::note_contended_start();  // nxgate census: who holds the gate when this thread starts to wait
         lock_plain();
         gatecost::note_acquired(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::steady_clock::now() - t0).count()),
                                 true);
     }
     void lock_plain() {
+        if (handoff_on_) {
+            const uint64_t t0 = gatecost::census_on() ? gatehandoff::mono_ns() : 0;
+            if (handoff_.lock() && t0 != 0) gatecost::note_slept(1, gatehandoff::mono_ns() - t0);
+            hle_time_profile::acquired();
+            return;
+        }
         for (int spin = 0; spin < 2000; ++spin) {
             if (!locked_.load(std::memory_order_relaxed) &&
                 !locked_.exchange(true, std::memory_order_acquire)) {
@@ -173,6 +271,9 @@ public:
             asm volatile("yield");
 #endif
         }
+        const bool census = gatecost::census_on();
+        uint64_t sleeps = 0;
+        const uint64_t t0 = census ? gatehandoff::mono_ns() : 0;
         while (locked_.exchange(true, std::memory_order_acquire)) {
             if (hle_wait_parking_enabled()) {
                 locked_.wait(true, std::memory_order_relaxed);
@@ -185,12 +286,13 @@ public:
                 std::this_thread::yield();
 #endif
             }
+            ++sleeps;
         }
+        if (census && sleeps != 0) gatecost::note_slept(sleeps, gatehandoff::mono_ns() - t0);
         hle_time_profile::acquired();
     }
     bool try_lock() {
-        const bool acquired = !locked_.load(std::memory_order_relaxed) &&
-               !locked_.exchange(true, std::memory_order_acquire);
+        const bool acquired = try_lock_raw();
         if (acquired) hle_time_profile::acquired();
         if (acquired && gatecost::on()) gatecost::note_acquired(0, false);
         return acquired;
@@ -198,20 +300,110 @@ public:
     void unlock() {
         hle_time_profile::released();
         if (gatecost::on()) gatecost::note_released();
+        if (handoff_on_) {
+            handoff_.unlock();
+            return;
+        }
         locked_.store(false, std::memory_order_release);
         if (hle_wait_parking_enabled()) locked_.notify_one();
     }
+    gatehandoff::Stats* handoff_stats() { return handoff_on_ ? &handoff_.stats() : nullptr; }
 
 private:
+    bool try_lock_raw() {
+        if (handoff_on_) return handoff_.try_lock();
+        return !locked_.load(std::memory_order_relaxed) && !locked_.exchange(true, std::memory_order_acquire);
+    }
+    const bool handoff_on_;
     std::atomic<bool> locked_{};
+    gatehandoff::HandoffLock handoff_;
 };
+
+// nxgate NWIIU_GX2_GATE=own (gx2_gate.h): the GX2 lock. Re-entrant per thread through t_gx2_depth.
+gatehandoff::HandoffLock& gx2_lock_object() {
+    static gatehandoff::HandoffLock l(gatehandoff::config_from_env());
+    return l;
+}
+thread_local uint32_t t_gx2_depth = 0;
+std::atomic<bool> g_gx2_active{false};  // word on AND the gate is in use (set by run_host_threads)
+void gx2_lock() {
+    if (t_gx2_depth++ == 0) gx2_lock_object().lock();
+}
+void gx2_unlock() {
+    if (--t_gx2_depth == 0) gx2_lock_object().unlock();
+}
 } // namespace
+
+namespace gx2gate {
+thread_local uint8_t t_kind = 0;
+thread_local uint32_t t_pc = 0;
+void lock_for_copy() { gx2_lock(); }
+void unlock_for_copy() { gx2_unlock(); }
+CopyGuard::CopyGuard() : taken(g_gx2_active.load(std::memory_order_relaxed)) {
+    if (taken) gx2_lock();
+}
+CopyGuard::~CopyGuard() {
+    if (taken) gx2_unlock();
+}
+}  // namespace gx2gate
 
 struct Machine::HostThreads final : HleGate {
     explicit HostThreads(Machine& owner) : machine(owner) {}
 
-    void enter() override { big.lock(); }
-    void leave() override { big.unlock(); }
+    // nxgate: the executor stores the import's gx2gate kind + pc in thread-locals right before enter().
+    // Taken: 1 = big gate, 2 = GX2 lock only (owner thread, own-kind setter), 3 = big gate + GX2 lock.
+    void enter() override {
+        const uint8_t kind = gx2gate::t_kind;
+        gx2gate::t_kind = gx2gate::kNone;
+        gatecost::t_import_pc = gx2gate::t_pc;
+        uint8_t took = 1;
+        if (kind != gx2gate::kNone && g_gx2_active.load(std::memory_order_relaxed)) {
+            if (kind == gx2gate::kOwn && owner_ok()) {
+                took = 2;
+                gx2_lock();
+                if (gatecost::on()) gatecost::note_gx2_own();
+            } else {
+                took = 3;
+                big.lock();
+                gx2_lock();
+            }
+        } else {
+            big.lock();
+        }
+        if (t_depth < kDepth) t_took[t_depth] = took;
+        ++t_depth;
+    }
+    void leave() override {
+        gatecost::t_import_pc = 0;
+        --t_depth;
+        const uint8_t took = t_depth < kDepth ? t_took[t_depth] : 1;
+        if (took != 1) gx2_unlock();
+        if (took != 2) big.unlock();
+    }
+    // First guest thread with an own-kind call owns the GX2 fast path; others are logged once and gated.
+    bool owner_ok() {
+        const Machine::Thread* t = Machine::current_;
+        const uint32_t me = t != nullptr ? t->address : 0;
+        if (me == 0) return false;
+        uint32_t expected = 0;
+        if (gx2_owner.compare_exchange_strong(expected, me, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "nxgate: GX2 own-gate owner thread %08X (first setter pc %08X)\n", me,
+                         gx2gate::t_pc);
+            return true;
+        }
+        if (expected == me) return true;
+        if (!gx2_foreign_logged.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr,
+                         "nxgate: GX2 setter from a second thread %08X (owner %08X, pc %08X): that thread takes the "
+                         "big gate + GX2 lock\n",
+                         me, expected, gx2gate::t_pc);
+        return false;
+    }
+    std::atomic<uint32_t> gx2_owner{0};
+    std::atomic<bool> gx2_foreign_logged{false};
+    static constexpr uint32_t kDepth = 4;
+    static thread_local uint8_t t_took[kDepth];
+    static thread_local uint32_t t_depth;
 
     // Runs `work` on the host main thread and waits for it.
     void run_on_main(const std::function<void()>& work) {
@@ -326,6 +518,8 @@ struct Machine::HostThreads final : HleGate {
     std::atomic<uint64_t> executed{};
     uint64_t quantum{kSchedulerQuantum};
 };
+thread_local uint8_t Machine::HostThreads::t_took[Machine::HostThreads::kDepth] = {};
+thread_local uint32_t Machine::HostThreads::t_depth = 0;
 
 void Machine::HostThreadsDeleter::operator()(HostThreads* host) const {
     delete host;
@@ -746,10 +940,12 @@ void Machine::host_worker(uint32_t worker) {
         const uint32_t slice_core = current_core_;
         const uint64_t cost_t0 = frame_cost ? framecost::now_ns() : 0;
         gatecost::t_main = selected->address == main_thread_address();
+        gatecost::t_thread = selected->address;
         lock.unlock();
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
         gatecost::t_main = false;
+        gatecost::t_thread = 0;
         const auto slice_end = profile ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
         const uint64_t cost_ns = cost_t0 != 0 ? framecost::now_ns() - cost_t0 : 0;
@@ -815,6 +1011,37 @@ void Machine::host_worker(uint32_t worker) {
                 const uint64_t frames = swap > last_swap ? swap - last_swap : 0;
                 std::fprintf(stderr, "GATE-COST swap=%llu frames=%llu%s\n", static_cast<unsigned long long>(swap),
                              static_cast<unsigned long long>(frames), gatecost::take_line(frames).c_str());
+                if (gatecost::census_on()) {
+                    // nxgate census (NWIIU_NX_LOCK_CENSUS=1): sleeps, who held the gate when main found it taken,
+                    // hand-off / GX2-lock counters, + the platform's malloc-lock census.
+                    const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
+                    std::string line = gatecost::take_census_line(
+                        frames,
+                        [](void* ctx, uint32_t pc) -> const char* {
+                            const auto& imports = static_cast<Machine*>(ctx)->image_.imports;
+                            const auto it = imports.find(pc);
+                            return it == imports.end() ? nullptr : it->second.symbol.c_str();
+                        },
+                        this);
+                    char buf[200];
+                    if (auto* hs = host.big.handoff_stats()) {
+                        std::snprintf(buf, sizeof buf, " ho_blocked=%.1f ho_block_ms=%.3f ho_handoff=%.2f ho_lost=%llu",
+                                      hs->blocked.exchange(0) / f, hs->block_ns.exchange(0) / 1e6 / f,
+                                      hs->handoffs.exchange(0) / f,
+                                      static_cast<unsigned long long>(hs->lost.load()));
+                        line += buf;
+                    }
+                    if (g_gx2_active.load(std::memory_order_relaxed)) {
+                        auto& gs = gx2_lock_object().stats();
+                        std::snprintf(buf, sizeof buf, " gx2_blocked=%.1f gx2_block_ms=%.3f gx2_spun=%.1f",
+                                      gs.blocked.exchange(0) / f, gs.block_ns.exchange(0) / 1e6 / f,
+                                      gs.spun.exchange(0) / f);
+                        line += buf;
+                    }
+                    if (auto hook = gatecost::extra_hook()) line += hook(frames);
+                    std::fprintf(stderr, "nxgate: swap=%llu frames=%llu%s\n", static_cast<unsigned long long>(swap),
+                                 static_cast<unsigned long long>(frames), line.c_str());
+                }
                 last = now;
                 last_swap = swap;
             }
@@ -879,6 +1106,21 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
         host_.reset(new HostThreads(*this));
         host_->main_id = std::this_thread::get_id();
         executor_.set_hle_gate(host_.get());
+        // nxgate: one boot line for the gate words (off = nothing changes).
+        {
+            const bool want_gx2 = gx2gate::word_on();
+            const bool cache = gx2lean::on(gx2lean::kImport);
+            g_gx2_active.store(want_gx2 && cache, std::memory_order_relaxed);
+            if (want_gx2 || gate_handoff_enabled() || gatecost::census_on()) {
+                const auto c = gatehandoff::config_from_env();
+                std::fprintf(stderr,
+                             "nxgate: handoff=%s spin_us=%u starve_us=%u safety_ms=%u gx2_gate=%s%s census=%s\n",
+                             gate_handoff_enabled() ? "on" : "off", c.spin_ns / 1000, c.starve_ns / 1000,
+                             c.safety_ms, want_gx2 && cache ? "own" : "off",
+                             want_gx2 && !cache ? " (refused: needs the NWIIU_GX2_LEAN import cache)" : "",
+                             gatecost::census_on() ? "on" : "off");
+            }
+        }
         cafe_runtime_.gx2().set_event_dispatch(
             [host = host_.get()](const std::function<void()>& work) {
                 host->run_on_main(work);

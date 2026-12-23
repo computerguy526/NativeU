@@ -1,3 +1,4 @@
+#include "runtime/gx2_gate.h"
 #include "runtime/cheats.h"
 #include "runtime/memory_watch.h"
 #include "runtime/frame_timeline.h"
@@ -2574,7 +2575,11 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
 
 void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
                                uint32_t count) {
-    if (!count || source == destination || recorded_display_lists_.empty()) return;
+    if (!count || source == destination) return;
+    // nxgate NWIIU_GX2_GATE=own: the owner thread's GX2 setters run under the GX2 lock only (gx2_gate.h); this
+    // reads their bind state and edits the list table, so it takes the GX2 lock too (no-op when the word is off).
+    const gx2gate::CopyGuard gx2_guard;
+    if (recorded_display_lists_.empty()) return;
 
     // The host commands live outside guest RAM. Engines often record into
     // a scratch buffer, memcpy the returned byte count into a permanent
