@@ -223,6 +223,7 @@ void sp_ensure_presenter(SDL_Renderer* r) {
         r->presenter = std::make_unique<nwii::nx::Presenter>();
     }
 }
+std::atomic<uint64_t> g_guest_swaps{0};
 void sp_proof(const char* tag, const uint8_t* rgba) {
     if (!g_sp.proof || g_sp.proofs >= 6) return;
     ++g_sp.proofs;
@@ -299,8 +300,10 @@ void sp_init(SDL_Renderer* r) {
 // One game present with the splash layer on. Returns true when it presented (the caller then returns).
 // `pending` = a still-deferred scan GPU texture (consumed by the caller), else the CPU window canvas.
 bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
-    const uint64_t now = sp_now(), n = r->presents + 1;
-    const bool want_pick = !g_sp.pick.done && (g_sp.pick.exact_swap > 0 ? n == g_sp.pick.exact_swap : n > g_sp.pick.after);
+    const uint64_t now = sp_now(), guest = g_guest_swaps.load(std::memory_order_relaxed);
+    const uint64_t n = guest;  // splash swap numbers are guest swaps (runtime cards are not game frames)
+    const bool want_pick = !g_sp.pick.done && guest > 0 &&
+                           (g_sp.pick.exact_swap > 0 ? n >= g_sp.pick.exact_swap : n > g_sp.pick.after);
     const bool need = g_sp.show.phase == sp::Phase::hold || g_sp.show.phase == sp::Phase::fade || want_pick ||
                       g_sp.stall.stalled || g_sp.stall.hold_black;
     if (!need) {
@@ -319,13 +322,13 @@ bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
     const bool black = sp::is_black(g_sp.buf.data(), 1280, 720);
     const sp::Act act = g_sp.stall.on_present(now, black);
     if (want_pick && n > 4000 && !g_sp.pick.exact_swap) g_sp.pick.done = true;  // never lit: give up
-    if (g_sp.pick.offer(n, !black)) {
+    if (guest > 0 && g_sp.pick.offer(g_sp.pick.exact_swap > 0 && n > g_sp.pick.exact_swap ? g_sp.pick.exact_swap : n, !black)) {
         const bool ok = sp::save_file(g_sp.path.c_str(), g_sp.buf.data());
         nwii::nx::log("nxsplash: CAPTURE swap=%llu black=%d -> %s %s", static_cast<unsigned long long>(n), black,
                       g_sp.path.c_str(), ok ? "ok" : "FAILED");
     }
     const bool was_hold = g_sp.show.holding();
-    const int alpha = g_sp.show.on_game_frame(now, !black);
+    const int alpha = g_sp.show.on_game_frame(now, sp::game_frame(guest, !black));
     if (was_hold && g_sp.show.phase == sp::Phase::fade)
         nwii::nx::log("nxsplash: first non-black game frame swap=%llu: cross-fade %llu ms", static_cast<unsigned long long>(n),
                       static_cast<unsigned long long>(sp::kFadeMs));
@@ -349,6 +352,8 @@ bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
     return false;
 }
 }  // namespace
+
+void nx_sdl_note_guest_swaps(uint64_t guest_swaps) { g_guest_swaps.store(guest_swaps, std::memory_order_relaxed); }
 
 extern "C" {
 

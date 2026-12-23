@@ -48,6 +48,10 @@ static void test_scripted_guard() {
 
 int main() {
     test_scripted_guard();
+    // best5: runtime cards before the first guest swap are not game frames
+    CHECK(!game_frame(0, true));
+    CHECK(!game_frame(3, false));
+    CHECK(game_frame(1, true));
     // black detection
     CHECK(is_black(solid(0, 0, 0).data(), kW, kH));
     CHECK(is_black(solid(8, 8, 8).data(), kW, kH));
@@ -77,6 +81,10 @@ int main() {
         auto bad = enc; bad[0] = 'X';
         CHECK(!decode(bad.data(), bad.size(), back));
         CHECK(!decode(enc.data(), enc.size() - 1, back));
+        {   // best5: an NXSP1 file (could hold the runtime boot card) is refused -> recaptured from a guest frame
+            auto old = enc; old[4] = '1';
+            CHECK(!decode(old.data(), old.size(), back));
+        }
         const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") + "/nxsplash_test.img";
         CHECK(save_file(path.c_str(), g.data()));
         std::vector<uint8_t> loaded;

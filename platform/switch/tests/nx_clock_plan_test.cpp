@@ -68,6 +68,52 @@ int main() {
         for (int i = 0; i < 10; ++i) h.tick(1000 * i, true, 0);
         CHECK(h.calls == kBoostMaxFails && !h.b.enabled && !h.boosted);
     }
+    {   // best5: LOAD_BOOST=2 present-gap mode
+        CHECK(parse_load_boost(nullptr) == 0 && parse_load_boost("0") == 0 && parse_load_boost("") == 0);
+        CHECK(parse_load_boost("1") == 1 && parse_load_boost("2") == 2 && parse_load_boost("yes") == 1);
+        struct Fake {
+            LoadBoost b; bool boosted = false; int calls = 0;
+            void tick(uint64_t t, bool load, uint64_t presents) {
+                b.note_presents(t, presents);
+                const int d = b.step(t, load, kBoostDrawsOff);  // boot done
+                if (d == 0) return;
+                ++calls; boosted = d > 0; b.applied(d, true, t);
+            }
+        };
+        Fake f; f.b.enabled = true; f.b.gap_mode = true;
+        uint64_t t = 0, p = 0;
+        for (int i = 0; i < 10; ++i) f.tick(t += 33, false, ++p);  // 30 fps: no boost
+        CHECK(!f.boosted && f.calls == 0);
+        f.tick(t += 100, false, p); CHECK(!f.boosted);  // 133 ms: under the gap
+        f.tick(t += 200, false, p); CHECK(f.boosted && f.b.gap_boosts == 1);  // 333 ms without a present: stall
+        f.tick(t += 5000, false, p); CHECK(f.boosted);  // long guest-bound load
+        f.tick(t += 33, false, ++p); CHECK(f.boosted);  // first present after the stall: not yet normal
+        f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p);
+        CHECK(f.boosted);                               // 3 normal presents
+        f.tick(t += 33, false, ++p); CHECK(!f.boosted); // 4th normal present: cadence back, off
+        // slow but steady frames (200 ms each) are a cadence, not a stall
+        for (int i = 0; i < 10; ++i) f.tick(t += 200, false, ++p);
+        CHECK(!f.boosted);
+        // several presents inside one 100 ms step count as several normal presents
+        f.tick(t += 400, false, p); CHECK(f.boosted);
+        f.tick(t += 100, false, p += 4); CHECK(f.boosted);   // one gap of 500 ms -> cadence 0 first
+        f.tick(t += 100, false, p += 4); CHECK(!f.boosted);  // 4 more quick ones: normal
+        // cap + cooldown still apply to a stall
+        f.tick(t += 400, false, p); CHECK(f.boosted);
+        const uint64_t on_at = t;
+        f.tick(on_at + kBoostMaxMs, false, p); CHECK(!f.boosted && f.b.caps == 1);
+        f.tick(on_at + kBoostMaxMs + 1000, false, p); CHECK(!f.boosted);  // cooldown while still stalled
+        f.tick(on_at + kBoostMaxMs + kBoostCooldownMs, false, p); CHECK(f.boosted);
+        // a LOAD-BLOCK episode keeps it on even with a normal cadence; gap mode off = =1 behaviour
+        Fake g; g.b.enabled = true; g.b.gap_mode = true; t = 0; p = 0;
+        for (int i = 0; i < 10; ++i) g.tick(t += 33, true, ++p);
+        CHECK(g.boosted && g.b.gap_boosts == 0);
+        Fake h; h.b.enabled = true; t = 0; p = 0;
+        h.tick(t += 33, false, ++p); h.tick(t += 5000, false, p); CHECK(!h.boosted);
+        // no present seen yet (before the renderer): gap mode waits for the first present (boot rule covers it)
+        Fake k; k.b.enabled = true; k.b.gap_mode = true;
+        k.tick(10000, false, 0); CHECK(!k.boosted);
+    }
     if (g_failures == 0) std::printf("nx_clock_plan_test: PASS\n");
     return g_failures == 0 ? 0 : 1;
 }
