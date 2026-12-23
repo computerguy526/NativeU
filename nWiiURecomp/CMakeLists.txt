@@ -153,6 +153,43 @@ target_compile_definitions(chain_fast_pinned_test PRIVATE
 target_compile_options(chain_fast_pinned_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME chain_fast_pinned_test COMMAND chain_fast_pinned_test)
+# nxpc2 --lean-pc2 (pc only at exits): the fast suite and the fast pinned suite
+# over programs generated with --lean-pc2 on top (runtime/ppc_nopc.h).
+foreach(pc2 chain_fast_pc2 chain_fast_pinned_pc2)
+    if(pc2 STREQUAL "chain_fast_pc2")
+        set(pc2_fault batch_fault_fast_pc2_fixture)
+        set(pc2_pin 0)
+    else()
+        set(pc2_fault pinned_fast_pc2_fault_fixture)
+        set(pc2_pin 1)
+    endif()
+    add_executable(${pc2}_test tests/chain_test.cpp
+        tests/generated/${pc2}_fixture.cpp
+        tests/generated/${pc2_fault}.cpp)
+    target_link_libraries(${pc2}_test PRIVATE nwiiu_recomp)
+    target_include_directories(${pc2}_test PRIVATE ../nWiiUAnalyzer/tests)
+    target_compile_definitions(${pc2}_test PRIVATE
+        NWIIU_CHAIN_BATCH=1
+        NWIIU_CHAIN_LEAN=1
+        NWIIU_CHAIN_FAST=1
+        NWIIU_CHAIN_PINNED=${pc2_pin}
+        NWIIU_CHAIN_PC2=1
+        NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/${pc2}_fixture.cpp"
+        NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/${pc2_fault}.cpp")
+    target_compile_options(${pc2}_test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+    add_test(NAME ${pc2}_test COMMAND ${pc2}_test)
+endforeach()
+# nxpc2: every converted helper form, plain batched vs --lean-pc2 vs the
+# interpreter (no fault, fault at the form, fault after it), plain and pinned.
+add_executable(lean_pc2_test tests/lean_pc2_test.cpp tests/generated/lean_pc2_fixture.cpp)
+target_link_libraries(lean_pc2_test PRIVATE nwiiu_recomp)
+target_include_directories(lean_pc2_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(lean_pc2_test PRIVATE
+    NWIIU_PC2_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/lean_pc2_fixture.cpp")
+target_compile_options(lean_pc2_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME lean_pc2_test COMMAND lean_pc2_test)
 
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)

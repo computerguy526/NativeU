@@ -2,6 +2,7 @@
 #include "nwiiu/recomp/copy_codegen.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/nopc_codegen.h"
 #include "nwiiu/recomp/pinned_codegen.h"
 #include "nwiiu/recomp/paired_codegen.h"
 #include "nwiiu/recomp/region_codegen.h"
@@ -1412,6 +1413,10 @@ std::string generate_native(
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
               "#include \"runtime/ppc_semantics.h\"\n";
+    // nxpc2 --lean-pc2: after pinned_args.h, so the pinned set is built too.
+    const bool pc2 = batch && !collect && options != nullptr && options->lean_pc2 &&
+                     plan.steps.empty();
+    if (pc2) output << "#include \"runtime/ppc_nopc.h\"\n";
     if (!copy_edge.empty()) output << "#include \"runtime/counted_copy.h\"\n";
     if (batch) {
         output << "#include \"runtime/batch_accounting.h\"\n";
@@ -1472,10 +1477,14 @@ std::string generate_native(
                 emit_instruction(output, false, PpcInstruction{word}, pc, last, {}, true);
             });
     }
+    // nxpc2: the pc the block leaves with (nopc_codegen.h kNext).
+    if (pc2) output << "    uint32_t " << nopc::kNext << " = 0;\n";
     if (batch) {
         output << "    try {\n";
     }
-    const bool lean_pc = batch && !collect && options != nullptr && options->lean_pc;
+    const bool lean_pc = batch && !collect && options != nullptr &&
+                         (options->lean_pc || pc2);
+    bool pc2_final = false;  // the last instruction wrote the exit variable
     const bool bail = batch && !collect && options != nullptr && options->bail_miss;
     std::ostringstream body;
     emit_regions(body, instructions, regions, batch, [&](size_t index) {
@@ -1491,6 +1500,16 @@ std::string generate_native(
                                  index + 1 == instructions.size(),
                                  branch_overrides, batch);
                 const std::string text = plain.str();
+                if (pc2) {
+                    // nxpc2: the written-out loop with the literal pc.
+                    const std::string head = text.substr(0, text.find('\n') + 1);
+                    const auto words = nopc::literal_multiword(
+                        pinned::multiword(instructions[index]), hex32(address));
+                    if (!words.empty()) {
+                        body << head << words;
+                        return;
+                    }
+                }
                 body << text.substr(0, text.find("    nwii::runtime::ppc::"))
                      << pinned::multiword(instructions[index]);
                 return;
@@ -1500,7 +1519,14 @@ std::string generate_native(
                              address, index + 1 == instructions.size(),
                              branch_overrides, batch,
                              std::binary_search(spans.begin(), spans.end(), index));
-            std::string text = lean_pc ? lean_pc_text(one.str(), hex32(address)) : one.str();
+            std::string text;
+            const bool last = index + 1 == instructions.size();
+            if (pc2) {
+                text = nopc::convert(one.str(), hex32(address), last && valid_terminator);
+                if (!text.empty() && last && valid_terminator) pc2_final = true;
+            }
+            if (text.empty())
+                text = lean_pc ? lean_pc_text(one.str(), hex32(address)) : one.str();
             if (bail) {
                 const auto line = bail_miss_line(instructions[index], hex32(address), index);
                 if (!line.empty()) text.insert(text.find('\n') + 1, line);
@@ -1523,12 +1549,16 @@ std::string generate_native(
         if (lean_pc)
             output << "    } catch (const nwii::runtime::GuestFault& fault) {\n"
                    << (pin_form ? "        cpu.flush_fault();\n" : "")
-                   << "        if (fault.pc != 0) cpu.pc = fault.pc;\n"
+                   << (pc2 ? "        cpu.pc = fault.pc;\n"
+                           : "        if (fault.pc != 0) cpu.pc = fault.pc;\n")
                    << (pin_form ? "        nwii::runtime::batch_fault(cpu.real, "
                                 : "        nwii::runtime::batch_fault(cpu, ")
                    << hex32(start_address) << ");\n"
                       "        throw;\n";
         output << "    } catch (...) {\n"
+               // nxpc2: cpu.pc may still be an earlier block's; a host
+               // exception gets the block start (one instruction counted).
+               << (pc2 ? "        cpu.pc = " + hex32(start_address) + ";\n" : std::string{})
                << (pin_form ? "        cpu.flush_fault();\n"
                               "        nwii::runtime::batch_fault(cpu.real, "
                             : "        nwii::runtime::batch_fault(cpu, ")
@@ -1543,12 +1573,20 @@ std::string generate_native(
                << instructions.size() << (pin_form ? ");\n" : ";\n");
     }
     if (!valid_terminator) {
-        output << "    cpu.pc = "
+        output << (pc2 ? "    " + std::string(nopc::kNext) + " = " : std::string("    cpu.pc = "))
                << hex32(start_address + static_cast<uint32_t>(
                                             instructions.size() *
                                             sizeof(uint32_t)))
                << ";\n";
+    } else if (pc2 && !pc2_final) {
+        // An unconverted last instruction (relocated branch) wrote cpu.pc.
+        output << "    " << nopc::kNext << " = cpu.pc;\n";
     }
+    // nxpc2: the tails test the exit variable; cpu.pc is written where the
+    // block leaves chained code (below), not on a taken tail.
+    const std::string next_pc = pc2 ? std::string(nopc::kNext) : std::string("cpu.pc");
+    const std::string store_next =
+        pc2 ? "    cpu.pc = " + std::string(nopc::kNext) + ";\n" : std::string{};
     if (collect) emit_outcome(output, terminator);
     if (!chain.empty() || indirect_tail) {
         // Guarded tail call into a static successor: the same tests the shard
@@ -1578,27 +1616,27 @@ std::string generate_native(
                 // compare on the pinned counter (pin::chain_ok). Fallback
                 // form: the plain guard (fast or lean), then the arguments
                 // are reloaded.
-                output << "        if (cpu.pc == " << hex32(successor) << " && "
+                output << "        if (" << next_pc << " == " << hex32(successor) << " && "
                        << (pin_form ? "nwii::runtime::pin::chain_ok(cpu.budget, " +
                                           hex32(successor) + ", " +
                                           std::to_string(target.instruction_count) + ")"
                                     : guard(successor, target.instruction_count))
                        << ") {\n";
                 if (successor == start_address && !copy_edge.empty())
-                    output << "            " << copy_edge << "\n";
+                    output << "        " << store_next << "            " << copy_edge << "\n";
                 output << "            NWII_MUSTTAIL return "
                        << pinned::symbol(target.symbol)
                        << (pin_form ? "(NWII_PIN_PASS);\n" : "(NWII_PIN_RELOAD);\n")
                        << "        }\n";
                 continue;
             }
-            output << "        if (cpu.pc == " << hex32(successor) << " && "
+            output << "        if (" << next_pc << " == " << hex32(successor) << " && "
                    << guard(successor, target.instruction_count) << ") {\n";
             if (collect)
                 output << "            nwii::runtime::edges::hit(" << hex32(start_address)
                        << ", cpu.pc, outcome);\n";
             if (successor == start_address && !copy_edge.empty())
-                output << "            " << copy_edge << "\n";
+                output << "        " << store_next << "            " << copy_edge << "\n";
             if (resume) {
                 const auto& next = options->chain_targets.at(*resume);
                 output << "            " << target.symbol << "(cpu, memory);\n"
@@ -1619,6 +1657,7 @@ std::string generate_native(
         // nxcode: pinned blocks chain indirectly only into pinned bodies
         // (pin::indirect_target: the table holds them with
         // NWIIU_PINNED_ENTRY=1, else it answers nullptr).
+        if (indirect_tail && pc2) output << "    " << store_next;
         if (indirect_tail && pin_form)
             output << "        if (const auto next = nwii::runtime::pin::indirect_target(cpu.real, cpu.budget))\n"
                       "            NWII_MUSTTAIL return next(NWII_PIN_PASS);\n";
@@ -1657,6 +1696,7 @@ std::string generate_native(
         output << "    nwii::runtime::edges::hit(" << hex32(start_address)
                << ", cpu.pc, outcome | reason);\n";
     }
+    output << store_next;
     if (pin_form)
         output << "    cpu.flush_exit(" << instructions.size() << ");\n";
     output << "}\n";

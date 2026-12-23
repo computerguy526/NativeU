@@ -208,7 +208,8 @@ std::map<uint32_t, uint32_t> block_overrides(
 std::string registry_source(std::span<const TranslatedBlock> blocks,
                             size_t shard_count,
                             const std::set<uint32_t>& patch_coverage,
-                            size_t blocks_per_shard) {
+                            size_t blocks_per_shard,
+                            const std::string& codegen_tag = {}) {
     std::ostringstream output;
     output << "#include \"runtime/executor.h\"\n\n"
               "#include <algorithm>\n"
@@ -283,6 +284,11 @@ std::string registry_source(std::span<const TranslatedBlock> blocks,
         output << "    " << registration_name(shard) << "(executor);\n";
     }
     output << "}\n";
+    // nxpc2: codegen options a boot log should prove (the NX features line
+    // prints them through a weak reference). Only when one is on.
+    if (!codegen_tag.empty())
+        output << "\nextern \"C\" const char* nwiiu_export_codegen() { return \""
+               << codegen_tag << "\"; }\n";
     return output.str();
 }
 
@@ -787,7 +793,8 @@ ProjectSummary generate_native_project(
     block_options.lean_guard = options.lean_guard;
     block_options.fast_guard = options.fast_guard;
     block_options.indirect_chain = options.fast_guard && options.indirect_chain;
-    block_options.lean_pc = options.lean_pc;
+    block_options.lean_pc = options.lean_pc || options.lean_pc2;
+    block_options.lean_pc2 = options.lean_pc2;
     block_options.bail_miss = options.bail_miss;
     // --hot-order: only recompiled block starts count (set below, once the
     // translated set is known, the files are written; the mark needs the set
@@ -1048,7 +1055,9 @@ ProjectSummary generate_native_project(
     }
     files.emplace_back("registry.cpp", registry_source(translated, shard_count,
                                                        patch_coverage,
-                                                       blocks_per_shard));
+                                                       blocks_per_shard,
+                                                       options.lean_pc2 && options.batch_accounting
+                                                           ? "lean_pc2" : ""));
     files.emplace_back("main.cpp", runner_source(config));
     files.emplace_back("module.cpp", module_source(config));
     // --hot-order: the listed order, reduced to blocks that were translated

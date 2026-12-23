@@ -274,6 +274,11 @@ void test_generator_table_sets_option_defaults() {
                                         "hot_layout = true\n")
                           .generator_hot_layout,
                   "hot_layout defaults off and parses");
+    test::require(!plain.generator_lean_pc2 &&
+                      parse_game_config("project_name = \"p\"\n[generator]\n"
+                                        "lean_pc2 = true\n")
+                          .generator_lean_pc2,
+                  "lean_pc2 defaults off and parses");
     test::require_throws(
         [] {
             parse_game_config(

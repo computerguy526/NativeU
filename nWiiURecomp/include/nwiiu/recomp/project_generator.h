@@ -66,6 +66,13 @@ struct ProjectOptions {
     // the fault's pc in the block's handler. Other exceptions are fatal to the
     // executor (it catches GuestFault only), so their pc is not needed.
     bool lean_pc{false};
+    // --lean-pc2 (nxpc2, fable-nxcg T2; implies --lean-pc): helper-form
+    // instructions run their helpers over a pc view (runtime/ppc_nopc.h), so
+    // no instruction stores cpu.pc; the block keeps its exit pc in a local and
+    // writes cpu.pc only where it leaves chained code (return, indirect tail,
+    // counted copy), the GuestFault arm takes it from the fault. Off =
+    // unchanged output.
+    bool lean_pc2{false};
     // --bail-miss (nxguest, batch accounting only): every D-form load/store
     // (lwz..sthu, lfs..stfdu; not lmw/stmw) first tests its page inline; a miss
     // stores the pc and the instructions done, sets cpu.native_bail and returns,
