@@ -34,6 +34,8 @@ struct NxGpuStats {
 };
 
 NxGpuStats nx_sdl_gpu_stats();
+// nxprewarm: one "nxprewarm:" log line (lock wait/hold, prefetch, pack reader) when NWIIU_NX_PREWARM_STATS=1, else nothing.
+void nx_sdl_gpu_prewarm_stats(const char* why);
 
 // nxmembudget: memory the shim holds outside the texture/buffer objects the renderer asked for (host pool):
 // command buffers (open + idle) with their command memory and uniform ring chunks, transfer buffers and the

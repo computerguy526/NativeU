@@ -3947,11 +3947,14 @@ private:
         if (hold && !pretr_on && !cache->read_only()) {
             const char* spec = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_PRIORITY");
             const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
-            if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && list != nullptr &&
-                list[0] != '\0' && list[0] != '0') {
-                const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
+            const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
+            // nxprewarm: an explicit sidecar (NWIIU_PREWARM_PRIORITY_FILE) is enough, the journal-only Switch packs
+            // have no NWIIU_PREWARM_LIST (the sidecar default path <list>.nwpr needs one).
+            const bool have_list = list != nullptr && list[0] != '\0' && list[0] != '0';
+            const bool have_file = f != nullptr && f[0] != '\0';
+            if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && (have_list || have_file)) {
                 const char* save_root = NWII_CACHED_GETENV("NWIIU_SAVE_ROOT");  // set by the runner (--save-root)
-                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "",
+                const auto sel = plist::select_priority(spec, have_list ? list : "", f != nullptr ? f : "",
                                                         save_root != nullptr ? save_root : "");
                 if (sel.on) {
                     prio_tag = sel.tag;

@@ -75,6 +75,8 @@ public:
 
     struct Stats {
         uint64_t hits = 0, misses = 0, bytes = 0;
+        // nxprewarm: raw pack reads (read_at calls), their wall time, the slowest one, time spent waiting for the reader lock
+        uint64_t reads = 0, read_us = 0, read_max_us = 0, wait_us = 0;
     };
     Stats stats() const;
     void note_miss() const;
@@ -85,6 +87,7 @@ private:
 
     std::filesystem::path root_;
     FILE* f_ = nullptr;
+    int fd_ = -1;  // NWIIU_NX_PAK_FDREAD=1 (default off): reads go lseek+read on the descriptor, one request each, not through stdio's small buffer
     uint64_t file_size_ = 0;
     std::vector<Entry> entries_;
     std::string strtab_;
@@ -97,6 +100,8 @@ private:
 // decides; later calls are no-ops. Returns the pack or nullptr.
 const Reader* init_for(const std::filesystem::path& any_dir_in_pack_root);
 const Reader* global();
+// NWIIU_NX_PAK_FDREAD value test aid: true when the word asks for descriptor reads.
+bool fd_read_requested(const char* env_value);
 // Test hook: install/replace/clear the global pack.
 void set_global_for_test(std::unique_ptr<Reader> r);
 // Whether the pack holds this file path (a path under its root).

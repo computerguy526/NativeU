@@ -517,6 +517,7 @@ void run_title(void*) {
         }
         nx::log("nxm2: renderer=%s", gpu ? "gpu (wiiu_renderer + deko3d SDL_GPU shim)" : "scan (M1)");
         nx::boot_mark("title: renderer created", true);
+        nx_sdl_gpu_prewarm_stats("renderer-created");
         // nxm2b: the renderer's built-in GLSL (view/copy helpers, not game shaders) goes through the same offline
         // SPIR-V lookup as Latte stages. Ask for all of them once so a miss is dumped to sdmc:/nxport/glsl on the
         // first run (NWIIU_NX_BUILTINS=1 is a bring-up default; a miss is logged, never fatal).
