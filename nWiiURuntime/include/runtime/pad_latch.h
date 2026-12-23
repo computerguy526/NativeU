@@ -35,8 +35,11 @@ public:
         seq_.store(s + 1, std::memory_order_relaxed);  // odd = write in flight
         std::atomic_thread_fence(std::memory_order_release);
         for (size_t i = 0; i < kWords; ++i) words_[i].store(words[i], std::memory_order_relaxed);
-        seq_.store(s + 2, std::memory_order_release);
+        // nxseqlock: count inside the write window, so a load() that returns this value (acquire on seq_) is
+        // always followed by publishes() >= its count (was stored after seq_: a reader could see the new data
+        // and the old count -- pad_fast_test 'no publishes while no pad is connected' flaked under load/TSan)
         stamp_.store(++count_, std::memory_order_relaxed);
+        seq_.store(s + 2, std::memory_order_release);
     }
 
     T load() const {
