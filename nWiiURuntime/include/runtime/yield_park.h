@@ -1,7 +1,7 @@
 #pragma once
 
 // lock60 (2026-12-22) NWIIU_YIELD_PARK=<us> (default off): yield back-off for
-// guest poll loops under the cooperative scheduler.
+// guest poll loops (cooperative scheduler; multicore2: also with parallel guest cores, NWIIU_GUEST_CORES=2|3).
 //
 // Some games run job-queue workers that never block: `for (;;) { lock(m);
 // pop-if-any; unlock(m); OSYieldThread(); }` (Yoshi's Woolly World: thread
@@ -114,5 +114,9 @@ private:
     Stats stats_;
     std::unordered_map<uint32_t, Record> threads_;
 };
+
+// The process-wide policy's counters (zeros when NWIIU_YIELD_PARK is off). Defined in cafe_coreinit.cpp; read it
+// outside a run (the policy is updated under the scheduler / HLE gate). Tests and diagnostics.
+YieldPark::Stats yield_park_global_stats();
 
 }  // namespace nwii::runtime

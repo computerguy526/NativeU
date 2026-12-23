@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nx/title_paths.h"
+#include <cstdio>
 
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +43,12 @@ struct WindowStats {
     uint64_t committed_bytes{};
     uint64_t lazy_faults{};
     uint64_t commit_failures{};
+    // nxmem: backend (false = svcMapPhysicalMemory in the alias region, true = heap aliased as code memory),
+    // svcMapProcessCodeMemory pieces, heap slab bytes held for backing, commit policy touch.
+    bool codemem{};
+    uint64_t pieces{};
+    uint64_t backing_reserved{};
+    bool on_touch{};
 };
 
 // Policy for the next window reservation (NWIIU_NX_WINDOW=none|lazy|eager, read by mmap()).
@@ -72,5 +79,12 @@ uint32_t render_thread_handle();
 void prof_start();
 void prof_swap(uint64_t swap);
 void alloc_track_dump(int top_sites);
+// nxpadref: fflush + fsync of yoshi_log, stderr, stdout and every registered file (bench.csv); the sync thread calls
+// it once a second and the applet focus hook on HOME (nx_watchdog.cpp). register_sync_file(nullptr) is a no-op.
+void log_sync();
+void register_sync_file(std::FILE* f);
+// nxpadref: watchdog + overlay updater + sync thread (nx/watchdog.h). machine = const runtime::Machine*.
+void watchdog_start(const void* machine);
+void watchdog_beat(const char* stage, uint64_t executed);
 
 }  // namespace nwii::nx

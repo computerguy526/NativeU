@@ -382,7 +382,9 @@ void SDL_UpdateGamepads(void) {
         if (g_fake_hid.segs > 1) {
             nwii::runtime::pad_stats::file_event_hook().store(+[](const char* path) {
                 std::lock_guard<std::mutex> lock(g_pad_mutex);
-                const uint64_t now = armTicksToNs(armGetSystemTick()) / 1000000ull;
+                const uint64_t now = g_fake_hid.swap_clock
+                    ? nwii::runtime::pad_stats::counters().swap.load(std::memory_order_relaxed)
+                    : armTicksToNs(armGetSystemTick()) / 1000000ull;
                 if (g_fake_hid.on_file(path, now))
                     std::fprintf(stderr, "NX-FAKE-HID segment=%d file=%s\n", g_fake_hid.active, path);
             });
@@ -390,7 +392,9 @@ void SDL_UpdateGamepads(void) {
         return g_fake_hid.presses > 0;
     }();
     if (fake_on) {
-        const uint64_t now = armTicksToNs(armGetSystemTick()) / 1000000ull;
+        const uint64_t now = g_fake_hid.swap_clock
+            ? nwii::runtime::pad_stats::counters().swap.load(std::memory_order_relaxed)
+            : armTicksToNs(armGetSystemTick()) / 1000000ull;
         const uint64_t fake = g_fake_hid.buttons_at(now);
         if (fake != 0) ++g_fake_samples;
         in.buttons |= fake;

@@ -74,7 +74,17 @@ bool paged_bulk_fill(GuestMemory& memory, uint32_t destination, uint32_t count, 
 // memmove semantics for any overlap: the source is read whole before anything is written.
 bool paged_bulk_move(GuestMemory& memory, uint32_t destination, uint32_t source, uint32_t count, uint32_t pc) {
     if (!memcpy_fast_on() || count == 0) return false;
-    std::vector<uint8_t> bytes(count);
+    // nxover: the title's ~142 OSBlockMove calls per frame are small; a stack buffer up to 1 KiB saves a heap
+    // allocation + zero fill per call (same bytes, same memmove order: the whole source is read first).
+    std::array<uint8_t, 1024> small;
+    std::vector<uint8_t> large;
+    std::span<uint8_t> bytes;
+    if (count <= small.size()) {
+        bytes = std::span(small.data(), count);
+    } else {
+        large.resize(count);
+        bytes = large;
+    }
     memory.read_bytes(source, bytes, pc);
     if (!memory.write_bytes_bulk(destination, bytes, pc)) return false;
     return true;
@@ -186,6 +196,11 @@ YieldPark* yield_park() {
     return park;
 }
 }  // namespace
+
+YieldPark::Stats yield_park_global_stats() {
+    const YieldPark* park = yield_park();
+    return park != nullptr ? park->stats() : YieldPark::Stats{};
+}
 
 CafeCoreinit::CafeCoreinit(
     ExecutionImage& image,
@@ -4568,8 +4583,10 @@ runtime.register_handler(
                       cpu.pc);
             }
             cpu.pc = cpu.lr;
+            // multicore2: also with parallel guest cores (NWIIU_GUEST_CORES=2|3): every HLE handler runs under the
+            // one HLE gate, so the policy's tables stay single-writer, and the host scheduler honours timed sleeps
+            // and wake_thread from any core. Without it a poll thread spins its whole quantum on the main core.
             if (auto* park = yield_park(); park != nullptr &&
-                machine_->host_thread_count() == 0 &&
                 park->on_yield(machine_->current_thread_address(), cpu.lr,
                                cpu.instruction_count)) {
                 machine_->sleep_current_on(YieldPark::kWaitObject,

@@ -79,11 +79,24 @@ void test_block_move_overlaps() {
         test::require(ret == kBase + dst && r.same(), "OSBlockMove paged = memmove (forward, backward, disjoint)");
     }
 }
+// nxover: counts up to 1 KiB use a stack buffer; overlaps, a page straddle and the 1024/1025 boundary.
+void test_block_move_small() {
+    const struct { uint32_t src, dst, n; } cases[] = {
+        {0x0100, 0x0104, 16}, {0x0104, 0x0100, 16}, {0x0FF8, 0x2FFC, 24}, {0x0FF0, 0x0FF8, 1024},
+        {0x0200, 0x0000, 1025}, {0x3000, 0x3001, 1}, {0x5000, 0x0010, 1024}};
+    for (const auto& c : cases) {
+        Rig r;
+        const uint32_t ret = r.call(kMove, kBase + c.dst, kBase + c.src, c.n);
+        std::memmove(r.shadow.data() + c.dst, r.shadow.data() + c.src, c.n);
+        test::require(ret == kBase + c.dst && r.same(), "OSBlockMove small counts = memmove");
+    }
+}
 }  // namespace
 
 int main() {
     setenv("NWIIU_MEMCPY_FAST", "1", 1);
     test_block_set();
     test_block_move_overlaps();
+    test_block_move_small();
     return 0;
 }

@@ -30,7 +30,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
-                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp
+                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/bpe_hook.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
@@ -109,6 +109,9 @@ add_executable(nx_granule_map_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/n
 target_include_directories(nx_granule_map_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
 target_link_libraries(nx_granule_map_test PRIVATE Threads::Threads)
 add_test(NAME nx_granule_map_test COMMAND nx_granule_map_test)
+add_executable(nx_guest_window_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_guest_window_test.cpp)
+target_include_directories(nx_guest_window_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
+add_test(NAME nx_guest_window_test COMMAND nx_guest_window_test)
 
 # nxm1: host side of the deko3d shader route (SPIR-V -> deko3d GLSL -> uam), never part of a shipped app.
 add_library(nx_dk_glsl STATIC ${PROJECT_SOURCE_DIR}/platform/switch/tools/dk_glsl.cpp)
@@ -134,6 +137,13 @@ add_test(NAME nx_dk_count_test COMMAND nx_dk_count_test)
 add_executable(nx_thread_plan_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_thread_plan_test.cpp)
 target_include_directories(nx_thread_plan_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
 add_test(NAME nx_thread_plan_test COMMAND nx_thread_plan_test)
+# nxpadref: on-screen diagnostic text + stall watchdog decisions (pure headers)
+add_executable(nx_overlay_text_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_overlay_text_test.cpp)
+target_include_directories(nx_overlay_text_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
+add_test(NAME nx_overlay_text_test COMMAND nx_overlay_text_test)
+add_executable(nx_watchdog_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_watchdog_test.cpp)
+target_include_directories(nx_watchdog_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
+add_test(NAME nx_watchdog_test COMMAND nx_watchdog_test)
 add_executable(nx_prof_hist_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_prof_hist_test.cpp)
 target_include_directories(nx_prof_hist_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
 add_test(NAME nx_prof_hist_test COMMAND nx_prof_hist_test)
@@ -552,6 +562,16 @@ add_test(NAME cafe_core_launch_test COMMAND cafe_core_launch_test)
 set_tests_properties(cafe_core_launch_test PROPERTIES TIMEOUT 10
     ENVIRONMENT "NWIIU_HOST_THREADS=3")
 
+# multicore: NWIIU_GUEST_CORES parsing + core map, lwarx/stwcx. host-thread stress, and mutex / message queue /
+# event programs on three Cafe cores, cooperative (1) and parallel (2, 3): same counts in every mode.
+add_executable(guest_cores_test tests/guest_cores_test.cpp)
+target_link_libraries(guest_cores_test PRIVATE nwiiu_runtime)
+target_include_directories(guest_cores_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME guest_cores_coop_test COMMAND guest_cores_test 1)
+add_test(NAME guest_cores_2_test COMMAND guest_cores_test 2)
+add_test(NAME guest_cores_3_test COMMAND guest_cores_test 3)
+set_tests_properties(guest_cores_coop_test guest_cores_2_test guest_cores_3_test PROPERTIES TIMEOUT 60)
+
 # nustate: save states (archive, file format, memory, FS re-open, park/resume).
 add_executable(savestate_test tests/savestate_test.cpp)
 target_link_libraries(savestate_test PRIVATE nwiiu_runtime)
@@ -816,6 +836,9 @@ add_executable(lz_test tests/lz_test.cpp)
 target_link_libraries(lz_test PRIVATE nwiiu_runtime)
 target_include_directories(lz_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME lz_test COMMAND lz_test)
+add_executable(bpe_hook_test tests/bpe_hook_test.cpp)
+target_link_libraries(bpe_hook_test PRIVATE nwiiu_runtime)
+add_test(NAME bpe_hook_test COMMAND bpe_hook_test)
 add_executable(leaf_hooks_test tests/leaf_hooks_test.cpp)
 target_link_libraries(leaf_hooks_test PRIVATE nwiiu_runtime)
 target_include_directories(leaf_hooks_test PRIVATE ../nWiiUAnalyzer/tests tests)
@@ -1070,10 +1093,19 @@ target_link_libraries(fs_read_bulk_test PRIVATE nwiiu_runtime)
 target_include_directories(fs_read_bulk_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME fs_read_bulk_test COMMAND fs_read_bulk_test)
 
+add_executable(memory_commit_test tests/memory_commit_test.cpp)
+target_link_libraries(memory_commit_test PRIVATE nwiiu_runtime)
+target_include_directories(memory_commit_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME memory_commit_test COMMAND memory_commit_test)
 add_executable(memory_bulk_test tests/memory_bulk_test.cpp)
 target_link_libraries(memory_bulk_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_bulk_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME memory_bulk_test COMMAND memory_bulk_test)
+# nxover: paged-store slow accessors vs a byte model, write-trace gate, NWIIU_GMEM_SLOW_CENSUS
+add_executable(gmem_slow_test tests/gmem_slow_test.cpp)
+target_link_libraries(gmem_slow_test PRIVATE nwiiu_runtime)
+target_include_directories(gmem_slow_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gmem_slow_test COMMAND gmem_slow_test)
 add_executable(coreinit_paged_bulk_test tests/coreinit_paged_bulk_test.cpp)
 target_link_libraries(coreinit_paged_bulk_test PRIVATE nwiiu_runtime)
 target_include_directories(coreinit_paged_bulk_test PRIVATE ../nWiiUAnalyzer/tests)

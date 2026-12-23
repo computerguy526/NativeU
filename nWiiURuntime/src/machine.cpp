@@ -1,6 +1,9 @@
 #include "runtime/savestate.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/guest_cores_policy.h"
+#include "runtime/host_notify.h"
+#include "runtime/guest_cores.h"
 #include "runtime/cafe_turn_budget.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/frame_cost.h"
@@ -63,13 +66,23 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     current_ = nullptr;
     slice_start_instruction_count_ = 0;
     current_core_ = 0;
-    if (const char* host_threads = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
-        host_threads != nullptr) {
-        // 1 = on with one host thread per Cafe core (3); 2/3 = that many host
-        // threads sharing the 3 cores; 0/unset = cooperative (reference).
-        const unsigned long value = std::strtoul(host_threads, nullptr, 10);
-        host_thread_count_ =
-            value == 0 ? 0 : (value == 1 || value > 3 ? 3 : static_cast<uint32_t>(value));
+    // multicore: NWIIU_GUEST_CORES=1 (default, cooperative reference) | 2 | 3 host threads for the Cafe cores;
+    // the legacy NWIIU_HOST_THREADS (1 = 3 threads, 2/3, 0) only when GUEST_CORES is unset (guest_cores.h).
+    host_thread_count_ = guestcores::host_threads_from(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"),
+                                                       NWII_CACHED_GETENV("NWIIU_HOST_THREADS"));
+    if (guestcores::from_guest_cores_word(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"))) {
+        // The serial fast paths in the shard headers (integer regions, counted copies) read the legacy word on
+        // their first use, which is after this point. multicore2: with parallel cores they stay on (word 0) unless
+        // a page watch can be installed or NWIIU_GUEST_CORES_FAST=0 (guest_cores_policy.h); overrides a profile's =0.
+        const bool fast = guestcores::serial_fast_paths_ok(std::getenv("NWIIU_GUEST_CORES_FAST"),
+                                                           std::getenv("NWIIU_SO_GUEST_SYNC"),
+                                                           std::getenv("NWIIU_SO_AUDIT"));
+        const unsigned word = guestcores::shard_host_threads_word(host_thread_count_, fast);
+        setenv("NWIIU_HOST_THREADS", std::to_string(word).c_str(), 1);
+        if (host_thread_count_ != 0) {
+            std::fprintf(stderr, "GUEST-CORES %u host threads, shard fast paths %s\n", host_thread_count_,
+                         word == 0 ? "on" : "off");
+        }
     }
     // NWIIU_STARVE_GUARD_MS=<ms> (default off): see select_ready. Read per
     // Machine (not cached) so tests can construct machines with and without.
@@ -467,6 +480,27 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         cross_core_wake_ = 0;
     }
 
+    // nxover: one pass collects the ready threads (in threads_ order, so ties break exactly as before); the up to six
+    // per-core tries and the starve guard then look at that short list instead of re-walking every Thread (each a
+    // ~1 KiB CPUContext apart: one cache miss per thread per walk). macOS sample on the Yoshi motorbike had
+    // select_ready at ~9 % of the guest thread. Every eligible() test starts with state == ready, so the result is
+    // the same; nothing in the loop changes a thread's state.
+    static thread_local std::vector<Thread*> ready;
+    ready.clear();
+    for (auto& candidate : threads_) {
+        if (candidate.state == ThreadState::ready) ready.push_back(&candidate);
+    }
+    if (ready.empty()) {
+        // every try would find nothing: advance the rotation exactly as six empty tries do
+        for (uint32_t tried = 0; tried < 6; ++tried) {
+            scheduled_threads_[scheduler_slot_++] = 0;
+            if (scheduler_slot_ == scheduled_threads_.size()) {
+                scheduler_slot_ = 0;
+                scheduled_threads_.fill(0);
+            }
+        }
+        return nullptr;
+    }
     constexpr std::array<uint32_t, 3> core_order{1, 0, 2};
     for (uint32_t tried = 0; tried < 6; ++tried) {
         const uint32_t core = core_order[scheduler_slot_ % core_order.size()];
@@ -480,7 +514,8 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
                              candidate.address) == scheduled_threads_.end();
         };
         Thread* selected = nullptr;
-        for (auto& candidate : threads_) {
+        for (Thread* candidate_ptr : ready) {
+            auto& candidate = *candidate_ptr;
             if (!eligible(candidate)) {
                 continue;
             }
@@ -505,7 +540,8 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         if (selected != nullptr && starve_guard_ticks_ != 0) {
             const uint64_t now = current_time_ticks();
             Thread* starved = nullptr;
-            for (auto& candidate : threads_) {
+            for (Thread* candidate_ptr : ready) {
+            auto& candidate = *candidate_ptr;
                 if (!eligible(candidate) || candidate.priority <= selected->priority ||
                     now < candidate.ready_tick ||
                     now - candidate.ready_tick < starve_guard_ticks_) {
@@ -544,6 +580,18 @@ void Machine::enqueue(Thread& candidate) {
     if (candidate.state == ThreadState::waiting) {
         trace_movie_thread(candidate, "wake");
     }
+    // nxbootmc NWIIU_THREAD_CORE (guest_cores_policy.h): scheduler-side core override for named threads.
+    static const auto thread_cores = [] {
+        auto v = guestcores::parse_thread_cores(std::getenv("NWIIU_THREAD_CORE"));
+        for (const auto& [t, c] : v) std::fprintf(stderr, "THREAD-CORE %08X -> Cafe core %u\n", t, c);
+        return v;
+    }();
+    for (const auto& [address, core] : thread_cores) {
+        if (address == candidate.address) {
+            candidate.affinity = static_cast<uint8_t>(1u << core);
+            candidate.pinned_core = 0xFF;
+        }
+    }
     candidate.state = ThreadState::ready;
     candidate.wait_object = 0;
     candidate.sleeping = false;
@@ -553,6 +601,10 @@ void Machine::enqueue(Thread& candidate) {
     }
     coreinit_.set_thread_state(candidate.address, abi::kThreadReady);
     if (host_ != nullptr) {
+        // multicore2: wake only the idle workers that can run it (a queued callback may borrow any thread).
+        hostnotify::t_cores = pending_callbacks_.empty()
+                                  ? hostnotify::cores_of(candidate.affinity, candidate.pinned_core)
+                                  : hostnotify::kAll;
         notify_host_threads();
     }
 }

@@ -3,6 +3,7 @@
 #include "runtime/cheats.h"
 #include "runtime/env_cache.h"
 #include "runtime/leaf_hooks.h"
+#include "runtime/bpe_hook.h"
 #include "runtime/lz.h"
 #include "runtime/patch_bypass.h"
 
@@ -140,6 +141,7 @@ struct HookState {
     // registration only, before the guest runs.
     int leaf_mode = 0;
     std::map<uint32_t, leaf::Params> leaf_params;
+    std::map<uint32_t, bpe::Params> bpe_params;  // BpeLoop rows (NWIIU_HLE_BPE)
     std::map<uint32_t, uint32_t> leaf_exit_of;
     std::map<uint64_t, LeafPending> leaf_pending;
     std::set<uint64_t> leaf_active;
@@ -814,13 +816,44 @@ void cheat_reg(CPUContext& cpu, GuestMemory& memory) {
     request_patch_bypass(cpu, cpu.pc);  // now run the guest block
 }
 
+// ---- BpeLoop (NWIIU_HLE_BPE, runtime/bpe_hook.h) ----------------------------
+// Expands the buffered input bytes of a byte-pair decoder natively, then hands
+// the loop head back to the guest code (which handles the chunk end, buffer
+// refill and end of stream itself and re-enters the hook on its next pass).
+void bpe_loop(CPUContext& cpu, GuestMemory& memory) {
+    const uint32_t hook = cpu.pc;
+    bpe::Params p;
+    {
+        const auto state = hook_state_for(memory);
+        std::lock_guard lock(state->mutex);
+        const auto found = state->bpe_params.find(hook);
+        if (found == state->bpe_params.end()) {
+            throw std::runtime_error("BpeLoop: no parameters for hook address");
+        }
+        p = found->second;
+    }
+    const uint64_t limit = cpu.native_instruction_endpoint > cpu.instruction_count
+                               ? cpu.native_instruction_endpoint - cpu.instruction_count
+                               : 1;
+    const bpe::Outcome o = bpe::run(p, cpu, memory, hook, limit);
+    const bpe::Stats s = bpe::stats();
+    if (s.calls <= 4 || (s.calls & (s.calls - 1)) == 0) {
+        std::fprintf(stderr, "BPE-HLE calls=%llu declined=%llu inputs=%llu outputs=%llu last=%s\n",
+                     static_cast<unsigned long long>(s.calls), static_cast<unsigned long long>(s.declined),
+                     static_cast<unsigned long long>(s.inputs), static_cast<unsigned long long>(s.outputs),
+                     o.ok ? "native" : o.why);
+    }
+    request_patch_bypass(cpu, hook);  // the guest head block runs once, then loops back here
+}
+
 struct NamedHook {
     std::string_view name;
     NativeThunk thunk;
 };
 
 // Sorted by name so native_hook_names() can hand out a view of it directly.
-constexpr std::array<NamedHook, 7> kNativeHooks{{
+constexpr std::array<NamedHook, 8> kNativeHooks{{
+    {"BpeLoop", &bpe_loop},
     {"CheatReg", &cheat_reg},
     {"ExpHeapAddrLoop", &leaf_hook},
     {"ExpHeapFitLoop", &leaf_hook},
@@ -939,6 +972,19 @@ std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
         std::fprintf(stderr, "CHEAT %s installed at=%08X\n", edit.cheat.c_str(), address);
         return patches;
     }
+    if (thunk == &bpe_loop) {
+        const bpe::Params p = bpe::parse(spec);  // validate even when off
+        if (bpe::mode() == 0) {
+            return patches;
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            state->bpe_params[address] = p;
+        }
+        patches.emplace_back(address, thunk);
+        std::fprintf(stderr, "BPE-HLE on at=%08X spec=%.*s\n", address, static_cast<int>(spec.size()), spec.data());
+        return patches;
+    }
     if (thunk == &leaf_hook) {
         const leaf::Params p = leaf::parse(spec);  // validate even when off
         const int mode = leaf::mode();
@@ -981,6 +1027,10 @@ std::vector<uint32_t> native_hook_addresses(uint32_t address,
     }
     if (thunk == &cheat_reg) {
         (void)cheats::parse_reg_edit(spec);  // gate-independent, like Lz11Loop
+        return {address};
+    }
+    if (thunk == &bpe_loop) {
+        (void)bpe::parse(spec);  // gate-independent
         return {address};
     }
     if (thunk == &leaf_hook) {

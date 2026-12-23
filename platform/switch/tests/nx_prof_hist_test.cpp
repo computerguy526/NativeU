@@ -39,6 +39,15 @@ int main() {
     require(enabled("1") && !enabled("0") && !enabled(nullptr), "NWIIU_NX_PROF");
     require(sample_hz(nullptr) == 1000 && sample_hz("10") == 50 && sample_hz("99999") == 4000, "rate clamp");
     require(every_swaps(nullptr) == 300 && every_swaps("5") == 30, "window clamp");
+    // nxover: rows / LR words and the #window extras
+    require(guest_rows(nullptr) == 1000 && guest_rows("10") == 50 && guest_rows("99999") == 16384 && guest_rows("2000") == 2000,
+            "rows clamp");
+    require(lr_enabled("1") && !lr_enabled("0") && !lr_enabled(nullptr), "NWIIU_NX_PROF_LR");
+    char ex[128];
+    window_extra(ex, sizeof ex, small, h);
+    char want[128];
+    std::snprintf(want, sizeof want, " dropped=%llu/0 zero=0/1", static_cast<unsigned long long>(small.dropped()));
+    require(std::strcmp(ex, want) == 0, "window extras: dropped and zero per thread");
     h.clear();
     require(h.samples() == 0 && h.top(5).empty(), "clear");
     std::puts("nx_prof_hist_test OK");

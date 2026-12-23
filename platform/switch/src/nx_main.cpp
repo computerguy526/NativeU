@@ -10,6 +10,7 @@
 #include "nwiiu/recomp/runner_cli.h"
 #include "runtime/pad_read_stats.h"
 #include "runtime/latte_shader.h"
+#include "runtime/gmem_census.h"
 #include "runtime/machine.h"
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
@@ -29,6 +30,7 @@
 #include "nx/clock_plan.h"
 #include "nx/title_paths.h"
 #include "runtime/wua_vfs.h"
+#include "nx/overlay_text.h"
 
 #include <switch.h>
 #include <arpa/inet.h>
@@ -237,7 +239,11 @@ public:
                     static_cast<unsigned long long>(g.idle_waits));
         }
         // nxspeed2: + the pad script's progress-relative CAPTURE points (logged PAD-CAPTURE id=.. swap=n)
-        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n) ||
+        // nxpadref: the periodic dumps (1, 60, 300, every 600) are off unless NWIIU_NX_FRAME_DUMP=1: on hardware the
+        // readback + card write ran on the guest loop thread and froze the title at present 300 (hw11). Explicit
+        // NWIIU_NX_CAPTURE points and pad-script CAPTURE points still dump.
+        static const bool periodic = [] { const char* v = std::getenv("NWIIU_NX_FRAME_DUMP"); return v && v[0] == '1'; }();
+        if ((periodic && (n == 1 || n == 60 || n == 300 || n % 600 == 0)) || is_listed(n) ||
             runtime::pad_script_capture_at(static_cast<uint32_t>(n)) >= 0) {
             std::vector<uint8_t> back;
             if (nx_sdl_read_back(back) && back.size() >= size_t{1280} * 720 * 4) {
@@ -314,9 +320,10 @@ void run_title(void*) {
             // the render ring and Machine::run starts the guest on its own (guest-role) thread; otherwise this
             // thread runs the guest itself.
             const char* rt = std::getenv("NWIIU_RENDER_THREAD");
-            const char* ht = std::getenv("NWIIU_HOST_THREADS");
+            // multicore: NWIIU_GUEST_CORES=2|3 keeps the render thread (guest_cores.h); the guest then runs on
+            // one host worker per Cafe core (pinned core n -> core n by the guest-core hook).
             const bool live = rt != nullptr && (std::strcmp(rt, "1") == 0 || std::strcmp(rt, "on") == 0) &&
-                              (ht == nullptr || std::atoi(ht) == 0);
+                              runtime::guestcores::render_thread_allowed();
             runtime::threadrole::apply(live ? runtime::threadrole::Role::render : runtime::threadrole::Role::guest);
             nx::log("nxspeed: render thread %s", live ? "on (this thread renders, guest on its own thread)" : "off");
         }
@@ -430,19 +437,26 @@ void run_title(void*) {
         if (bench_tag != nullptr && bench_tag[0] != '\0' && bench_every > 0) {
             bench_file = std::fopen("sdmc:/nxport/bench.csv", "a");
             if (bench_file) { std::fprintf(bench_file, "%s\n", nx::bench::csv_header()); std::fflush(bench_file); }
+            nx::register_sync_file(bench_file);
             nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
         }
+        nx::watchdog_start(&machine);
         nx::boot_mark("title: entering main loop (first guest run)");
         uint64_t boot_loops = 0, boot_last_swap = 0;
         while (appletMainLoop()) {
             const uint64_t tk0 = armGetSystemTick();
+            nx::watchdog_beat("guest-run", executed);
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
             const uint64_t tk1 = armGetSystemTick();
+            nx::watchdog_beat("after-run", executed + stop.instruction_count);
             if (++boot_loops <= 3) nx::boot_markf("loop: guest run %llu returned", static_cast<unsigned long long>(boot_loops));
             executed += stop.instruction_count;
             if (gpu) {
+                nx::watchdog_beat("pump-events", 0);
                 if (!gpu_display->pump_events()) break;
+                nx::watchdog_beat("capture", 0);
                 capture.step();
+                nx::watchdog_beat("loop-tail", 0);
             }
             if (const uint64_t sw = swaps(); sw != boot_last_swap) {
                 // every crossed breadcrumb point, even when several swaps pass in one loop iteration
@@ -598,6 +612,12 @@ void run_title(void*) {
                                     double(c.bail_class[4] - last_c.bail_class[4]) / fr, c.bail_page);
                             last_c = c;
                         }
+                        // nxover: guest accesses on the paged store's slow path per frame (NWIIU_GMEM_SLOW_CENSUS=1)
+                        if (runtime::gmemcensus::enabled()) {
+                            static runtime::gmemcensus::Snapshot last_g{};
+                            nx::log("nxover: %s swap=%llu %s", bench_tag, static_cast<unsigned long long>(sw),
+                                    runtime::gmemcensus::take_line(last_g, bw.frames).c_str());
+                        }
                         last_soft = now;
                         last_downloads = gst.downloads;
                         last_draws = gst.draws;
@@ -615,9 +635,16 @@ void run_title(void*) {
                 const struct mallinfo mi = mallinfo();
                 static unsigned long long last_dump_heap = 0;
                 const auto gs = nx_sdl_gpu_stats();
-                nx::log("nxm4: heap arena=%u MiB free_in_arena=%u MiB window_committed=%llu MiB",
+                const auto ws = nx::window_stats();
+                // nxmem: backend (phys/codemem/none), code-memory pieces, heap slab bytes held for the window
+                // (backing = inside heap_arena: window bytes are heap bytes on the codemem backend).
+                nx::log("nxm4: heap arena=%u MiB free_in_arena=%u MiB window_committed=%llu MiB window=%s/%s pieces=%llu "
+                        "backing=%llu MiB",
                         static_cast<unsigned>(mi.arena) >> 20, static_cast<unsigned>(mi.fordblks) >> 20,
-                        static_cast<unsigned long long>(nx::window_stats().committed_bytes >> 20));
+                        static_cast<unsigned long long>(ws.committed_bytes >> 20),
+                        ws.base == 0 ? "none" : (ws.codemem ? "codemem" : "phys"), ws.on_touch ? "touch" : "map",
+                        static_cast<unsigned long long>(ws.pieces),
+                        static_cast<unsigned long long>(ws.backing_reserved >> 20));
                 nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
                         (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
                         (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,
@@ -658,6 +685,14 @@ int main(int, char**) {
     mkdir("sdmc:/nxport", 0777);
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
+    // nxpadref: 64 KiB buffers (few card writes); the sync thread commits them every second (hw11 lost the tail).
+    std::setvbuf(stdout, nullptr, _IOFBF, 64 * 1024);
+    std::setvbuf(stderr, nullptr, _IOFBF, 64 * 1024);
+    std::remove("sdmc:/nxport/watchdog.txt");
+    if (const char* o = std::getenv("NWIIU_NX_OVERLAY"); o != nullptr && o[0] == '1') {
+        nx::overlay::enabled() = true;
+        nx::overlay::store().set(0, "NativeU overlay on - waiting for the first guest frame");
+    }
     nx::log_open(nx::title::log_file("log.txt").c_str());  // pmnx: <slug>_log.txt
     nx::boot_mark("main: stdout/stderr/log open");
     // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
