@@ -467,6 +467,27 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         cross_core_wake_ = 0;
     }
 
+    // nxover: one pass collects the ready threads (in threads_ order, so ties break exactly as before); the up to six
+    // per-core tries and the starve guard then look at that short list instead of re-walking every Thread (each a
+    // ~1 KiB CPUContext apart: one cache miss per thread per walk). macOS sample on the Yoshi motorbike had
+    // select_ready at ~9 % of the guest thread. Every eligible() test starts with state == ready, so the result is
+    // the same; nothing in the loop changes a thread's state.
+    static thread_local std::vector<Thread*> ready;
+    ready.clear();
+    for (auto& candidate : threads_) {
+        if (candidate.state == ThreadState::ready) ready.push_back(&candidate);
+    }
+    if (ready.empty()) {
+        // every try would find nothing: advance the rotation exactly as six empty tries do
+        for (uint32_t tried = 0; tried < 6; ++tried) {
+            scheduled_threads_[scheduler_slot_++] = 0;
+            if (scheduler_slot_ == scheduled_threads_.size()) {
+                scheduler_slot_ = 0;
+                scheduled_threads_.fill(0);
+            }
+        }
+        return nullptr;
+    }
     constexpr std::array<uint32_t, 3> core_order{1, 0, 2};
     for (uint32_t tried = 0; tried < 6; ++tried) {
         const uint32_t core = core_order[scheduler_slot_ % core_order.size()];
@@ -480,7 +501,8 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
                              candidate.address) == scheduled_threads_.end();
         };
         Thread* selected = nullptr;
-        for (auto& candidate : threads_) {
+        for (Thread* candidate_ptr : ready) {
+            auto& candidate = *candidate_ptr;
             if (!eligible(candidate)) {
                 continue;
             }
@@ -505,7 +527,8 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         if (selected != nullptr && starve_guard_ticks_ != 0) {
             const uint64_t now = current_time_ticks();
             Thread* starved = nullptr;
-            for (auto& candidate : threads_) {
+            for (Thread* candidate_ptr : ready) {
+            auto& candidate = *candidate_ptr;
                 if (!eligible(candidate) || candidate.priority <= selected->priority ||
                     now < candidate.ready_tick ||
                     now - candidate.ready_tick < starve_guard_ticks_) {
