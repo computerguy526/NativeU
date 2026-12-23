@@ -867,8 +867,9 @@ void test_shared_fast_profiles() {
         const auto b = parse_title_profile(bad, "x");
         test::require(!b.error.empty() && b.vars.empty(), "bad comma-list base / shadowing fails closed");
     }
-    // Opt-in only: no shipped title config except the one validated title names a shared set.
-    for (const char* file : {"wwhd-eu-v0.toml", "tphd-eu-v81.toml", "tphd-us-v81.toml", "color-splash.toml",
+    // Opt-in only: no shipped title config except the validated titles names a shared set (Yoshi; Color Splash EU
+    // since pmnx 2b4a505f: its color-splash-nx Switch profile runs on hardware, pmhw1).
+    for (const char* file : {"wwhd-eu-v0.toml", "tphd-eu-v81.toml", "tphd-us-v81.toml",
                              "color-splash-us-v16.toml", "generic.toml", "mario-party-10-us.toml"}) {
         const auto path = std::filesystem::path(NWIIU_CONFIGS_DIR) / file;
         if (!std::filesystem::exists(path)) continue;
