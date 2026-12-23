@@ -486,6 +486,7 @@ __attribute__((constructor(101))) void nx_early_env() {
                        [](const char* n, const char* v) { setenv(n, v, 0); });
     // nxmem: the guest window needs the fast arena (memory.cpp mode) unless env.txt chose a mode itself.
     if (parse_guest_window(std::getenv("NWIIU_NX_GUEST_WINDOW"), nullptr).on()) setenv("NWIIU_GMEM_FAST", "1", 0);
+    sd_model_install();  // nxproxy: no-op unless NWIIU_NX_SD_MODEL is set
     boot_markf("ctor101: env.txt lines=%d NWIIU_NX_USBLOG=%s NWIIU_NX_ASYNC_SUBMIT=%s NWIIU_NX_WINDOW=%s", g_early_env_lines,
                std::getenv("NWIIU_NX_USBLOG") ? std::getenv("NWIIU_NX_USBLOG") : "-",
                std::getenv("NWIIU_NX_ASYNC_SUBMIT") ? std::getenv("NWIIU_NX_ASYNC_SUBMIT") : "-",

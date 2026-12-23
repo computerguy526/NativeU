@@ -71,6 +71,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_prof.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_sd_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_shaderc.cpp)
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

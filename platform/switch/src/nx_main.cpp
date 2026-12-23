@@ -476,6 +476,11 @@ void run_title(void*) {
                                            static_cast<unsigned long long>(pa.fake_samples - lf));
                             lr = r; lh = h; lt = t; lk = k; lf = pa.fake_samples;
                         }
+                        if (nx::sd_model_on()) {  // nxproxy: SD-card census (cumulative)
+                            char when[32];
+                            std::snprintf(when, sizeof when, "swap=%llu", static_cast<unsigned long long>(sw));
+                            nx::sd_model_report(when);
+                        }
                         pad_last_swap = sw;
                         pad_last_changes = pa.changes;
                         pad_last_samples = pa.samples;
@@ -713,6 +718,7 @@ int main(int, char**) {
     threadClose(&thread);
     clocks_stop();  // nxslow: the stock clock back before the process ends
     gpu_boost_stop();
+    nx::sd_model_report("exit");
     nx::log("nxm1: NXDONE exit=%d", g_exit_code.load());
     nx::boot_markf("main: NXDONE exit=%d", g_exit_code.load());
     nx::log_close();

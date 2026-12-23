@@ -73,6 +73,11 @@ void log_thread_table(const char* when);
 void promote_guest_after_first_swap();
 uint32_t guest_thread_handle();
 uint32_t render_thread_handle();
+// nxproxy: Switch SD-card cost model (NWIIU_NX_SD_MODEL=census|1, nx/sd_model.h, nx_sd_model.cpp). install() wraps the
+// sdmc devoptab (from ctor101, right after env.txt); report() logs the per-thread-role census (every 300 swaps, at exit).
+void sd_model_install();
+bool sd_model_on();
+void sd_model_report(const char* when);
 // nxbest3: on-console sampling profiler (NWIIU_NX_PROF=1, nx_prof.cpp): start once the threads exist; prof_swap(n)
 // per present asks for a prof.tsv window every NWIIU_NX_PROF_EVERY swaps.
 void prof_start();
