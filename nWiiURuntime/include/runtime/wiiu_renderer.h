@@ -41,6 +41,7 @@
 #include "runtime/so_guest.h"
 #include "runtime/memory_watch.h"
 #include "runtime/uniform_direct.h"
+#include "runtime/draw_memo.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
@@ -5172,6 +5173,7 @@ private:
             [&](uint32_t mode, uint32_t begin, uint32_t end) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_range(begin, end);
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_range(begin, end);
@@ -5181,6 +5183,7 @@ private:
             [&](uint32_t mode) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_all();
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_all();
@@ -5316,6 +5319,29 @@ private:
         if (!shader_async::enabled()) {
             return inline_translate(state, inlinewhy::Reason::async_off);
         }
+        // nxrender R4 NWIIU_SHADER_DRAW_MEMO: repeats inside one swap skip the fingerprints and map lookups.
+        drawmemo::ShaderKey memo_key;
+        if (shader_draw_memo_on_) {
+            memo_key = {state.vertex_shader_address, state.pixel_shader_address, state.fetch_shader_address,
+                        mem_.read32(state.vertex_shader_address + 0xD4, 0),
+                        mem_.read32(state.vertex_shader_address + 0xD0, 0),
+                        mem_.read32(state.pixel_shader_address + 0xA8, 0),
+                        mem_.read32(state.pixel_shader_address + 0xA4, 0),
+                        mem_.read32(state.fetch_shader_address + 0x0C, 0),
+                        mem_.read32(state.fetch_shader_address + 0x08, 0),
+                        ps_cube_mask(state)};
+            if (const auto* hit = shader_draw_memo_.find(memo_key, swap_count_, shader_memo_gen_)) {
+                current_shader_hash_ = hit->content;
+                return hit->value;
+            }
+            const auto* found = cached_shader_or_null_full(state, kAsyncMemoCap);
+            if (found != nullptr && found != uncached_shader_.get())
+                shader_draw_memo_.store(memo_key, swap_count_, shader_memo_gen_, found, current_shader_hash_);
+            return found;
+        }
+        return cached_shader_or_null_full(state, kAsyncMemoCap);
+    }
+    const LatteTranslation* cached_shader_or_null_full(const Gx2State& state, size_t kAsyncMemoCap) {
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
         const auto key = std::tuple{
@@ -13772,6 +13798,10 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, SharedTranslation>
         shader_translations_;
     uint64_t current_shader_hash_{};
+    // nxrender R4 NWIIU_SHADER_DRAW_MEMO (draw_memo.h)
+    const bool shader_draw_memo_on_{drawmemo::parse_on(std::getenv("NWIIU_SHADER_DRAW_MEMO"))};
+    drawmemo::ShaderDrawMemo<const LatteTranslation*> shader_draw_memo_;
+    uint64_t shader_memo_gen_{};
     // pmrender2 B gates (default off, gate off = legacy path bit for bit).
     static bool prep_gate(const char* name) {
         const char* v = std::getenv(name);

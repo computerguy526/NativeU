@@ -1,6 +1,7 @@
 // nxrender (2026-12-23): R2b sparse uniform images (unidirect::fetch_hole, append_compact, expand_compact).
 // Synthetic stage images built by unidirect::assemble: the hole must be all zero, lie inside the fetch area and
 // past every bound byte; compact + expand must give back the image byte for byte.
+#include "runtime/draw_memo.h"
 #include "runtime/resident_geometry.h"
 #include "runtime/uniform_direct.h"
 #include "test_support.h"
@@ -113,7 +114,55 @@ static void test_resident_index_cache() {
     test::require(!cache.get(nullptr, make), "no owner: no entry");
 }
 
+// R4: shader draw memo. A stream of draws over a few shader triples whose descriptors are rewritten (program
+// pointer / size), invalidated (generation) or carried across swaps: every memo answer must equal what a fresh
+// lookup gives (the reference = a pure function of the key, swap epoch of last rewrite and generation).
+static void test_shader_draw_memo() {
+    using drawmemo::ShaderKey;
+    drawmemo::ShaderDrawMemo<int, 64> memo;
+    std::mt19937 rng(5);
+    std::vector<ShaderKey> keys;
+    for (uint32_t i = 0; i < 40; ++i)
+        keys.push_back({0x1000 + i * 0x100, 0x9000 + (i % 7) * 0x100, 0x5000 + (i % 3) * 0x40, 0x20000 + i * 0x800,
+                        0x200, 0x30000 + (i % 7) * 0x800, 0x100, 0x40000, 0x40, i % 2});
+    uint64_t gen = 0;
+    int version = 0;  // translation content of the world (bumped on an invalidate)
+    uint64_t hits = 0;
+    for (uint64_t swap = 0; swap < 300; ++swap) {
+        for (int d = 0; d < 200; ++d) {
+            auto& k = keys[rng() % keys.size()];
+            if (rng() % 500 == 0) k.vs_data += 0x10;  // descriptor now points at other bytes
+            if (rng() % 2000 == 0) { ++gen; ++version; }  // GX2Invalidate shader mode
+            const int truth = int(k.hash() & 0xFFFF) * 1000 + version;
+            if (const auto* e = memo.find(k, swap, gen)) {
+                test::require(e->value == truth && e->content == uint64_t(truth) * 3, "memo hit equals a fresh lookup");
+                ++hits;
+            } else {
+                memo.store(k, swap, gen, truth, uint64_t(truth) * 3);
+            }
+        }
+    }
+    test::require(hits > 10000, "repeats inside a swap hit");
+    ShaderKey a{1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
+    memo.store(a, 7, 1, 11, 22);
+    test::require(memo.find(a, 7, 1) != nullptr, "same swap + generation: hit");
+    test::require(memo.find(a, 8, 1) == nullptr, "next swap: miss (once-per-swap recheck kept)");
+    test::require(memo.find(a, 7, 2) == nullptr, "new invalidate generation: miss");
+    ShaderKey b = a;
+    b.cube = 1;
+    test::require(memo.find(b, 7, 1) == nullptr, "cube mask is part of the key");
+    b = a;
+    b.ps_size = 0x99;
+    test::require(memo.find(b, 7, 1) == nullptr, "descriptor program size is part of the key");
+    memo.clear();
+    test::require(memo.find(a, 7, 1) == nullptr, "clear");
+    test::require(drawmemo::parse_on("1") && !drawmemo::parse_on("0") && !drawmemo::parse_on(nullptr) &&
+                      !drawmemo::parse_on("10"),
+                  "parse_on");
+}
+
 int main() {
+    test_shader_draw_memo();
     test_resident_index_cache();
     test_hole_cases();
     test_hole_vs_assemble();
