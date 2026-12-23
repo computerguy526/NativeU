@@ -6554,8 +6554,18 @@ private:
         // nucp S1 NWIIU_UNIFORM_DIRECT: =1 draws from the reused images, =verify
         // builds both, counts differences and draws from the legacy ones.
         const bool uni_direct = uniform_direct_mode_ == unidirect::Mode::On;
-        std::vector<uint32_t>& vertex_uniforms = uni_direct ? uni_scratch_vs_ : vertex_uniforms_local;
-        std::vector<uint32_t>& pixel_uniforms = uni_direct ? uni_scratch_ps_ : pixel_uniforms_local;
+        // nxL1A NWIIU_NX_UNIFORM_INPLACE=1: =1 builds into the GPU batch's pooled buffers
+        // (kept as the staged copy); own scratch when the pool says no.
+        std::vector<uint32_t>* uni_vs_buf = &uni_scratch_vs_;
+        std::vector<uint32_t>* uni_ps_buf = &uni_scratch_ps_;
+        uni_zero_cur_vs_ = &uni_zero_vs_;
+        unidirect::ZeroTails* uni_zero_cur_ps = &uni_zero_ps_;
+        if (uni_direct && gpu_ && gpu_->uniform_inplace()) {
+            if (auto* b = gpu_->uniform_scratch(0)) { uni_vs_buf = &b->words; uni_zero_cur_vs_ = &b->zero; }
+            if (auto* b = gpu_->uniform_scratch(1)) { uni_ps_buf = &b->words; uni_zero_cur_ps = &b->zero; }
+        }
+        std::vector<uint32_t>& vertex_uniforms = uni_direct ? *uni_vs_buf : vertex_uniforms_local;
+        std::vector<uint32_t>& pixel_uniforms = uni_direct ? *uni_ps_buf : pixel_uniforms_local;
         try {
             if (uniform_direct_mode_ != unidirect::Mode::On) {
                 vertex_uniforms_local =
@@ -6572,15 +6582,15 @@ private:
                                      (component_map ? kLatteRtCompMapSlots : 0u));
             }
             if (uniform_direct_mode_ != unidirect::Mode::Off) {
-                gpu_uniforms_direct(uni_scratch_vs_, state.uniforms.vertex(),
+                gpu_uniforms_direct(*uni_vs_buf, state.uniforms.vertex(),
                                     state.vertex_uniform_blocks,
                                     translated.vertex_uniform_blocks,
-                                    translated.vertex_fetch_blocks, 4u, uni_zero_vs_);
-                gpu_uniforms_direct(uni_scratch_ps_, state.uniforms.pixel(),
+                                    translated.vertex_fetch_blocks, 4u, *uni_zero_cur_vs_);
+                gpu_uniforms_direct(*uni_ps_buf, state.uniforms.pixel(),
                                     state.pixel_uniform_blocks,
                                     translated.fragment_uniform_blocks,
                                     translated.fragment_fetch_blocks,
-                                    4u + kLatteRtCompMapSlots + kLatteShadowSlots, uni_zero_ps_);
+                                    4u + kLatteRtCompMapSlots + kLatteShadowSlots, *uni_zero_cur_ps);
                 if (uniform_direct_mode_ == unidirect::Mode::Verify) {
                     ++uni_verify_draws_;
                     if (uni_scratch_vs_ != vertex_uniforms_local ||
@@ -7278,7 +7288,7 @@ private:
                                            translated.vs_sampler_slots.size())) {
             float in[16]{};
             if (vertex_uniforms.size() >= 16) std::memcpy(in, vertex_uniforms.data(), sizeof in);
-            uni_zero_vs_.reset();  // nxzfill: writes inside the image
+            uni_zero_cur_vs_->reset();  // nxzfill: writes inside the image (nxL1A: the pooled one)
             window_rect = specialstate::window_rect_to_clip(
                 vertex_uniforms.data(), vertex_uniforms.size(),
                 static_cast<float>(pass_output.width), static_cast<float>(pass_output.height));
@@ -10647,11 +10657,15 @@ private:
         if (swap_count_ % 150 == 0 && uniform_direct_mode_ != unidirect::Mode::Off && gpu_) {
             const auto u = gpu_->uniform_direct_stats();
             framelog::print("UNIFORM-DIRECT swap=%llu mode=%s stage_dedup=%llu push_skipped=%llu "
-                            "verify_draws=%llu verify_bad=%llu\n",
+                            "verify_draws=%llu verify_bad=%llu inplace=%d adopted=%llu copied=%llu "
+                            "over_budget=%llu pool_kb=%zu\n",
                             static_cast<unsigned long long>(swap_count_),
                             uniform_direct_mode_ == unidirect::Mode::Verify ? "verify" : "1",
                             (unsigned long long)u.dedup, (unsigned long long)u.skipped,
-                            (unsigned long long)uni_verify_draws_, (unsigned long long)uni_verify_bad_);
+                            (unsigned long long)uni_verify_draws_, (unsigned long long)uni_verify_bad_,
+                            gpu_->uniform_inplace() ? 1 : 0, (unsigned long long)u.pool.adopted,
+                            (unsigned long long)u.pool.refused, (unsigned long long)u.pool.over_budget,
+                            u.pool_kb);
             uni_verify_draws_ = uni_verify_bad_ = 0;
         }
         flightrec::note_swap(state.draw_count);
@@ -14868,6 +14882,7 @@ private:
     std::vector<uint32_t> uni_scratch_vs_, uni_scratch_ps_;
     // nxzfill NWIIU_NX_ZFILL_SKIP=1: what of each scratch image is already zero.
     unidirect::ZeroTails uni_zero_vs_, uni_zero_ps_;
+    unidirect::ZeroTails* uni_zero_cur_vs_ = &uni_zero_vs_;  // nxL1A: this draw's vertex ZeroTails
     const bool zfill_skip_{[] {
         const char* v = NWII_CACHED_GETENV("NWIIU_NX_ZFILL_SKIP");
         return v != nullptr && v[0] == '1';
