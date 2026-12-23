@@ -408,6 +408,38 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
                 if (error || link_status.type() == std::filesystem::file_type::not_found) {
                     error.clear();
                     const auto requested = component.string();
+                    bool cached_dir = dir_cache_on() && root == content_root_;
+                    if (cached_dir) {
+                        const auto before = content_dirs_.stats().listings;
+                        const auto actual = content_dirs_.find_ci(
+                            resolved.string(), requested,
+                            [](const std::string& dir) -> std::optional<std::vector<std::string>> {
+                                std::error_code list_error;
+                                std::vector<std::string> names;
+                                for (std::filesystem::directory_iterator it{dir, list_error}, end;
+                                     !list_error && it != end; it.increment(list_error)) {
+                                    names.push_back(it->path().filename().string());
+                                }
+                                if (list_error) return std::nullopt;
+                                return names;
+                            });
+                        if (content_dirs_.stats().listings != before) {
+                            ++stats_.dir_listings;
+                        } else {
+                            ++stats_.dir_hits;
+                        }
+                        if (!actual && !content_dirs_.listable(resolved.string())) {
+                            cached_dir = false;  // parent not a listable directory: the uncached path reports why
+                        } else if (!actual) {
+                            // nothing under any case: the component (and the rest of the path) is missing
+                            missing = true;
+                            resolved = std::move(next);
+                            continue;
+                        } else {
+                            next = resolved / *actual;
+                        }
+                    }
+                    if (!cached_dir)  // nxboot3: the cached path must not even open the directory
                     for (std::filesystem::directory_iterator entry{resolved, error},
                          end;
                          !error && entry != end; entry.increment(error)) {
@@ -896,9 +928,37 @@ void CafeFilesystem::write_directory_entry(uint32_t address,
     }
 }
 
+bool CafeFilesystem::dir_cache_on() {
+    static const bool on = []() {
+        const char* v = std::getenv("NWIIU_FS_DIR_CACHE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
 std::optional<std::vector<CafeFilesystem::DirectoryEntry>>
 CafeFilesystem::snapshot_directory(const std::filesystem::path& path,
                                    bool writable, int32_t& detail) const {
+    if (!writable && !wua_ && dir_cache_on()) {
+        const auto key = path.string();
+        if (const auto hit = content_snapshots_.find(key); hit != content_snapshots_.end()) {
+            ++stats_.snapshot_hits;
+            detail = kErrorOk;
+            return hit->second;
+        }
+        auto fresh = snapshot_directory_uncached(path, writable, detail);
+        if (fresh) {
+            if (content_snapshots_.size() >= kSnapshotCacheMax) content_snapshots_.clear();
+            content_snapshots_.emplace(key, *fresh);
+        }
+        return fresh;
+    }
+    return snapshot_directory_uncached(path, writable, detail);
+}
+
+std::optional<std::vector<CafeFilesystem::DirectoryEntry>>
+CafeFilesystem::snapshot_directory_uncached(const std::filesystem::path& path,
+                                            bool writable, int32_t& detail) const {
     if (!writable) {
         if (const auto relative = wua_relative(path)) {
             const auto listing = wua_->list(*relative);
@@ -1592,13 +1652,16 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             static uint64_t opens = 0;
             if ((++opens & 63) == 0) {
                 std::fprintf(stderr,
-                             "FS-RESOLVE-STATS opens=%llu probes=%llu fast=%llu slow=%llu cache_hits=%llu stat_hits=%llu\n",
+                             "FS-RESOLVE-STATS opens=%llu probes=%llu fast=%llu slow=%llu cache_hits=%llu stat_hits=%llu dir_listings=%llu dir_hits=%llu snapshot_hits=%llu\n",
                              static_cast<unsigned long long>(opens),
                              static_cast<unsigned long long>(stats_.probes),
                              static_cast<unsigned long long>(stats_.fast),
                              static_cast<unsigned long long>(stats_.slow),
                              static_cast<unsigned long long>(stats_.cache_hits),
-                             static_cast<unsigned long long>(stats_.stat_hits));
+                             static_cast<unsigned long long>(stats_.stat_hits),
+                             static_cast<unsigned long long>(stats_.dir_listings),
+                             static_cast<unsigned long long>(stats_.dir_hits),
+                             static_cast<unsigned long long>(stats_.snapshot_hits));
             }
         }
         pad_script_marker("file", path->c_str());  // nxspeed2 progress markers (no-op without @ lines)

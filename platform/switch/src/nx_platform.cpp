@@ -443,13 +443,34 @@ void boot_mark(const char* stage, bool full) {
     char line[320];
     const unsigned seq = ++g_boot_seq;
     bootlog::format_line(line, sizeof line, seq, ms, stage, m, full || seq == 1);
-    mkdir("sdmc:/nxport", 0777);
-    if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
-        if (seq == 1) std::fprintf(f, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
-        std::fprintf(f, "%s\n", line);
-        std::fflush(f);
-        fsync(fileno(f));
-        std::fclose(f);
+    static const bool force_line = logpolicy::force_line(std::getenv("NWIIU_NX_LOG_FLUSH"));
+    const auto act = logpolicy::on_boot_mark(g_log_sync_thread_on.load(std::memory_order_relaxed), force_line, stage);
+    static FILE* kept = nullptr;  // nxboot3: open for good once the sync thread commits it (register_sync_file)
+    if (act.keep_open && kept == nullptr) {
+        mkdir("sdmc:/nxport", 0777);
+        kept = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a");
+        if (kept != nullptr) {
+            std::setvbuf(kept, nullptr, _IOFBF, 8192);
+            register_sync_file(kept);
+        }
+    }
+    if (act.keep_open && kept != nullptr) {
+        if (seq == 1) std::fprintf(kept, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
+        std::fprintf(kept, "%s\n", line);
+        if (act.commit) {
+            std::fflush(kept);
+            fsync(fileno(kept));
+        }
+    } else {
+        if (kept != nullptr) std::fflush(kept);  // keep order if the rule changes mid-run
+        mkdir("sdmc:/nxport", 0777);
+        if (FILE* f = std::fopen("sdmc:/nxport/yoshi_boot.txt", "a")) {
+            if (seq == 1) std::fprintf(f, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
+            std::fprintf(f, "%s\n", line);
+            std::fflush(f);
+            fsync(fileno(f));
+            std::fclose(f);
+        }
     }
     svcOutputDebugString(line, std::strlen(line));
     mutexUnlock(&g_boot_mu);

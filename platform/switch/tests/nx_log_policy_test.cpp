@@ -32,6 +32,20 @@ int main() {
     require(a.flush && a.fsync, "forced line flush");
     a = on_line(true, true, 10 * hz + 1, last, hz);
     require(a.flush && !a.fsync, "forced: fsync rate limited");
+    // boot marks
+    BootAction b = on_boot_mark(false, false, "beat instr=1 swaps=2");
+    require(!b.keep_open && b.commit, "boot: open/commit/close per mark");
+    b = on_boot_mark(true, false, "beat instr=1 swaps=2");
+    require(b.keep_open && !b.commit, "sync thread: beat buffered");
+    b = on_boot_mark(true, false, "swap 600 presented (now 600)");
+    require(b.keep_open && !b.commit, "sync thread: swap mark buffered");
+    require(on_boot_mark(true, false, "main: NXDONE exit=0").commit, "NXDONE commits inline");
+    require(on_boot_mark(true, false, "title: ERROR x").commit, "ERROR commits inline");
+    require(on_boot_mark(true, false, "WATCHDOG stall 3046 ms").commit, "watchdog stall commits inline");
+    require(!on_boot_mark(true, false, "WATCHDOG recovered presents=1").commit, "recovered is buffered");
+    require(on_boot_mark(true, false, nullptr).commit, "null stage commits");
+    b = on_boot_mark(true, true, "beat");
+    require(!b.keep_open && b.commit, "NWIIU_NX_LOG_FLUSH=line keeps the old rule");
     std::puts("nx_log_policy_test OK");
     return 0;
 }

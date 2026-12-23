@@ -1265,7 +1265,59 @@ void test_wua_backend_matches_folder() {
 }
 #endif
 
+// nxboot3: case-insensitive miss lookups list each content directory once; guest directory snapshots of content
+// are reused; results are the same as the uncached path.
+void test_content_dir_listing_cache() {
+    TempTree tree;
+    const auto deep = tree.content / "Model" / "Tex";
+    std::filesystem::create_directories(deep);
+    for (int i = 0; i < 20; ++i) TempTree::write(deep / ("f" + std::to_string(i) + ".bin"), "x");
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    fixture.string(kMode, "rb");
+    const auto open_close = [&](std::string_view path) {
+        fixture.string(kPath, path);
+        const auto result = fixture.call(
+            "FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors});
+        if (result == kOk) {
+            fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+        }
+        return result;
+    };
+    const auto s0 = fixture.filesystem.resolve_stats();
+    for (int i = 0; i < 5; ++i) {
+        const auto p = "/vol/content/Model/Tex/missing" + std::to_string(i) + ".bin";
+        test::require(open_close(p) == kNotFound, "distinct misses are not found");
+    }
+    const auto s1 = fixture.filesystem.resolve_stats();
+    test::require(s1.dir_listings - s0.dir_listings == 1 && s1.dir_hits - s0.dir_hits == 4,
+                  "five misses in one directory list it once");
+    test::require(open_close("/vol/content/Model/NoDir/missing.bin") == kNotFound,
+                  "missing directory component is not found");
+    test::require(open_close("/vol/content/Model/Tex/f7.bin") == kOk, "present file still opens");
+
+    // guest directory snapshot: second FSOpenDir of the same content dir is a cache hit with identical entries
+    const auto read_all = [&]() {
+        fixture.string(kPath, "/vol/content/Model/Tex");
+        test::require(fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle, kAllErrors}) == kOk,
+                      "content directory opens");
+        const auto directory = fixture.handle();
+        std::vector<std::string> names;
+        while (fixture.call("FSReadDir", {kClientA, kCmdA, directory, kEntry, kAllErrors}) == kOk) {
+            names.push_back(fixture.guest_string(kEntry + 0x64));
+        }
+        fixture.call("FSCloseDir", {kClientA, kCmdA, directory, kAllErrors});
+        return names;
+    };
+    const auto first = read_all();
+    const auto h0 = fixture.filesystem.resolve_stats().snapshot_hits;
+    const auto second = read_all();
+    test::require(first.size() == 20 && first == second, "cached snapshot lists the same 20 entries");
+    test::require(fixture.filesystem.resolve_stats().snapshot_hits == h0 + 1, "second FSOpenDir is a snapshot hit");
+}
+
 int main() {
+    test_content_dir_listing_cache();
     test_content_open_probe_count();
     test_content_resolve_and_stat_cache();
     test_title_locale();

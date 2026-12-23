@@ -3,6 +3,7 @@
 #include "runtime/state_archive.h"
 
 #include "runtime/cafe_locale.h"
+#include "runtime/dir_listing_cache.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
 #include "runtime/save_journal.h"
@@ -79,6 +80,9 @@ public:
         uint64_t slow{};        // symlink / missing component: full check
         uint64_t cache_hits{};  // content resolve served from the cache
         uint64_t stat_hits{};   // FSGetStat(File) served from the cache
+        uint64_t dir_listings{};   // content directories read for a case-insensitive lookup
+        uint64_t dir_hits{};       // case-insensitive lookups served from the listing cache
+        uint64_t snapshot_hits{};  // guest FSOpenDir of content served from the snapshot cache
     };
     const ResolveStats& resolve_stats() const { return stats_; }
     // Content is read-only at run time; call this if something changes the
@@ -86,6 +90,8 @@ public:
     void invalidate_content_cache() {
         resolve_cache_.clear();
         stat_cache_.clear();
+        content_dirs_.clear();
+        content_snapshots_.clear();
     }
 
     CafeLocale locale() const { return locale_; }
@@ -189,6 +195,9 @@ private:
     std::optional<std::vector<DirectoryEntry>> snapshot_directory(
         const std::filesystem::path& path, bool writable,
         int32_t& detail) const;
+    std::optional<std::vector<DirectoryEntry>> snapshot_directory_uncached(
+        const std::filesystem::path& path, bool writable,
+        int32_t& detail) const;
 
     int32_t finish(uint32_t client, int32_t detail, uint32_t error_mask);
     int32_t success(uint32_t client, int32_t result = 0);
@@ -246,5 +255,11 @@ private:
     };
     std::unordered_map<std::string, StatEntry> stat_cache_;
     static constexpr size_t kResolveCacheMax = 4096;
+    // nxboot3: content directory listings (case-insensitive miss lookups) and guest directory snapshots of
+    // content (read-only; NWIIU_FS_DIR_CACHE=0 off).
+    mutable DirListingCache content_dirs_;
+    mutable std::unordered_map<std::string, std::vector<DirectoryEntry>> content_snapshots_;
+    static constexpr size_t kSnapshotCacheMax = 256;
+    static bool dir_cache_on();
 };
 } // namespace nwii::runtime

@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 
 namespace nwii::nx::logpolicy {
 
@@ -21,6 +22,24 @@ inline Action on_line(bool sync_thread_on, bool force_line_flush, uint64_t now, 
     const bool fsync = now - last_sync >= ticks_per_s;
     if (fsync) last_sync = now;
     return {true, fsync};
+}
+
+// nxboot3: boot breadcrumbs (nx::boot_mark, sdmc:/nxport/yoshi_boot.txt). Before the sync thread runs each mark is
+// mkdir + open + write + fflush + fsync + close (survives a reset during boot). Once it runs, the file stays open and
+// marks are buffered; the sync thread commits them every second (the 5 s "beat" and swap/pad marks no longer cost the
+// render thread ~28 ms of SD time each, run pxC2). Marks that may be the last words of a run still commit inline.
+struct BootAction { bool keep_open; bool commit; };
+
+inline bool urgent_mark(const char* stage) {
+    if (stage == nullptr) return true;
+    for (const char* key : {"NXDONE", "ERROR", "FATAL", "WATCHDOG stall", "abort"})
+        if (std::strstr(stage, key) != nullptr) return true;
+    return false;
+}
+
+inline BootAction on_boot_mark(bool sync_thread_on, bool force_line_flush, const char* stage) {
+    if (!sync_thread_on || force_line_flush) return {false, true};
+    return {true, urgent_mark(stage)};
 }
 
 }  // namespace nwii::nx::logpolicy
