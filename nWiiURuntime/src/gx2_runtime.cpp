@@ -7366,6 +7366,10 @@ void Gx2Runtime::state_io(state::Archive& ar) {
     ar.io(names);
     ar.io(recorded_display_lists_);
     if (ar.saving()) return;
+    // nxreview: GX2GetSwapInterval answers guest_swap_interval_ (nx30); a restored state brings its own interval
+    // (the frame pin, if on, re-applies its floor at the next swap).
+    guest_swap_interval_ = state_.swap_interval;
+    frame_pinned_ = false;
     replay_quarantine_.clear();
     for (const auto& [capacity, address] : quarantine) arena_add_free(capacity, address);
     g_synth.fast_cache.clear();
