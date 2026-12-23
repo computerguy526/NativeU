@@ -1,4 +1,5 @@
 #include "runtime/cheats.h"
+#include "runtime/dmae_copy.h"
 #include "runtime/memory_watch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/frame_log.h"
@@ -3725,6 +3726,18 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         "dmae", "DMAECopyMem", [this](CPUContext& cpu, GuestMemory&) {
             const uint32_t dst = cpu.gpr[3], src = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5], endian = cpu.gpr[6];
+            // pmnx2: the opening movie's per-frame blit (count in the 100k words) ran word by word through the checked
+            // paged store: 23 ms/frame at Switch speed vs 3 ms on a Mac. NWIIU_MEMCPY_FAST=1: read the source whole, swap in
+            // place, write page-sized bulk; ranges that overlap, or memories that refuse bulk writes, keep the word loop.
+            static const bool fast = [] {
+                const char* e = std::getenv("NWIIU_MEMCPY_FAST");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
+            if (fast && count >= 64 && count <= (0x20000000u >> 2) && dmae_copy_bulk(memory_, dst, src, count, endian, cpu.pc)) {
+                cpu.gpr[3] = 0;
+                cpu.gpr[4] = 1;
+                return HleAction::return_to_lr;
+            }
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t v = memory_.read32(src + i * 4, cpu.pc);
                 if (endian == 2) {
