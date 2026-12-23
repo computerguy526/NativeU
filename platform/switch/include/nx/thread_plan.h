@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace nwii::nx::threadplan {
 
@@ -109,5 +110,106 @@ template <size_t N> struct Table {
         return count;
     }
 };
+
+// ---- nxcore3 (2026-12-23): placement plans (NWIIU_NX_PLAN), default off ("default" = the code above, unchanged).
+//   default  today's placement.
+//   c3bg     only when core 3 is usable (probe): pool workers, loaders (mask 0..3 while the guest does not run), the
+//            profiler and the audio pump (0x2B) go to core 3; core 2 is left to the Cafe 0+2 worker.
+//   c2prio   no core 3 needed: the Cafe 0+2 host worker (every Cafe core worker but the main one) at 0x30, above the
+//            0x3B pools. Cooperative: a worker that never blocks starves the pools, so it needs the park words
+//            (NWIIU_YIELD_PARK_EVENT or NWIIU_SUSPEND_WAIT); refused (and logged) without them.
+enum class Plan : uint8_t { standard = 0, c3bg = 1, c2prio = 2 };
+inline constexpr int kCafeWorkerCoop = 0x30;
+inline constexpr int kCore3 = 3;
+
+inline const char* plan_name(Plan p) {
+    switch (p) {
+    case Plan::standard: return "default";
+    case Plan::c3bg: return "c3bg";
+    case Plan::c2prio: return "c2prio";
+    }
+    return "?";
+}
+
+// NWIIU_NX_PLAN text -> plan. unset/empty/"default"/"0" = default (known); a name = that plan; anything else =
+// default with known=false (logged by the caller).
+struct PlanParse { Plan plan; bool known; };
+inline PlanParse parse_plan(const char* v) {
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "default") == 0 || std::strcmp(v, "0") == 0) return {Plan::standard, true};
+    if (std::strcmp(v, "c3bg") == 0) return {Plan::c3bg, true};
+    if (std::strcmp(v, "c2prio") == 0) return {Plan::c2prio, true};
+    return {Plan::standard, false};
+}
+
+inline bool flag_on(const char* v) { return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0'); }
+
+// Park words (nxpark) on: NWIIU_YIELD_PARK_EVENT or NWIIU_SUSPEND_WAIT.
+inline bool park_words_on(const char* yield_park_event, const char* suspend_wait) {
+    return flag_on(yield_park_event) || flag_on(suspend_wait);
+}
+
+// Probe result: process core mask (svcGetInfo InfoType_CoreMask) and whether core 3 was accepted by
+// svcSetThreadCoreMask on the calling thread.
+struct CoreProbe {
+    uint64_t allowed{};
+    bool core3_set_ok{};
+    bool core3_usable() const { return (allowed & (1ull << kCore3)) != 0 && core3_set_ok; }
+};
+
+struct PlanChoice {
+    Plan requested{Plan::standard};
+    Plan applied{Plan::standard};
+    const char* why{"default"};  // why requested != applied (or "ok")
+};
+
+inline PlanChoice resolve_plan(PlanParse req, const CoreProbe& probe, bool park_on) {
+    PlanChoice c;
+    c.requested = req.plan;
+    if (!req.known) { c.why = "unknown plan name"; return c; }
+    switch (req.plan) {
+    case Plan::standard: c.why = "ok"; return c;
+    case Plan::c3bg:
+        if (!probe.core3_usable()) { c.why = "core 3 not available (mask/probe)"; return c; }
+        c.applied = Plan::c3bg; c.why = "ok"; return c;
+    case Plan::c2prio:
+        if (!park_on) { c.why = "needs NWIIU_YIELD_PARK_EVENT or NWIIU_SUSPEND_WAIT"; return c; }
+        c.applied = Plan::c2prio; c.why = "ok"; return c;
+    }
+    return c;
+}
+
+// Placement of one host thread: core (ideal), affinity mask, priority override (-1 = keep the role priority).
+struct Place { int core; uint32_t mask; int prio; };
+
+// `base` = what the standard code would pick for `kind`. cafe_worker = a Cafe core worker other than the main one.
+inline Place place(Plan applied, Kind kind, bool cafe_worker, Place base) {
+    if (applied == Plan::c2prio) {
+        if (cafe_worker && kind == Kind::worker) base.prio = kCafeWorkerCoop;
+        return base;
+    }
+    if (applied == Plan::c3bg) {
+        switch (kind) {
+        case Kind::worker:
+            if (!cafe_worker) base = {kCore3, 1u << kCore3, base.prio};
+            break;
+        case Kind::loader: base = {kCore3, 0xFu, base.prio}; break;  // loaders: all four while the guest is not running
+        case Kind::audio: base = {kCore3, 1u << kCore3, kAudio}; break;
+        case Kind::profiler: base = {kCore3, 1u << kCore3, base.prio}; break;
+        default: break;
+        }
+    }
+    return base;
+}
+
+// "nxcore: ..." boot lines (pure formatting so the tests pin them).
+inline void format_probe(const CoreProbe& p, uint64_t prio_mask, int set_rc, char* out, size_t n) {
+    std::snprintf(out, n, "nxcore: allowed cores=0x%llx prio=0x%llx try core3 rc=0x%x -> core3 %s",
+                  static_cast<unsigned long long>(p.allowed), static_cast<unsigned long long>(prio_mask), set_rc,
+                  p.core3_usable() ? "usable" : "unavailable");
+}
+inline void format_choice(const PlanChoice& c, bool park_on, char* out, size_t n) {
+    std::snprintf(out, n, "nxcore: plan=%s requested=%s park=%s (%s)", plan_name(c.applied), plan_name(c.requested),
+                  park_on ? "on" : "off", c.why);
+}
 
 }  // namespace nwii::nx::threadplan

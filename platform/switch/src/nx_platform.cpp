@@ -659,6 +659,7 @@ std::atomic<int> g_role_logs[8];
 bool g_prio_on = true;
 Mutex g_table_mu;
 threadplan::Table<48> g_table;
+threadplan::Plan g_plan = threadplan::Plan::standard;  // nxcore3: applied placement plan (NWIIU_NX_PLAN)
 std::atomic<Handle> g_guest_handle{INVALID_HANDLE};
 std::atomic<Handle> g_render_handle{INVALID_HANDLE};
 
@@ -687,11 +688,20 @@ void role_hook(nwii::runtime::threadrole::Role role) {
     } else if (loader) {
         mask = 0x7u;  // nxslow: before the guest runs (startup prewarm hold) the guest's core is free too
     }
-    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, mask);
+    const threadplan::Kind kind = kind_of(role);
+    int plan_prio = -1;
+    int core_final = core;
+    if (g_plan != threadplan::Plan::standard) {  // nxcore3: placement plan (core 3 / cooperative priorities)
+        const threadplan::Place pl = threadplan::place(g_plan, kind, false, {core, mask, -1});
+        core_final = pl.core;
+        mask = pl.mask;
+        plan_prio = pl.prio;
+    }
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core_final, mask);
     // nxbest3: priority per role (nx/thread_plan.h). Without NWIIU_NX_PRIO=0 every role gets its fixed priority;
     // with it only the nxslow loader step applies (one below the thread's own, restored when it leaves the role).
-    const threadplan::Kind kind = kind_of(role);
     int prio = threadplan::role_priority(kind, g_prio_on);
+    if (plan_prio >= 0 && g_prio_on) prio = plan_prio;
     thread_local s32 saved_prio = -1;
     if (!g_prio_on) {
         if (loader) {
@@ -711,14 +721,16 @@ void role_hook(nwii::runtime::threadrole::Role role) {
     u64 tid = 0;
     svcGetThreadId(&tid, CUR_THREAD_HANDLE);
     mutexLock(&g_table_mu);
-    g_table.put({tid, kind, core, mask, now_prio, rc});
+    g_table.put({tid, kind, core_final, mask, now_prio, rc});
     mutexUnlock(&g_table_mu);
     if (g_role_logs[static_cast<size_t>(role) & 7].fetch_add(1) < 2) {
         log("nxspeed: thread role %s -> core %d mask 0x%x prio 0x%X rc=0x%x", nwii::runtime::threadrole::name(role),
-            core, mask, now_prio, rc);
+            core_final, mask, now_prio, rc);
     }
 }
 }  // namespace
+
+bool plan_c3bg_active() { return g_plan == threadplan::Plan::c3bg; }
 
 void log_thread_table(const char* when) {
     // the libnx main thread and this caller are listed too (no role)
@@ -770,7 +782,11 @@ void guest_core_hook(uint32_t cafe_core) {
     // nxbootmc: the worker of Cafe core 1 runs the guest main thread: guest role priority (thread_plan.h) and the
     // guest handle (promote_guest_after_first_swap); the other workers get the worker role priority.
     const threadplan::Kind kind = cafe_core == 1 ? threadplan::Kind::guest : threadplan::Kind::worker;
-    const int want = threadplan::role_priority(kind, g_prio_on);
+    int want = threadplan::role_priority(kind, g_prio_on);
+    if (cafe_core != 1 && g_prio_on && g_plan != threadplan::Plan::standard) {  // nxcore3 c2prio: cooperative Cafe worker
+        const int pp = threadplan::place(g_plan, kind, true, {core, 1u << core, -1}).prio;
+        if (pp >= 0) want = pp;
+    }
     if (want >= 0) svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(want));
     if (cafe_core == 1) g_guest_handle.store(threadGetCurHandle());
     s32 prio = -1;
@@ -784,7 +800,36 @@ void guest_core_hook(uint32_t cafe_core) {
 }
 }  // namespace
 
+// nxcore3: always-on startup probe. Reads the process core/priority masks and tries core 3 on the calling thread
+// (restored right after), then resolves NWIIU_NX_PLAN. The lines are the hardware proof (Ryujinx has no real cores).
+static void probe_cores_and_plan() {
+    uint64_t allowed = 0, prio_mask = 0;
+    const Result r1 = svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    const Result r2 = svcGetInfo(&prio_mask, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0);
+    s32 own_core = -1;
+    u64 own_mask = 0;
+    const Result r3 = svcGetThreadCoreMask(&own_core, &own_mask, CUR_THREAD_HANDLE);
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, threadplan::kCore3, 1u << threadplan::kCore3);
+    s32 now_core = -1;
+    u64 now_mask = 0;
+    if (R_SUCCEEDED(rc)) svcGetThreadCoreMask(&now_core, &now_mask, CUR_THREAD_HANDLE);
+    const Result rr = R_SUCCEEDED(r3) ? svcSetThreadCoreMask(CUR_THREAD_HANDLE, own_core, own_mask) : 0;
+    threadplan::CoreProbe probe{R_SUCCEEDED(r1) ? allowed : 0, R_SUCCEEDED(rc)};
+    char line[200];
+    threadplan::format_probe(probe, R_SUCCEEDED(r2) ? prio_mask : 0, static_cast<int>(rc), line, sizeof line);
+    log("%s (info rc=0x%x/0x%x, own core=%d mask=0x%llx, after try core=%d mask=0x%llx, restore rc=0x%x)", line, r1, r2,
+        own_core, static_cast<unsigned long long>(own_mask), now_core, static_cast<unsigned long long>(now_mask), rr);
+    const char* pv = std::getenv("NWIIU_NX_PLAN");
+    const threadplan::PlanParse parsed = threadplan::parse_plan(pv);
+    const bool park = threadplan::park_words_on(std::getenv("NWIIU_YIELD_PARK_EVENT"), std::getenv("NWIIU_SUSPEND_WAIT"));
+    const threadplan::PlanChoice choice = threadplan::resolve_plan(parsed, probe, park);
+    g_plan = choice.applied;
+    threadplan::format_choice(choice, park, line, sizeof line);
+    log("%s", line);
+}
+
 bool install_thread_roles() {
+    probe_cores_and_plan();
     const char* v = std::getenv("NWIIU_NX_CORES");
     if (!nwii::runtime::threadrole::parse_cores(v, 2, g_cores)) {
         log("nxspeed: NWIIU_NX_CORES=%s: no thread pinning (every thread on the default core)", v ? v : "");

@@ -104,7 +104,8 @@ void write_window(Profiler& p, uint64_t swap) {
 void prof_main(void* arg) {
     auto& p = *static_cast<Profiler*>(arg);
     // never on the guest's core: the guest must not be preempted by its own profiler except for the pause itself
-    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
+    if (nwii::nx::plan_c3bg_active()) svcSetThreadCoreMask(CUR_THREAD_HANDLE, 3, 0x8);  // nxcore3
+    else svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
     uint64_t next = armGetSystemTick();
     const uint64_t step = armGetSystemTickFreq() * p.period_ns / 1'000'000'000ull;
     while (!p.stop.load(std::memory_order_relaxed)) {

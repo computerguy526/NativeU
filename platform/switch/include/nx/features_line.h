@@ -34,6 +34,7 @@ inline constexpr Word kWords[] = {
     {"splash", "NWIIU_SPLASH"},
     {"target_fps", "NWIIU_NX_TARGET_FPS"},
     {"audio", "NWIIU_NX_AUDIO"},
+    {"plan", "NWIIU_NX_PLAN"},
     {"bench", "NWIIU_BENCH"},
 };
 
