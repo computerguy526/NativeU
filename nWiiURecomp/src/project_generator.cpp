@@ -809,6 +809,9 @@ ProjectSummary generate_native_project(
         }
     }
     block_options.pinned_args = options.pinned_args;
+    block_options.fault_access = options.fault_access;
+    if (options.fault_access && !options.pinned_args)
+        throw std::invalid_argument("--fault-access needs --pinned-args");
     if (options.pinned_args &&
         (!options.chain_blocks || !options.batch_accounting ||
          !options.lean_guard || options.bail_miss || train || fuse || emit_leaf_chains()))

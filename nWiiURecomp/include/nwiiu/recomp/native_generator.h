@@ -49,6 +49,11 @@ struct NativeBlockOptions {
     // GPRs as tail-call arguments); the plain symbol stays as the entry.
     // Needs chain + batch_accounting + lean_guard.
     bool pinned_args{false};
+    // Recompiler option --fault-access (nxfault, fable-nxcg T7): pinned-form
+    // bodies access guest memory unchecked (runtime/fault_access.h: one host
+    // load/store, an extable entry, a data abort resumes at the slow path).
+    // Needs pinned_args. Off = unchanged output.
+    bool fault_access{false};
     // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
     // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
     // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part

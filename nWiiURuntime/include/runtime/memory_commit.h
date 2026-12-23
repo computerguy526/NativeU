@@ -32,6 +32,10 @@ struct ArenaCommitHooks {
     // Optional: called by init_store right after an arena range is reserved (tests use it to protect the range).
     void (*created)(void* base, uint64_t bytes) = nullptr;
     ArenaCommitPolicy policy = ArenaCommitPolicy::map;
+    // nxfault: bytes the hook backs at once, granules aligned on the arena base (attribute table start) + k * granule.
+    // Only read in fault mode (runtime/fault_table.h): every page of a backed granule is then marked touched.
+    // 0 = unknown (fault mode assumes 2 MiB and says so).
+    uint64_t granule = 0;
 };
 
 // Installs (or, with a default-constructed value, removes) the process-wide hook. Not synchronised with guest

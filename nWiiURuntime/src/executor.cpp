@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/fault_table.h"
 #include "runtime/native_lookup.h"
 #include "runtime/import_cache.h"
 #include "runtime/exec_profile.h"
@@ -174,6 +175,7 @@ namespace {
 // loads and an indirect call.
 inline void call_pinned(NativeThunk block, CPUContext& cpu,
                         GuestMemory& memory) {
+    ::nwii::runtime::fault::ensure(memory);  // nxfault (fault_table.h)
     pin::g_memory.store(&memory, std::memory_order_relaxed);
     uint8_t* const attr = memory.pinned_attr();
     reinterpret_cast<pin::BlockPointer>(block)(

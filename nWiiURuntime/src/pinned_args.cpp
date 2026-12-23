@@ -1,5 +1,6 @@
 // pinregs (2026-12-22): out-of-line half of runtime/pinned_args.h.
 #include "runtime/pinned_args.h"
+#include "runtime/fault_table.h"
 
 namespace nwii::runtime::pin {
 std::atomic<GuestMemory*> g_memory{nullptr};
@@ -32,6 +33,7 @@ NWII_PIN_COLD void slow_write64(uint32_t address, uint64_t value, uint32_t pc) {
 }
 
 void enter(BlockPointer block, runtime::CPUContext& cpu, GuestMemory& memory) {
+    ::nwii::runtime::fault::ensure(memory);  // nxfault: a fault-codegen image needs its table + coherence first (one compare)
     g_memory.store(&memory, std::memory_order_relaxed);
     uint8_t* const attr = memory.pinned_attr();
     block(cpu, attr, attr + GuestMemory::kPinnedAttrBytes, entry_budget(cpu),

@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] [--pinned-args] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] [--pinned-args] [--fault-access] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -299,6 +299,24 @@ int main() {
             temp.path() / "pinned-bad");
         test::require(pin_bad_code != 0,
                       "--pinned-args alone is refused: " + pin_bad_out);
+        // nxfault --fault-access: reported only when on; needs --pinned-args.
+        const auto [fa_code, fa_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access"},
+            temp.path() / "fault");
+        test::require(fa_code == 0 &&
+                          fa_out.find("pinned-args=on fault-access=on\n") !=
+                              std::string::npos &&
+                          pin_out.find("fault-access") == std::string::npos,
+                      "--fault-access reported: " + fa_out);
+        const auto [fa_bad_code, fa_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--fault-access"},
+            temp.path() / "fault-bad");
+        test::require(fa_bad_code != 0,
+                      "--fault-access without --pinned-args is refused: " + fa_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =

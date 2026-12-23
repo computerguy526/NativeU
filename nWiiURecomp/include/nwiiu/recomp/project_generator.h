@@ -77,6 +77,10 @@ struct ProjectOptions {
     // five hot GPRs to each other as tail-call arguments
     // (runtime/pinned_args.h). Needs the three options above. Off = unchanged.
     bool pinned_args{false};
+    // --fault-access (nxfault): pinned-form blocks run their guest loads and
+    // stores unchecked (runtime/fault_access.h). Needs --pinned-args. Off =
+    // unchanged.
+    bool fault_access{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the

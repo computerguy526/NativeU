@@ -60,7 +60,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_libs.cpp ${R}/dynamic_rpl.cpp ${R}/cafe_nfp.cpp ${R}/cafe_zlib.cpp ${R}/cafe_misc.cpp
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
-    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/flightrec.cpp
+    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/fault_access.cpp ${R}/flightrec.cpp
     ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
@@ -68,6 +68,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/msl_convert.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
     ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/bpe_hook.cpp ${R}/task_wait.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_prof.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp
@@ -169,6 +170,10 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
     target_include_directories(yoshi_nx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx PRIVATE nwiiu_sdl_nx)
+    # nxfault: crt0's jump to libnx's exception entry goes through nx_fault_entry.cpp first (data aborts at fault
+    # sites of a --fault-access export resume at their slow path; everything else reaches libnx unchanged). Linked
+    # into every title NRO: without fault sites the table is empty and the wrapper only forwards.
+    target_link_options(yoshi_nx PRIVATE -Wl,--wrap=__libnx_exception_entry)
     # nxcode: an export made with `--hot-order ... --hot-tiers` carries hot_sections.ld (the hot parts of the profile's
     # tier 0/1 blocks, hottest tier first). GNU ld --section-ordering-file places them at the start of .text; the
     # NRO header (crt0) has to stay at offset 0, so it is listed first. -DNWIIU_NX_HOT_SECTIONS=OFF links without.
@@ -194,6 +199,7 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
+    target_link_options(yoshi_nx_interp PRIVATE -Wl,--wrap=__libnx_exception_entry)
     # nxpin5: -DNWIIU_NX_CODEGEN_TAG=<tag> (the export's codegen flavour, e.g. tiers+pinned) goes on the boot features: line.
     set(NWIIU_NX_CODEGEN_TAG "" CACHE STRING "codegen flavour named on the boot features: line (empty = not printed)")
     set(nx_main_defs "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
