@@ -838,6 +838,11 @@ void run_title(void*) {
                                     nx::gpubusy::busy_pct(busy, bw.wall_ms),
                                     double(gst.gpu_busy_spans - last_w.gpu_busy_spans) / fr, bw.wall_ms / fr);
                         }
+                        {   // nxgpu NWIIU_NX_GPU_PASS=1: per-pass GPU cost map, top rows of this bench window
+                            static char pass_line[1536];
+                            if (nx_sdl_gpu_pass_report(fr, 8, pass_line, sizeof pass_line))
+                                nx::log("nxgpu: %s swap=%llu %s", bench_tag, static_cast<unsigned long long>(sw), pass_line);
+                        }
                         last_w = gst;
                         // nxguest: lean-loop re-entries / exits by cause per frame (NWIIU_EXIT_CAUSES=1)
                         if (const char* ec = std::getenv("NWIIU_EXIT_CAUSES"); ec != nullptr && ec[0] == '1') {

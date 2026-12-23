@@ -17,6 +17,7 @@
 #include "nx/dk_map.h"
 #include "nx/file_diag.h"
 #include "nx/gpu_busy.h"
+#include "nx/gpu_pass.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
 #include "nx/submit_ring.h"
@@ -254,6 +255,11 @@ struct SDL_GPUDevice {
     Alloc busy_mem;
     uint32_t busy_slots{0}, busy_next{0};
     nwii::nx::gpubusy::Merge busy;
+    // nxgpu NWIIU_NX_GPU_PASS=1 (diag): per-pass timestamp pairs (32 B per pass: begin, end), ring of slots
+    Alloc pass_mem;
+    uint32_t pass_slots{0}, pass_next{0};
+    nwii::nx::gpupass::Agg pass_agg;
+    uint64_t pass_overrun{0};
 };
 
 struct SDL_GPUTexture {
@@ -347,6 +353,13 @@ struct SDL_GPUCommandBuffer {
     DkFence fence{};  // nxspeed2: signalled when this submit has executed (async submit)
     int busy_slot{-1};    // nxsync NWIIU_NX_GPU_BUSY: report slot (-1 = none)
     bool busy_armed{false};
+    struct PassRec {  // nxgpu NWIIU_NX_GPU_PASS: one timestamped pass of this submit
+        uint32_t slot{0};
+        uint32_t draws0{0}, draws{0};
+        nwii::nx::gpupass::Key key{};
+    };
+    std::vector<PassRec> pass_recs;
+    int cur_pass{-1};  // index into pass_recs of the open pass (-1 = none / not timestamped)
 };
 
 // Passes are views of their command buffer.
@@ -401,6 +414,17 @@ void retire_cmdbuf(SDL_GPUCommandBuffer* cb) {
         r[1] = 0;
         r[3] = 0;
         cb->busy_armed = false;
+    }
+    if (!cb->pass_recs.empty()) {  // nxgpu NWIIU_NX_GPU_PASS: every pass of this submit executed
+        SDL_GPUDevice* d = cb->device;
+        for (const auto& pr : cb->pass_recs) {
+            auto* r = reinterpret_cast<volatile uint64_t*>(d->pass_mem.cpu() + size_t(pr.slot) * 32);
+            const uint64_t b = r[1], e = r[3];
+            d->pass_agg.add(pr.key, b ? dkTimestampToNs(b) : 0, e ? dkTimestampToNs(e) : 0, pr.draws);
+            r[1] = 0;
+            r[3] = 0;
+        }
+        cb->pass_recs.clear();
     }
     dkCmdBufClear(cb->cmd);
     cb->device->idle_cmdbufs.push_back(cb);
@@ -737,6 +761,14 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
             std::memset(d->busy_mem.cpu(), 0, d->busy_mem.size);
             d->busy_slots = 1024;
             nwii::nx::log("nxsync: GPU busy timestamps on (NWIIU_NX_GPU_BUSY, %u slots)", d->busy_slots);
+        }
+    }
+    if (nwii::nx::gpupass::enabled_from_env(std::getenv("NWIIU_NX_GPU_PASS"))) {
+        d->pass_mem = d->host.allocate(d->dev, 4096u * 32u, 32);
+        if (d->pass_mem && d->pass_mem.cpu()) {
+            std::memset(d->pass_mem.cpu(), 0, d->pass_mem.size);
+            d->pass_slots = 4096;
+            nwii::nx::log("nxgpu: per-pass GPU timestamps on (NWIIU_NX_GPU_PASS, %u slots)", d->pass_slots);
         }
     }
     nwii::nx::log("nxspeed2: async submit depth=%u (NWIIU_NX_ASYNC_SUBMIT, 0 = wait idle per submit)", d->ring.depth());
@@ -1353,6 +1385,8 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
         for (auto& u : s) u = {};
     cb->transfers.clear();
     cb->draws = 0;
+    cb->pass_recs.clear();
+    cb->cur_pass = -1;
     ++d->open_cmdbufs;
     cmd_add_mem(cb, cb->cmd, kCmdChunk);
     if (d->busy_slots != 0) {  // nxsync NWIIU_NX_GPU_BUSY: top-of-pipe timestamp at the start of the buffer
@@ -1479,6 +1513,28 @@ void SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer*, const char*) {}
 void SDL_PopGPUDebugGroup(SDL_GPUCommandBuffer*) {}
 
 // ---------------------------------------------------------------- render pass
+// nxgpu NWIIU_NX_GPU_PASS: open a timestamped pass record (begin end-of-pipe report). Caller holds the shim lock.
+static void pass_begin_ts(SDL_GPUCommandBuffer* cb, const nwii::nx::gpupass::Key& key) {
+    SDL_GPUDevice* d = cb->device;
+    cb->cur_pass = -1;
+    if (d->pass_slots == 0) return;
+    const uint32_t slot = d->pass_next++ % d->pass_slots;
+    SDL_GPUCommandBuffer::PassRec pr;
+    pr.slot = slot;
+    pr.draws0 = cb->draws;
+    pr.key = key;
+    cb->pass_recs.push_back(pr);
+    cb->cur_pass = int(cb->pass_recs.size()) - 1;
+    dkCmdBufReportCounter(cb->cmd, DkCounter_Timestamp, d->pass_mem.gpu() + uint64_t(slot) * 32);
+}
+static void pass_end_ts(SDL_GPUCommandBuffer* cb) {
+    if (cb->cur_pass < 0) return;
+    auto& pr = cb->pass_recs[size_t(cb->cur_pass)];
+    pr.draws = cb->draws - pr.draws0;
+    dkCmdBufReportCounter(cb->cmd, DkCounter_Timestamp, cb->device->pass_mem.gpu() + uint64_t(pr.slot) * 32 + 16);
+    cb->cur_pass = -1;
+}
+
 SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GPUColorTargetInfo* colors,
                                           Uint32 num_colors, const SDL_GPUDepthStencilTargetInfo* depth) {
     NX_LOCK;
@@ -1533,6 +1589,16 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GP
             dkCmdBufClearDepthStencil(cb->cmd, cd, depth->clear_depth, cs ? 0xFF : 0, depth->clear_stencil);
         }
     }
+    if (cb->device->pass_slots != 0) {
+        nwii::nx::gpupass::Key k;
+        k.w = w;
+        k.h = h;
+        k.ncolors = uint8_t(num_colors);
+        k.depth = depth && depth->texture;
+        k.fmt = num_colors != 0 ? int32_t(colors[0].texture->info.format)
+                                : (k.depth ? int32_t(depth->texture->info.format) : 0);
+        pass_begin_ts(cb, k);
+    }
     cb->in_pass = true;
     cb->pipeline = nullptr;
     cb->shadow.reset();  // nxdraw: nothing bound before this pass is assumed
@@ -1547,6 +1613,7 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GP
 
 void SDL_EndGPURenderPass(SDL_GPURenderPass* pass) {
     NX_LOCK;
+    pass_end_ts(cb_of(pass));
     cb_of(pass)->in_pass = false;
 }
 
@@ -1555,6 +1622,8 @@ void SDL_BindGPUGraphicsPipeline(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipelin
     DrawLock nx_lock_(cb);
     if (cb->pipeline == p) { nwii::nx::dkcount::pipeline_skip(); return; }  // shadow: same pipeline in this pass, all its state is already bound
     cb->pipeline = p;
+    if (cb->cur_pass >= 0 && p->fs && cb->pass_recs[size_t(cb->cur_pass)].key.fs == 0)  // nxgpu: first fragment shader labels the pass
+        cb->pass_recs[size_t(cb->cur_pass)].key.fs = p->fs->key;
     const DkShader* shaders[2] = {&p->vs->shader, &p->fs->shader};
     dkCmdBufBindShaders(cb->cmd, DkStageFlag_GraphicsMask, shaders, 2);
     dkCmdBufBindRasterizerState(cb->cmd, &p->raster);
@@ -1703,6 +1772,11 @@ SDL_GPUComputePass* SDL_BeginGPUComputePass(SDL_GPUCommandBuffer* cb, const SDL_
     for (uint32_t slot = 0; slot < 4; ++slot)
         if (cb->ubo[2][slot].set)
             dkCmdBufBindUniformBuffer(cb->cmd, DkStage_Compute, slot, cb->ubo[2][slot].addr, cb->ubo[2][slot].size);
+    if (cb->device->pass_slots != 0) {
+        nwii::nx::gpupass::Key k;
+        k.compute = true;
+        pass_begin_ts(cb, k);
+    }
     cb->in_compute = true;
     ++cb->device->stats.compute_passes;
     return reinterpret_cast<SDL_GPUComputePass*>(cb);
@@ -1728,6 +1802,7 @@ void SDL_DispatchGPUCompute(SDL_GPUComputePass* pass, Uint32 x, Uint32 y, Uint32
 }
 void SDL_EndGPUComputePass(SDL_GPUComputePass* pass) {
     NX_LOCK;
+    pass_end_ts(cb_of(pass));
     cb_of(pass)->in_compute = false;
     full_barrier(cb_of(pass));  // the next copy pass reads the storage writes
 }
@@ -1857,3 +1932,14 @@ void nx_gpu_native(void* device, void** dk_device, void** dk_queue) {
 const void* nx_gpu_texture_image(void* texture) { return &static_cast<SDL_GPUTexture*>(texture)->image; }
 void nx_gpu_lock() { g_mutex.lock(); }
 void nx_gpu_unlock() { g_mutex.unlock(); }
+
+// nxgpu NWIIU_NX_GPU_PASS=1: "pass_ms_f=.. | 1: <label> | .." for the passes retired since the last call, then reset.
+// Returns false when the word is off or no pass retired. Any thread.
+bool nx_sdl_gpu_pass_report(double frames, unsigned top_n, char* out, size_t cap) {
+    NX_LOCK;
+    if (!g_device || g_device->pass_slots == 0 || g_device->pass_agg.passes() == 0) return false;
+    const std::string r = nwii::nx::gpupass::report(g_device->pass_agg, frames, top_n);
+    std::snprintf(out, cap, "%s", r.c_str());
+    g_device->pass_agg.reset();
+    return true;
+}

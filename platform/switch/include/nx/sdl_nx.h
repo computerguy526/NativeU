@@ -3,6 +3,7 @@
 // everything else (window, events, audio, gamepad, properties) -> nx_sdl_core.cpp.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -35,6 +36,8 @@ struct NxGpuStats {
 };
 
 NxGpuStats nx_sdl_gpu_stats();
+// nxgpu NWIIU_NX_GPU_PASS=1: per-pass GPU cost report text for the passes since the last call (resets); false = off / none.
+bool nx_sdl_gpu_pass_report(double frames, unsigned top_n, char* out, size_t cap);
 
 // nxmembudget: memory the shim holds outside the texture/buffer objects the renderer asked for (host pool):
 // command buffers (open + idle) with their command memory and uniform ring chunks, transfer buffers and the
