@@ -6,6 +6,7 @@
 // guest: a stateful aux effect and a final-mix callback that edits the buffer.
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
+#include "runtime/state_archive.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -520,6 +521,30 @@ void reinit() {
     test::require(thread.cafe->ax_offload_stats().verify_failures == 0, "re-init: plane knowledge survives");
 }
 
+// revB: the savestate schema walk (every run boundary when states are on) must not drain the mixer pipeline; a
+// save does, once. The walk changes no output either.
+void schema_walk_no_sync() {
+    const auto samples = make_samples(7);
+    const Script script = make_script(7, 24, false);
+    constexpr uint32_t delay = 2;
+    World plain(axoff::Mode::thread, delay, samples), walked(axoff::Mode::thread, delay, samples);
+    const Setup setup{{}, {false, false}, false, 0};
+    for (uint32_t n = 0; n < 24; ++n) {
+        for (World* w : {&plain, &walked}) {
+            for (const Op& op : script.frames[n]) w->apply(op);
+            w->frame(setup.aux, setup.final_cb);
+        }
+        nwii::runtime::state::Archive schema(nwii::runtime::state::Archive::SchemaTag{});
+        walked.cafe->state_io(schema);
+        test::require(walked.pcm[n] == plain.pcm[n] && walked.digest[n] == plain.digest[n],
+                      "schema walk: output unchanged");
+    }
+    test::require(walked.cafe->ax_offload_stats().syncs == 0, "schema walk: no pipeline drain");
+    nwii::runtime::state::Archive save;
+    walked.cafe->state_io(save);
+    test::require(walked.cafe->ax_offload_stats().syncs == 1, "a save drains the pipeline once");
+}
+
 // The verify word catches a guest that writes a plane the host believes is zero.
 void verify_detects() {
     const auto samples = make_samples(9);
@@ -645,6 +670,7 @@ int main(int argc, char** argv) {
     }
     fuzz();
     reinit();
+    schema_walk_no_sync();
     verify_detects();
     fault();
     std::printf("ax_offload_test OK\n");

@@ -718,6 +718,14 @@ void test_round_trip_equivalence_and_derived_caches() {
     Machine b(image_b);
     test::require(savestate::schema_key(a) == savestate::schema_key(b),
                   "the schema key is the same for a running and a freshly booted machine");
+    // revB: identity() runs at every run boundary; the schema walk behind its key runs once per process.
+    (void)savestate::identity(a);
+    const uint64_t walks = savestate::schema_walks_for_tests();
+    for (int i = 0; i < 5; ++i)
+        test::require(savestate::identity(i % 2 ? a : b).schema == savestate::schema_key(a),
+                      "identity() carries this build's schema key");
+    test::require(savestate::schema_walks_for_tests() - walks == 5,
+                  "identity() reuses the schema key (only the 5 direct schema_key() calls walk)");
     const auto payload = savestate::capture(a);
     test::require(savestate::capture(a) == payload, "capture is repeatable (the schema walk had no side effect)");
     const uint64_t epoch = savestate::restore_epoch();

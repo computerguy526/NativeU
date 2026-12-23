@@ -368,7 +368,9 @@ void CafeCoreinit::state_io(state::Archive& ar) {
 // ---- Cafe runtime (AX, VPAD edges, proc_ui, padscore, act, GX2) -----------
 
 void CafeRuntime::state_io(state::Archive& ar) {
-    ax_offload_sync();  // fable-L2: the worker's ADPCM history back into ax_voices_ before it is saved / replaced
+    // fable-L2: the worker's ADPCM history back into ax_voices_ before it is saved / replaced. Not in the schema
+    // walk (revB): that runs at every run boundary (identity()) and must not drain the mixer pipeline.
+    if (!ar.schema()) ax_offload_sync();
     ar.fields(final_mix_callbacks_, device_upsample_stages_, aux_callbacks_, aux_return_volume_,
               aux_processed_, audio_generation_, app_frame_callbacks_, frame_callback_,
               exceed_callback_, drcvs_mode_, audio_protect_depth_, audio_sample_phase_,
@@ -625,8 +627,15 @@ bool schema_reads(std::string_view writer, std::string_view mine) {
 
 void set_schema_for_tests(std::string schema) { g_schema_override = std::move(schema); }
 
+namespace {
+std::atomic<uint64_t> g_schema_walks{0};
+}  // namespace
+
+uint64_t schema_walks_for_tests() { return g_schema_walks.load(std::memory_order_relaxed); }
+
 std::string schema_key(Machine& machine) {
     if (!g_schema_override.empty()) return g_schema_override == "-" ? "" : g_schema_override;
+    g_schema_walks.fetch_add(1, std::memory_order_relaxed);
     state::Archive ar(state::Archive::SchemaTag{});
     ar.section("nwustate");
     machine.state_io(ar);
@@ -678,12 +687,22 @@ std::string g_layout_override;
 }
 void set_layout_for_tests(std::string layout) { g_layout_override = std::move(layout); }
 
+namespace {
+// revB: the schema key is type level (the same for every machine of one build, savestate_test), but its walk runs
+// every state_io of the machine. identity() is called at every run boundary (at_run_boundary), so walk once.
+std::string cached_schema_key(Machine& machine) {
+    if (!g_schema_override.empty()) return schema_key(machine);
+    static const std::string key = schema_key(machine);
+    return key;
+}
+}  // namespace
+
 Identity identity(Machine& machine) {
     static std::string cached;
     if (!g_layout_override.empty())
-        return {build_id(), g_layout_override == "-" ? "" : g_layout_override, schema_key(machine)};
+        return {build_id(), g_layout_override == "-" ? "" : g_layout_override, cached_schema_key(machine)};
     if (cached.empty()) cached = machine.guest_layout();
-    return {build_id(), cached, schema_key(machine)};
+    return {build_id(), cached, cached_schema_key(machine)};
 }
 
 std::vector<uint8_t> capture(Machine& machine) {

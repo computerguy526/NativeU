@@ -97,6 +97,8 @@ std::string schema_text(Machine& machine);
 // `writer` as it is. `writer` empty = a v2 state (no key).
 bool schema_reads(std::string_view writer, std::string_view mine);
 void set_schema_for_tests(std::string schema);
+// Real schema walks so far (identity() walks once per process; tests).
+uint64_t schema_walks_for_tests();
 
 // Identity of the running executable: Mach-O LC_UUID on Apple, else
 // "<size>-<mtime>" of /proc/self/exe. Overridable for tests.
