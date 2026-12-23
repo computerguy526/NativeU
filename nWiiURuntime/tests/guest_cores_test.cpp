@@ -692,24 +692,56 @@ void test_thread_core_parse() {
 }
 
 // The default core-2 thread is moved to Cafe core 0 by NWIIU_THREAD_CORE (set in main): its code must run there.
+// nximport: the same word also holds name=nxi::TestThread:2; the core-0 default thread gets that name (OSThread
+// +0x5C0) here only, so it must run on Cafe core 2.
 void test_thread_core_override() {
     Rig rig;
     std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
     std::array<std::array<uint32_t, 32>, 3> regs{};
+    progs[0].bl(kMarkCore);
     progs[0].b(kDone);
     progs[1].b(kDone);
     progs[2].bl(kMarkCore);
     progs[2].b(kDone);
     rig.create(progs);
-    std::atomic<uint32_t> seen{99};
+    constexpr uint32_t kName = kData + 0xFF00;
+    const char* name = "nxi::TestThread";
+    for (uint32_t i = 0; i <= std::strlen(name); ++i) rig.image.memory.write8(kName + i, static_cast<uint8_t>(name[i]), 0);
+    rig.image.memory.write32(abi::kDefaultThreadCore0 + abi::kOsThreadNameOffset, kName, 0);
+    std::atomic<uint32_t> seen{99}, seen_named{99};
     rig.machine->executor().register_hle(kMarkCore, [&](CPUContext&, GuestMemory&) {
-        seen = rig.machine->current_core_id();
+        (rig.machine->current_thread_address() == abi::kDefaultThreadCore0 ? seen_named : seen) =
+            rig.machine->current_core_id();
         return HleAction::return_to_lr;
     });
     rig.start(progs, regs);
     rig.run("thread core");
-    std::printf("thread core: core-2 thread ran on Cafe core %u\n", seen.load());
+    std::printf("thread core: core-2 thread ran on Cafe core %u, named core-0 thread on %u\n", seen.load(),
+                seen_named.load());
     test::require(seen.load() == 0, "thread core: the overridden thread runs on its new Cafe core");
+    test::require(seen_named.load() == 2, "thread core: the thread matched by name runs on its new Cafe core");
+}
+
+// nximport: name / entry rules, the merge with NWIIU_NX_WORKER_CORE.
+void test_thread_core_rules() {
+    const auto r = gc::parse_thread_core_rules(
+        "14753FA8:0,name=nw::snd::SoundThread:2,entry=02C30E84:1,bad,name=:1,entry=zz:1,name=x:3,0:1,name=a,b:1");
+    test::require(r.size() == 4, "rules: 3 valid + 'b:1' (the comma splits name=a,b) = " + std::to_string(r.size()));
+    test::require(r[0].kind == gc::ThreadCoreRule::address && r[0].value == 0x14753FA8u && r[0].core == 0, "rule 0");
+    test::require(r[1].kind == gc::ThreadCoreRule::name && r[1].text == "nw::snd::SoundThread" && r[1].core == 2,
+                  "rule 1: last ':' separates the core");
+    test::require(r[2].kind == gc::ThreadCoreRule::entry && r[2].value == 0x02C30E84u && r[2].core == 1, "rule 2");
+    test::require(gc::match_thread_core(r, 0x14753FA8u, 0, nullptr) == 0, "match address");
+    test::require(gc::match_thread_core(r, 0x102FFBC0u, 0x02CB0000u, "nw::snd::SoundThread") == 2, "match name");
+    test::require(gc::match_thread_core(r, 0x102FFBC0u, 0x02CB0000u, "nw::snd::SoundThreadX") == -1, "name exact");
+    test::require(gc::match_thread_core(r, 0x1u, 0x02C30E84u, "") == 1, "match entry");
+    test::require(gc::match_thread_core(r, 0x1u, 0x2u, nullptr) == -1, "no match");
+    test::require(gc::parse_thread_core_rules(nullptr).empty() && gc::parse_thread_core_rules("").empty(), "off");
+    test::require(gc::merge_thread_core(nullptr, "14753FA8:0") == "14753FA8:0", "merge: empty");
+    test::require(gc::merge_thread_core("name=nw::snd::SoundThread:2", "14753FA8:0") ==
+                      "name=nw::snd::SoundThread:2,14753FA8:0",
+                  "merge: appended");
+    test::require(gc::merge_thread_core("14753FA8:1", "14753FA8:0") == "14753FA8:1", "merge: existing wins");
 }
 
 // nxbootmc: a priority-15 yield loop on Cafe core 1 (the core-0 default thread moved there) waits for a flag that only
@@ -781,8 +813,8 @@ int main(int argc, char** argv) {
     unsetenv("NWIIU_SO_AUDIT");
     unsetenv("NWIIU_GUEST_CORES_FAST");
     unsetenv("NWIIU_INTEGER_REGIONS");
-    char tc[32];
-    std::snprintf(tc, sizeof tc, "%08X:0", abi::kDefaultThreadCore2);
+    char tc[64];
+    std::snprintf(tc, sizeof tc, "%08X:0,name=nxi::TestThread:2", abi::kDefaultThreadCore2);
     setenv("NWIIU_THREAD_CORE", tc, 1);
     test_parse();
     test_fast_path_policy();
@@ -791,6 +823,7 @@ int main(int argc, char** argv) {
     test_gate_cost();
     test_host_notify();
     test_thread_core_parse();
+    test_thread_core_rules();
     test_core_map();
     test_reservation_stress();
     test_mutex_counter();
