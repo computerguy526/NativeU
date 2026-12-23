@@ -13,6 +13,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/cafe_swkbd.h"
 #include "runtime/machine.h"
+#include "runtime/patch_bypass.h"
 #include "runtime/cafe_thread_join.h"
 
 #include <algorithm>
@@ -2917,6 +2918,80 @@ void CafeCoreinit::yield_park_wake(uint32_t mutex_address) {
     }
 }
 
+// nxtaskwait: wake workers a TaskWait row parked on this key (runtime/task_wait.h).
+void CafeCoreinit::task_wait_wake(uint32_t key, bool unlock) {
+    if (task_wait_.parked_count() == 0 || machine_ == nullptr) return;
+    for (const uint32_t thread : task_wait_.wake(key)) {
+        if (unlock) ++task_wait_.stats().unlock_wakes;
+        if (machine_->is_waiting_on(thread, taskwait::kWaitObject)) machine_->wake_thread(thread);
+    }
+}
+
+void CafeCoreinit::task_wait_release_all() {
+    if (machine_ == nullptr) return;
+    (void)task_wait_.wake_all();
+    // Every thread on the wait object, registered or not (a restored save
+    // state brings parked threads back without the host-side registry).
+    machine_->wake_waiters(taskwait::kWaitObject);
+}
+
+namespace {
+void task_wait_log(const taskwait::Registry::Stats& s, const char* why) {
+    std::fprintf(stderr,
+                 "TASK-WAIT %s parks=%llu wakes=%llu unlock_wakes=%llu signals=%llu busy=%llu rechecks=%llu releases=%llu "
+                 "timeouts=%llu late=%llu\n",
+                 why, static_cast<unsigned long long>(s.parks), static_cast<unsigned long long>(s.wakes),
+                 static_cast<unsigned long long>(s.unlock_wakes), static_cast<unsigned long long>(s.signals),
+                 static_cast<unsigned long long>(s.busy), static_cast<unsigned long long>(s.rechecks),
+                 static_cast<unsigned long long>(s.releases), static_cast<unsigned long long>(s.timeouts),
+                 static_cast<unsigned long long>(s.late));
+}
+}  // namespace
+
+HleAction CafeCoreinit::task_wait_park(CPUContext& cpu, const TaskRow& row) {
+    if (machine_ == nullptr) fault("TaskWait requires Cafe scheduler", cpu.pc, 4, cpu.pc);
+    const uint32_t current = machine_->current_thread_address();
+    auto& stats = task_wait_.stats();
+    // Still registered = nobody woke it: a timed park ran out.
+    const bool timed_out = task_wait_.parked(current);
+    task_wait_.forget(current);
+    ++stats.rechecks;
+    if (timed_out) ++stats.timeouts;
+    const auto key = taskwait::eval(row.wait.key, cpu, memory_);
+    if (!key || taskwait::check(row.wait, cpu, memory_) != taskwait::State::idle) {
+        // Work arrived (or the expressions fault): back to the hooked block,
+        // whose thunk sees the same words and runs the guest code.
+        ++stats.busy;
+        if (timed_out) {
+            // Work that no unlock / signal announced: a producer this row does
+            // not know about (the timeout caught it). Visible in the log.
+            if (++stats.late <= 8 || (stats.late & (stats.late - 1)) == 0) task_wait_log(stats, "LATE");
+        }
+        cpu.pc = row.hook;
+        return HleAction::reschedule;
+    }
+    task_wait_.park(current, *key);
+    if (row.wait.timeout_us != 0) {
+        machine_->sleep_current_on(taskwait::kWaitObject,
+                                   row.wait.timeout_us * (abi::kBusClockSpeed / 4) / 1'000'000ull);
+    } else {
+        machine_->block_current(taskwait::kWaitObject);
+    }
+    if ((stats.parks & (stats.parks - 1)) == 0 || (stats.parks & 0xFFFFu) == 0) task_wait_log(stats, "park");
+    return HleAction::reschedule;  // pc stays on the trampoline: the check re-runs after a wake
+}
+
+HleAction CafeCoreinit::task_signal(CPUContext& cpu, const TaskRow& row) {
+    if (const auto key = taskwait::eval(row.sig.key, cpu, memory_)) {
+        ++task_wait_.stats().signals;
+        task_wait_wake(*key, false);
+        task_wait_log(task_wait_.stats(), "signal");
+    }
+    request_patch_bypass(cpu, row.hook);  // now run the guest block
+    cpu.pc = row.hook;
+    return HleAction::reschedule;
+}
+
 HleAction CafeCoreinit::unlock_mutex(uint32_t address, CPUContext& cpu) {
     auto& state = mutex(address, cpu.pc);
     if (machine_ == nullptr ||
@@ -5398,6 +5473,7 @@ runtime.register_handler(
             const uint32_t address = cpu.gpr[3];
             const auto action = unlock_mutex(address, cpu);
             yield_park_wake(address);
+            task_wait_wake(address, true);
             return action;
         });
 runtime.register_handler(
@@ -5406,6 +5482,7 @@ runtime.register_handler(
         const uint32_t address = cpu.gpr[3];
         const auto action = unlock_fast_mutex(address, cpu);
         yield_park_wake(address);
+        task_wait_wake(address, true);
         return action;
     });
     runtime.register_handler(

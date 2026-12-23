@@ -4,6 +4,7 @@
 #include "runtime/env_cache.h"
 #include "runtime/leaf_hooks.h"
 #include "runtime/bpe_hook.h"
+#include "runtime/task_wait.h"
 #include "runtime/lz.h"
 #include "runtime/patch_bypass.h"
 
@@ -142,6 +143,8 @@ struct HookState {
     int leaf_mode = 0;
     std::map<uint32_t, leaf::Params> leaf_params;
     std::map<uint32_t, bpe::Params> bpe_params;  // BpeLoop rows (NWIIU_HLE_BPE)
+    // TaskWait / TaskSignal rows (NWIIU_REWRITES, runtime/task_wait.h): hook address -> row.
+    std::map<uint32_t, TaskRow> task_rows;
     std::map<uint32_t, uint32_t> leaf_exit_of;
     std::map<uint64_t, LeafPending> leaf_pending;
     std::set<uint64_t> leaf_active;
@@ -846,13 +849,40 @@ void bpe_loop(CPUContext& cpu, GuestMemory& memory) {
     request_patch_bypass(cpu, hook);  // the guest head block runs once, then loops back here
 }
 
+// ---- TaskWait / TaskSignal (NWIIU_REWRITES, runtime/task_wait.h) -----------
+// TaskWait: on the worker's idle path; while the row's idle words read 0 the
+// worker goes to the row's trampoline HLE (park under the gate), otherwise the
+// guest block runs unchanged. TaskSignal: always goes to its trampoline (wake
+// the row's key), which hands the block back to the guest code afterwards.
+std::atomic<uint64_t> g_task_wait_busy{};
+
+void task_wait_hook(CPUContext& cpu, GuestMemory& memory) {
+    const uint32_t hook = cpu.pc;
+    const TaskRow* row = nullptr;
+    {
+        // Rows are written at registration only (before the guest runs) and
+        // std::map nodes never move, so the row outlives the lock.
+        const auto state = hook_state_for(memory);
+        std::lock_guard lock(state->mutex);
+        const auto found = state->task_rows.find(hook);
+        if (found == state->task_rows.end()) throw std::runtime_error("TaskWait: no parameters for hook address");
+        row = &found->second;
+    }
+    if (!row->signal && taskwait::check(row->wait, cpu, memory) != taskwait::State::idle) {
+        g_task_wait_busy.fetch_add(1, std::memory_order_relaxed);
+        request_patch_bypass(cpu, hook);  // work queued: the guest code runs
+        return;
+    }
+    cpu.pc = row->trampoline;
+}
+
 struct NamedHook {
     std::string_view name;
     NativeThunk thunk;
 };
 
 // Sorted by name so native_hook_names() can hand out a view of it directly.
-constexpr std::array<NamedHook, 8> kNativeHooks{{
+constexpr std::array<NamedHook, 10> kNativeHooks{{
     {"BpeLoop", &bpe_loop},
     {"CheatReg", &cheat_reg},
     {"ExpHeapAddrLoop", &leaf_hook},
@@ -860,6 +890,8 @@ constexpr std::array<NamedHook, 8> kNativeHooks{{
     {"Lz11Loop", &lz11_loop},
     {"ResDicFind", &leaf_hook},
     {"StrlenLoop", &leaf_hook},
+    {"TaskSignal", &task_wait_hook},
+    {"TaskWait", &task_wait_hook},
     {"Yaz0Decode", &yaz0_decode},
 }};
 } // namespace
@@ -908,6 +940,14 @@ NativeHookSession::~NativeHookSession() {
     // joins all native workers while guest memory is still alive.
     impl_->state->jobs.clear();
     impl_->state->pending.clear();
+}
+
+std::vector<TaskRow> NativeHookSession::task_rows() const {
+    std::lock_guard lock(impl_->state->mutex);
+    std::vector<TaskRow> out;
+    for (const auto& [hook, row] : impl_->state->task_rows) out.push_back(row);
+    std::sort(out.begin(), out.end(), [](const TaskRow& a, const TaskRow& b) { return a.trampoline < b.trampoline; });
+    return out;
 }
 
 size_t NativeHookSession::pending_jobs() const {
@@ -985,6 +1025,46 @@ std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
         std::fprintf(stderr, "BPE-HLE on at=%08X spec=%.*s\n", address, static_cast<int>(spec.size()), spec.data());
         return patches;
     }
+    if (thunk == &task_wait_hook) {
+        TaskRow row;
+        row.hook = address;
+        row.signal = taskwait::is_signal_hook(spec);
+        std::string rewrite;
+        bool has_expect = false;
+        uint32_t expect = 0;
+        if (row.signal) {
+            row.sig = taskwait::parse_signal(spec);  // validate even when off
+            rewrite = row.sig.rewrite, has_expect = row.sig.has_expect, expect = row.sig.expect;
+        } else {
+            row.wait = taskwait::parse_wait(spec);
+            rewrite = row.wait.rewrite, has_expect = row.wait.has_expect, expect = row.wait.expect;
+        }
+        if (!taskwait::enabled(rewrite)) return patches;
+        if (has_expect) {
+            uint32_t word = 0;
+            bool readable = true;
+            try {
+                word = impl_->memory.read32(address, address);
+            } catch (const GuestFault&) {
+                readable = false;
+            }
+            if (!readable || word != expect) {
+                std::fprintf(stderr, "TASK-WAIT %s NOT installed at=%08X: instruction %08X, expected %08X (other game version?)\n",
+                             rewrite.c_str(), address, word, expect);
+                return patches;
+            }
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->task_rows.size() >= taskwait::kMaxRows) throw std::runtime_error("too many TaskWait/TaskSignal rows");
+            row.trampoline = taskwait::kTrampolineBase + 4 * static_cast<uint32_t>(state->task_rows.size());
+            state->task_rows[address] = row;
+        }
+        patches.emplace_back(address, thunk);
+        std::fprintf(stderr, "TASK-WAIT %s on at=%08X trampoline=%08X spec=%.*s\n", rewrite.c_str(), address,
+                     row.trampoline, static_cast<int>(spec.size()), spec.data());
+        return patches;
+    }
     if (thunk == &leaf_hook) {
         const leaf::Params p = leaf::parse(spec);  // validate even when off
         const int mode = leaf::mode();
@@ -1031,6 +1111,11 @@ std::vector<uint32_t> native_hook_addresses(uint32_t address,
     }
     if (thunk == &bpe_loop) {
         (void)bpe::parse(spec);  // gate-independent
+        return {address};
+    }
+    if (thunk == &task_wait_hook) {
+        if (taskwait::is_signal_hook(spec)) (void)taskwait::parse_signal(spec);  // gate-independent
+        else (void)taskwait::parse_wait(spec);
         return {address};
     }
     if (thunk == &leaf_hook) {
