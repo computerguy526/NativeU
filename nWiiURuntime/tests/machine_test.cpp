@@ -846,7 +846,10 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
 void test_aux_audio_frame_pipeline() {
     std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 20> reference;
     std::array<std::vector<uint8_t>, 20> reference_guest;
-    for (bool bulk : {false, true}) {
+    // variant 2 (fable-L2): the lean offloaded mix (NWIIU_NX_AUDIO_OFFLOAD=lean) through the same scheduler path
+    // must meet every expectation of the stock mix and reproduce its PCM and guest buffers.
+    for (int variant = 0; variant < 3; ++variant) {
+    const bool bulk = variant >= 1;
     for (uint32_t scenario = 0; scenario < 20; ++scenario) {
         const uint32_t expected_frames = scenario == 18 ? 38 : scenario == 15 ? 22 :
                                          scenario == 16 || scenario == 19 ? 5 : 11;
@@ -893,6 +896,7 @@ void test_aux_audio_frame_pipeline() {
         auto& cafe = machine.cafe_runtime();
         cafe.set_audio_bulk(bulk);
         cafe.set_audio_profile(bulk);
+        if (variant == 2) cafe.set_ax_offload(nwii::runtime::axoff::Mode::lean, 0, true);
         CPUContext cpu;
         cpu.lr = loop;
         const auto call = [&](uint32_t address,
@@ -1015,7 +1019,133 @@ void test_aux_audio_frame_pipeline() {
             "bulk audio preserves every final/auxiliary buffer and callback metadata byte");
         test::require(frames == (reset ? 0u : expected_frames),
             "each queued frame is captured exactly once and reset cancels old output");
+        if (variant == 2) test::require(cafe.ax_offload_stats().verify_failures == 0 &&
+                                        cafe.ax_offload_stats().frames == (reset ? 0u : expected_frames),
+            "lean offload ran and every skipped plane was zero in guest memory");
     }
+    }
+}
+
+// fable-L2 NWIIU_NX_AUDIO_OFFLOAD=1: through the real scheduler, the guest's AX callbacks run in the stock order
+// (frame, app frame, aux, final mix - per AX frame), see the same voice state, and get the samples of the frame
+// `delay` AX frames earlier.
+void test_ax_offload_thread_keeps_callback_order() {
+    struct Event {
+        char kind;
+        int32_t value;
+        bool operator==(const Event&) const = default;
+    };
+    constexpr uint32_t kFrames = 12, kDelay = 2;
+    std::array<std::vector<Event>, 2> events;
+    std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 2> pcm;
+    for (int threaded = 0; threaded < 2; ++threaded) {
+        auto image = make_image();
+        constexpr uint32_t loop = 0x02000800;
+        constexpr uint32_t aux_callback = kCallback, final_callback = kCallback + 0x40,
+                           frame_callback = kCallback + 0x80, app_callback = kCallback + 0xC0;
+        constexpr uint32_t api = 0xC0003000;
+        constexpr uint32_t data = kCallbackMarker, offsets = data + 0x100, mix = data + 0x120, samples = data + 0x1000;
+        map_words(image, loop, {0x48000000, 0, 0, 0, 0, 0, 0, 0});
+        for (const uint32_t callback : {aux_callback, final_callback, frame_callback, app_callback})
+            map_words(image, callback, {0x4E800020, 0, 0, 0, 0, 0, 0, 0});
+        image.memory.map(data, 0x8000, {true, true, false});
+        image.memory.map(0x4FFE0000, 0x10000, {true, true, false});
+        const std::array<const char*, 8> functions{
+            "AXAcquireVoiceEx", "AXSetVoiceOffsets", "AXSetVoiceDeviceMix", "AXSetVoiceState",
+            "AXRegisterAuxCallback", "AXSetAuxReturnVolume", "AXRegisterFrameCallback",
+            "AXRegisterAppFrameCallback"};
+        for (uint32_t i = 0; i < functions.size(); ++i)
+            image.imports.emplace(api + i * 4, nwii::runtime::ImportTarget{"sndcore2", functions[i]});
+        image.imports.emplace(kAudioRegister, nwii::runtime::ImportTarget{
+            "sndcore2", "AXRegisterDeviceFinalMixCallback"});
+        image.imports.emplace(aux_callback, nwii::runtime::ImportTarget{"test", "Aux"});
+        image.imports.emplace(final_callback, nwii::runtime::ImportTarget{"test", "Final"});
+        image.imports.emplace(frame_callback, nwii::runtime::ImportTarget{"test", "Frame"});
+        image.imports.emplace(app_callback, nwii::runtime::ImportTarget{"test", "App"});
+        Machine machine(image);
+        auto& cafe = machine.cafe_runtime();
+        cafe.set_audio_bulk(true);
+        if (threaded) cafe.set_ax_offload(nwii::runtime::axoff::Mode::thread, kDelay, true);
+        CPUContext cpu;
+        cpu.lr = loop;
+        const auto call = [&](uint32_t address, std::initializer_list<uint32_t> args) {
+            std::fill(cpu.gpr.begin() + 3, cpu.gpr.end(), 0);
+            std::copy(args.begin(), args.end(), cpu.gpr.begin() + 3);
+            cpu.pc = address;
+            machine.executor().run(cpu, cpu.instruction_count + 1);
+            return cpu.gpr[3];
+        };
+        auto& log = events[threaded];
+        uint32_t voice = 0;
+        machine.executor().register_hle(frame_callback, [&](CPUContext&, GuestMemory& memory) {
+            log.push_back({'F', static_cast<int32_t>(memory.read32(voice + 0x40, 0))});
+            return HleAction::return_to_lr;
+        });
+        machine.executor().register_hle(app_callback, [&](CPUContext&, GuestMemory& memory) {
+            log.push_back({'P', static_cast<int32_t>(memory.read32(voice + 0x40, 0))});
+            return HleAction::return_to_lr;
+        });
+        machine.executor().register_hle(aux_callback, [&](CPUContext& callback, GuestMemory& memory) {
+            const uint32_t channel = memory.read32(callback.gpr[3], 0);
+            log.push_back({'A', static_cast<int32_t>(memory.read32(channel, 0))});
+            for (uint32_t i = 0; i < 144; ++i)
+                memory.write32(channel + i * 4, memory.read32(channel + i * 4, 0) * 2, 0);
+            return HleAction::return_to_lr;
+        });
+        machine.executor().register_hle(final_callback, [&](CPUContext& callback, GuestMemory& memory) {
+            log.push_back({'M', static_cast<int32_t>(memory.read32(callback.gpr[3] + 0x100, 0))});
+            return HleAction::return_to_lr;
+        });
+        for (uint32_t i = 0; i < 144 * 40; ++i)
+            image.memory.write16(samples + i * 2, static_cast<uint16_t>((i / 144 + 1) * 100), 0);
+        image.memory.write16(offsets, 0x0A, 0);
+        image.memory.write32(offsets + 8, 144 * 40 - 1, 0);
+        image.memory.write32(offsets + 0x10, samples, 0);
+        image.memory.write16(mix, 0x8000, 0);       // main
+        image.memory.write16(mix + 12, 0x8000, 0);  // Aux C
+        voice = call(api, {31, 0, 0});
+        call(api + 4, {voice, offsets});
+        call(api + 8, {voice, 0, 0, mix});
+        call(api + 12, {voice, 1});
+        call(api + 16, {0, 0, 2, aux_callback, 0});
+        call(api + 20, {0, 0, 2, 0x8000});
+        call(api + 24, {frame_callback});
+        call(api + 28, {app_callback});
+        call(kAudioRegister, {0, final_callback});
+        machine.clear_active_callback();
+        auto& main = machine.main_context();
+        main.pc = loop;
+        main.gpr[1] = 0x4FFF0000;
+        cafe.service_audio_frames(kFrames);
+        const auto stop = machine.run(4000, 1);
+        test::require(stop.category == StopCategory::instruction_budget, "the callbacks drain");
+        std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples> output{};
+        while (cafe.pop_audio_frame(output)) pcm[threaded].push_back(output);
+        if (threaded) {
+            const auto stats = cafe.ax_offload_stats();
+            test::require(stats.frames == kFrames && stats.verify_failures == 0, "every AX frame took the offload path");
+        }
+    }
+    const auto& stock = events[0];
+    const auto& offload = events[1];
+    test::require(stock.size() == kFrames * 4 && offload.size() == stock.size() &&
+                  pcm[0].size() == kFrames && pcm[1].size() == kFrames, "four callbacks and one host frame per AX frame");
+    for (uint32_t frame = 0; frame < kFrames; ++frame) {
+        const auto base = static_cast<int32_t>(frame + 1) * 100;
+        const Event* s = &stock[frame * 4];
+        const Event* o = &offload[frame * 4];
+        test::require(s[0] == Event{'F', static_cast<int32_t>(frame * 144)} && s[1] == Event{'P', static_cast<int32_t>(frame * 144)} &&
+                      s[2] == Event{'A', base} && s[3] == Event{'M', base * 3},
+                      "stock: frame, app frame, aux, final mix, each with this frame's data");
+        test::require(o[0] == s[0] && o[1] == s[1],
+                      "offload: the frame callbacks run first and see the voice exactly where the stock mix left it");
+        const Event* delayed = frame >= kDelay ? &stock[(frame - kDelay) * 4] : nullptr;
+        test::require(o[2] == Event{'A', delayed != nullptr ? delayed[2].value : 0} &&
+                      o[3] == Event{'M', delayed != nullptr ? delayed[3].value : 0},
+                      "offload: aux then final mix, with the samples of the frame `delay` earlier");
+        test::require(pcm[1][frame] == (delayed != nullptr ? pcm[0][frame - kDelay]
+                                                          : std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>{}),
+                      "offload: the host hears the stock stream, `delay` AX frames later");
     }
 }
 
@@ -1832,6 +1962,7 @@ int main(int argc, char** argv) {
     test_message_wake_runs_lower_priority_thread_on_other_core();
     test_time_observes_current_slice_progress();
     test_audio_callback_runs_without_consuming_guest_thread();
+    test_ax_offload_thread_keeps_callback_order();
     test_aux_audio_frame_pipeline();
     test_multiple_app_audio_callbacks_survive_movie_registration();
     test_synchronous_callbacks_preserve_caller_and_complete_batch();
