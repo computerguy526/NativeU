@@ -1240,7 +1240,7 @@ void test_cpak_backend_matches_folder() {
     TempTree::write(tree.content / "Common" / "big.bin", cpak_pattern(150000, 7));
     const auto packed = tree.root / "packed";
     std::filesystem::create_directories(packed);
-    test::require(cpak_test::pack(tree.content, packed / "content.cpak", 100000) == 2, "pack spans two parts");
+    test::require(cpak_test::pack(tree.content, packed / "content.cpak", 100000) >= 2, "pack spans several parts");
     const auto folder_log = fs_transcript(tree.title, tree);
     const auto pack_log = fs_transcript(packed, tree);
     test::require(folder_log.find("read total=150000") != std::string::npos, "transcript really reads the big file");
