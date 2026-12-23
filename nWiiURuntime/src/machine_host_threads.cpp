@@ -326,6 +326,7 @@ gatehandoff::HandoffLock& gx2_lock_object() {
 }
 thread_local uint32_t t_gx2_depth = 0;
 std::atomic<bool> g_gx2_active{false};  // word on AND the gate is in use (set by run_host_threads)
+std::atomic<bool> g_gx2_draw{false};    // NWIIU_GX2_GATE=draw AND the live render thread (kOwnDraw -> own)
 void gx2_lock() {
     if (t_gx2_depth++ == 0) gx2_lock_object().lock();
 }
@@ -358,7 +359,9 @@ struct Machine::HostThreads final : HleGate {
         gatecost::t_import_pc = gx2gate::t_pc;
         uint8_t took = 1;
         if (kind != gx2gate::kNone && g_gx2_active.load(std::memory_order_relaxed)) {
-            if (kind == gx2gate::kOwn && owner_ok()) {
+            const bool own_kind =
+                kind == gx2gate::kOwn || (kind == gx2gate::kOwnDraw && g_gx2_draw.load(std::memory_order_relaxed));
+            if (own_kind && owner_ok()) {
                 took = 2;
                 gx2_lock();
                 if (gatecost::on()) gatecost::note_gx2_own();
@@ -1111,12 +1114,18 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             const bool want_gx2 = gx2gate::word_on();
             const bool cache = gx2lean::on(gx2lean::kImport);
             g_gx2_active.store(want_gx2 && cache, std::memory_order_relaxed);
+            const bool live = cafe_runtime_.gx2().render_live();
+            g_gx2_draw.store(want_gx2 && cache && gx2gate::word_level() >= 2 && live, std::memory_order_relaxed);
             if (want_gx2 || gate_handoff_enabled() || gatecost::census_on()) {
                 const auto c = gatehandoff::config_from_env();
                 std::fprintf(stderr,
                              "nxgate: handoff=%s spin_us=%u starve_us=%u safety_ms=%u gx2_gate=%s%s census=%s\n",
                              gate_handoff_enabled() ? "on" : "off", c.spin_ns / 1000, c.starve_ns / 1000,
-                             c.safety_ms, want_gx2 && cache ? "own" : "off",
+                             c.safety_ms,
+                             !(want_gx2 && cache) ? "off"
+                             : g_gx2_draw.load() ? "draw"
+                             : gx2gate::word_level() >= 2 ? "own (draw tier refused: no live render thread)"
+                                                          : "own",
                              want_gx2 && !cache ? " (refused: needs the NWIIU_GX2_LEAN import cache)" : "",
                              gatecost::census_on() ? "on" : "off");
             }

@@ -42,10 +42,15 @@ void test_classify() {
     test::require(g2::classify("gx2", "GX2SetVertexUniformReg") == g2::kOwn, "uniform reg setter is own");
     test::require(g2::classify("gx2", "GX2SetPixelTexture") == g2::kOwn, "texture setter is own");
     test::require(g2::classify("gx2", "GX2SetBlendControl") == g2::kOwn, "blend setter is own");
-    test::require(g2::classify("gx2", "GX2DrawIndexedEx") == g2::kGx2, "draws keep the big gate (+GX2 lock)");
+    test::require(g2::classify("gx2", "GX2DrawIndexedEx") == g2::kOwnDraw &&
+                      g2::classify("gx2", "GX2DirectCallDisplayList") == g2::kOwnDraw,
+                  "draws / list calls are the draw tier (own only with NWIIU_GX2_GATE=draw + live render)");
+    test::require(g2::classify("gx2", "GX2BeginDisplayListEx") == g2::kGx2 &&
+                      g2::classify("gx2", "GX2EndDisplayList") == g2::kGx2,
+                  "Begin/EndDisplayList pin the Cafe core: big gate");
     test::require(g2::classify("gx2", "GX2DrawDone") == g2::kGx2, "DrawDone keeps the big gate");
     test::require(g2::classify("gx2", "GX2SwapScanBuffers") == g2::kGx2, "swap keeps the big gate");
-    test::require(g2::classify("gx2", "GX2CallDisplayList") == g2::kGx2, "display-list replay keeps the big gate");
+    test::require(g2::classify("gx2", "GX2CopyDisplayList") == g2::kGx2, "list copy keeps the big gate");
     test::require(g2::classify("gx2", "GX2SetContextState") == g2::kGx2, "context state keeps the big gate");
     test::require(g2::classify("gx2", "GX2SetPixelSampler") == g2::kOwn, "sampler own without SAMPLER_VALUE");
     test::require(g2::classify("gx2", "GX2SetPixelSampler", true) == g2::kGx2,

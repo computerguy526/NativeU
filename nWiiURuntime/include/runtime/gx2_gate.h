@@ -32,7 +32,18 @@
 
 namespace nwii::runtime::gx2gate {
 
-enum Kind : uint8_t { kNone = 0, kGx2 = 1, kOwn = 2 };
+enum Kind : uint8_t { kNone = 0, kGx2 = 1, kOwn = 2, kOwnDraw = 3 };
+
+// NWIIU_GX2_GATE=draw (second tier, opt-in): also draws, display-list calls and clears of the owner thread take
+// only the GX2 lock, and only with the live render thread (render_live: their renderer event runs on the calling
+// thread, never on the SDL main thread). hw37: the main thread's draw capture (replay_display_list,
+// scan_index_range, snapshot, memmove) is 19-28 ms of its ~70 ms/f gate hold, which starves the core-2 worker.
+// Their handlers touch Gx2Runtime + the renderer's guest-side capture state (owner thread only) and guest memory;
+// Begin/EndDisplayList (pin the Cafe core), DrawDone / swaps / waits stay kGx2.
+inline constexpr std::string_view kDrawTier[] = {
+    "GX2DrawEx", "GX2DrawIndexedEx", "GX2DrawIndexedEx2", "GX2CallDisplayList", "GX2DirectCallDisplayList",
+    "GX2ClearColor", "GX2ClearBuffersEx", "GX2ClearDepthStencilEx",
+};
 
 // NWIIU_SAMPLER_VALUE maps guest memory on the first sampler bind: samplers stay kGx2 with it on.
 inline bool sampler_value_word() {
@@ -66,6 +77,8 @@ inline Kind classify(std::string_view module, std::string_view symbol, bool samp
     for (const auto s : kOwnSetters)
         if (s == symbol) return kOwn;
     if (!sampler_value && symbol == "GX2SetPixelSampler") return kOwn;
+    for (const auto s : kDrawTier)
+        if (s == symbol) return kOwnDraw;
     return kGx2;
 }
 
@@ -75,15 +88,20 @@ inline std::atomic<int>& override_storage() {
     return v;
 }
 inline void set_override(int mode) { override_storage().store(mode, std::memory_order_relaxed); }
-inline bool word_on() {
+// 0 = off, 1 = own (setters), 2 = draw (setters + kDrawTier). Override: -1 = follow NWIIU_GX2_GATE.
+inline int word_level() {
     const int forced = override_storage().load(std::memory_order_relaxed);
-    if (forced >= 0) return forced != 0;
-    static const bool on = [] {
+    if (forced >= 0) return forced;
+    static const int level = [] {
         const char* v = std::getenv("NWIIU_GX2_GATE");
-        return v != nullptr && std::strcmp(v, "own") == 0;
+        if (v == nullptr) return 0;
+        if (std::strcmp(v, "own") == 0) return 1;
+        if (std::strcmp(v, "draw") == 0) return 2;
+        return 0;
     }();
-    return on;
+    return level;
 }
+inline bool word_on() { return word_level() != 0; }
 
 // Set by the executor right before HleGate::enter() (the import's cached kind and pc); consumed by enter().
 extern thread_local uint8_t t_kind;
