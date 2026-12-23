@@ -25,6 +25,7 @@
 #include "runtime/exec_counters.h"
 #include "nx/nx_platform.h"
 #include "nx/gpu_test_clock.h"
+#include "nx/entry_logs.h"
 #include "nx/boot_log.h"
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
@@ -1044,6 +1045,25 @@ int main(int, char**) {
     std::signal(SIGABRT, on_sigabrt);
     std::atexit(on_early_exit);
     mkdir("sdmc:/nxport", 0777);
+    {   // best7x nxentrylog (nx/entry_logs.h): the previous run's logs move to sdmc:/nxport/runs/<its entry>/
+        char prev[64] = {};
+        if (FILE* f = std::fopen("sdmc:/nxport/entry.txt", "r")) {
+            if (std::fgets(prev, sizeof prev, f) == nullptr) prev[0] = '\0';
+            std::fclose(f);
+            const std::string dir = "sdmc:/nxport/runs/" + nx::entrylog::dir_name(prev);
+            mkdir("sdmc:/nxport/runs", 0777);
+            mkdir(dir.c_str(), 0777);
+            for (const char* name : nx::entrylog::kFiles) {
+                const std::string from = std::string("sdmc:/nxport/") + name, to = dir + "/" + name;
+                std::remove(to.c_str());
+                std::rename(from.c_str(), to.c_str());
+            }
+        }
+        if (FILE* f = std::fopen("sdmc:/nxport/entry.txt", "w")) {
+            std::fputs(nx::entrylog::dir_name(std::getenv("NWIIU_NX_ENTRY")).c_str(), f);
+            std::fclose(f);
+        }
+    }
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
     // nxpadref: 64 KiB buffers (few card writes); the sync thread commits them every second (hw11 lost the tail).
