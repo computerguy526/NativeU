@@ -2,6 +2,7 @@
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
 #include "runtime/guest_cores_policy.h"
+#include "runtime/host_notify.h"
 #include "runtime/guest_cores.h"
 #include "runtime/cafe_turn_budget.h"
 #include "runtime/cafe_cores.h"
@@ -565,6 +566,10 @@ void Machine::enqueue(Thread& candidate) {
     }
     coreinit_.set_thread_state(candidate.address, abi::kThreadReady);
     if (host_ != nullptr) {
+        // multicore2: wake only the idle workers that can run it (a queued callback may borrow any thread).
+        hostnotify::t_cores = pending_callbacks_.empty()
+                                  ? hostnotify::cores_of(candidate.affinity, candidate.pinned_core)
+                                  : hostnotify::kAll;
         notify_host_threads();
     }
 }

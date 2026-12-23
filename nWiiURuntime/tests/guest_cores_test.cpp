@@ -8,6 +8,7 @@
 #include "runtime/gate_cost.h"
 #include "runtime/guest_cores.h"
 #include "runtime/guest_cores_policy.h"
+#include "runtime/host_notify.h"
 #include "runtime/ppc_integer_region.h"
 #include "runtime/yield_park.h"
 #include "runtime/machine.h"
@@ -657,6 +658,23 @@ void test_yield_park() {
     check_hosts(rig, "yield park");
 }
 
+
+// ---- multicore2: targeted wake-ups ----
+void test_host_notify() {
+    namespace hn = nwii::runtime::hostnotify;
+    test::require(hn::cores_of(0x2, 0xFF) == 0x2 && hn::cores_of(0x7, 1) == 0x2 && hn::cores_of(0, 0xFF) == hn::kAll,
+                  "notify: pinned core wins, else affinity, empty affinity = any");
+    const uint8_t cores3[3] = {0x1, 0x2, 0x4};
+    const bool idle_all[3] = {true, true, true};
+    const bool idle_02[3] = {true, false, true};
+    test::require(hn::workers_to_wake(cores3, idle_all, 3, 0x2) == 0x2, "notify: core-1 thread wakes worker 1 only");
+    test::require(hn::workers_to_wake(cores3, idle_02, 3, 0x2) == 0, "notify: busy worker is not woken");
+    test::require(hn::workers_to_wake(cores3, idle_all, 3, 0x5) == 0x5, "notify: core 0|2 thread wakes workers 0 and 2");
+    const uint8_t cores2[2] = {0x5, 0x2};  // GUEST_CORES=2: worker 0 serves cores 0+2, worker 1 serves core 1
+    test::require(hn::workers_to_wake(cores2, idle_all, 2, 0x4) == 0x1, "notify: 2 workers, core 2 -> worker 0");
+    test::require(hn::workers_to_wake(cores3, idle_all, 3, hn::kAll) == 0x7, "notify: all");
+}
+
 // ---- multicore2: GATE-COST accounting (parallel modes count real gate traffic) ----
 void test_gate_cost() {
     namespace gcost = nwii::runtime::gatecost;
@@ -690,6 +708,7 @@ int main(int argc, char** argv) {
     test_fast_path_export();
     test_fast_paths_parallel_stress();
     test_gate_cost();
+    test_host_notify();
     test_core_map();
     test_reservation_stress();
     test_mutex_counter();

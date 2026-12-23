@@ -38,8 +38,10 @@
 #include "runtime/guest_cores.h"
 #include "runtime/frame_cost.h"
 #include "runtime/gate_cost.h"
+#include "runtime/host_notify.h"
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 #include <algorithm>
 #include <array>
@@ -275,7 +277,20 @@ struct Machine::HostThreads final : HleGate {
     // Scheduler + all HLE state.
     SpinThenBlockMutex big;
     std::condition_variable_any sched_cv;
-    uint32_t idle{}; // workers waiting in sched_cv (guarded by big)
+    uint32_t idle{}; // workers waiting in sched_cv / worker_cv (guarded by big)
+    // multicore2: one wait per worker, so a wake-up reaches only the workers that can run the ready thread
+    // (host_notify.h). worker_cores = bit c set when the worker serves Cafe core c. Guarded by big.
+    std::array<std::condition_variable_any, 3> worker_cv;
+    std::array<bool, 3> worker_idle{};
+    std::array<uint8_t, 3> worker_cores{};
+    bool notify_all_word = [] {
+        const char* v = std::getenv("NWIIU_GUEST_CORES_NOTIFY");
+        return v != nullptr && std::string_view(v) == "all";
+    }();
+    void wake_all() {
+        sched_cv.notify_all();
+        for (auto& cv : worker_cv) cv.notify_all();
+    }
     std::vector<std::thread> workers;
     std::thread::id main_id;
     uint32_t busy{}; // workers inside an unlocked slice (guarded by big)
@@ -449,7 +464,7 @@ Machine::~Machine() {
         host_->shutdown = true;
     }
     host_->park_cv.notify_all();
-    host_->sched_cv.notify_all();
+    host_->wake_all();
     for (auto& worker : host_->workers) {
         worker.join();
     }
@@ -457,12 +472,23 @@ Machine::~Machine() {
     cafe_runtime_.gx2().set_event_dispatch({});
 }
 
+thread_local uint8_t hostnotify::t_cores = hostnotify::kAll;
+
 void Machine::notify_host_threads() {
     // Only wake idle workers; requeueing the thread a worker just ran needs
     // no wake-up (that worker picks again itself).
-    if (host_->idle != 0 && !requeue_self_) {
-        host_->sched_cv.notify_all();
+    const uint8_t cores = hostnotify::t_cores;
+    hostnotify::t_cores = hostnotify::kAll;
+    if (host_->idle == 0 || requeue_self_) return;
+    if (host_->notify_all_word || cores == hostnotify::kAll) {
+        host_->wake_all();
+        return;
     }
+    // multicore2: only the idle workers that serve one of the thread's cores.
+    const uint32_t wake = hostnotify::workers_to_wake(host_->worker_cores.data(), host_->worker_idle.data(),
+                                                      host_thread_count_, cores);
+    for (uint32_t w = 0; w < host_thread_count_; ++w)
+        if ((wake >> w) & 1u) host_->worker_cv[w].notify_one();
 }
 
 bool Machine::yield_would_switch() const {
@@ -557,6 +583,12 @@ void Machine::host_worker(uint32_t worker) {
         }
     }
     size_t next_core = 0;
+    {
+        uint8_t mask = 0;
+        for (const uint32_t core : cores) mask |= static_cast<uint8_t>(1u << core);
+        std::lock_guard<SpinThenBlockMutex> init(host.big);
+        host.worker_cores[worker] = mask;
+    }
     // multicore: host placement. Switch: the guest-core hook pins this worker to application core n (Cafe core n
     // -> host core n, the MK8D layout). Mac/other: no pinning, QoS user-interactive (the P cores, like the coop
     // guest thread with the live render thread).
@@ -643,8 +675,10 @@ void Machine::host_worker(uint32_t worker) {
                 }
             }
             ++host.idle;
+            host.worker_idle[worker] = true;
             if (gate_cost) gatecost::totals().idle_rounds.fetch_add(1, std::memory_order_relaxed);
-            host.sched_cv.wait_for(lock, std::chrono::milliseconds(2));
+            host.worker_cv[worker].wait_for(lock, std::chrono::milliseconds(2));
+            host.worker_idle[worker] = false;
             --host.idle;
             continue;
         }
@@ -844,7 +878,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
     });
     host.paused = true;
     control.unlock();
-    host.sched_cv.notify_all();
+    host.wake_all();
     control.lock();
     host.wait_main(control,
                    [&] { return host.parked == host.workers.size(); });
