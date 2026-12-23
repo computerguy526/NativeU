@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/key_less.h"
 #include "runtime/guest_cores.h"
 #include "runtime/thread_role.h"
 #include "runtime/pad_script.h"
@@ -2799,7 +2800,7 @@ private:
         WiiUGpu::Texture texture;
         std::vector<uint64_t> versions;
     };
-    std::map<std::tuple<TargetKey, uint32_t, bool>, LayeredTarget> layered_targets_;
+    std::map<std::tuple<TargetKey, uint32_t, bool>, LayeredTarget, KeyLess> layered_targets_;
 
     // Assemble GPU-written colour slices into a 3D texture or cube face array.
     // The host attachments stay 2D. Each face/mip is copied once per write.
@@ -2860,7 +2861,7 @@ private:
         uint64_t generation{};
         WiiUGpu::Texture texture{};
     };
-    std::map<TextureKey, BlockView> block_views_;
+    std::map<TextureKey, BlockView, KeyLess> block_views_;
 
     // Resolve an integer render target reinterpreted as a compressed texture.
     // Do this only for a live GPU write with matching block geometry. RAM
@@ -11602,7 +11603,7 @@ private:
         RenderSnapshot snapshot;
         bool timing{}, uniform_reserve{}, stage_reuse{}, resident_geometry{};
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
-        std::set<TextureKey> refresh;  // cached GPU textures to re-upload
+        std::set<TextureKey, KeyLess> refresh;  // cached GPU textures to re-upload
         std::vector<int16_t> audio;
     };
 
@@ -11629,7 +11630,7 @@ private:
     };
     // Guest-thread only. Validate contents on every use so rewritten shaders
     // at the same address cannot reuse an obsolete vertex layout.
-    std::map<std::pair<uint32_t, uint32_t>, CaptureVertexLayout> capture_vertex_layouts_;
+    std::map<std::pair<uint32_t, uint32_t>, CaptureVertexLayout, KeyLess> capture_vertex_layouts_;
 
     bool capture_vertex_ranges(const Gx2State& state, RenderSnapshot& snapshot,
                                SnapshotTraffic* traffic = nullptr) {
@@ -11794,7 +11795,7 @@ private:
     // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
     // the vertex stream builder, draw_indices() and decoded_pixels()).
     void async_capture(Gx2Event event, const Gx2State& state,
-                       RenderSnapshot& snap, std::set<TextureKey>& refresh,
+                       RenderSnapshot& snap, std::set<TextureKey, KeyLess>& refresh,
                        CaptureProfile* profile = nullptr,
                        SnapshotTraffic* traffic = nullptr) {
         auto& memory = image_.memory;
@@ -12070,7 +12071,7 @@ private:
             // Only the software path's cache (textures_) is evicted by
             // invalidates; the GPU texture cache never is. Re-copy only keys
             // the software path has decoded.
-            std::set<TextureKey> software;
+            std::set<TextureKey, KeyLess> software;
             {
                 std::lock_guard lock(async_mutex_);
                 software = async_software_keys_;
@@ -12515,7 +12516,7 @@ private:
     bool so_in_now_{};  // live_record of an inlined stream-out draw in progress
     std::unordered_map<uint64_t, SoInlineKernel> so_in_kernels_;
     struct SoInMemo { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
-    std::map<std::pair<uint32_t, uint32_t>, SoInMemo> so_in_memo_;
+    std::map<std::pair<uint32_t, uint32_t>, SoInMemo, KeyLess> so_in_memo_;
     uint64_t so_in_seen_inv_{}, so_in_swaps_{};
     gpuwritten::GpuWrittenRanges so_in_render_{4096, 600};
     struct SoInlineStats {
@@ -14050,15 +14051,15 @@ private:
     uint64_t async_swaps_done_{};
     std::atomic<uint64_t> async_commands_{};
     std::exception_ptr async_error_;
-    std::set<TextureKey> async_known_textures_;    // guest thread only
-    std::set<std::pair<uint32_t, uint32_t>> async_capture_reported_;
+    std::set<TextureKey, KeyLess> async_known_textures_;    // guest thread only
+    std::set<std::pair<uint32_t, uint32_t>, KeyLess> async_capture_reported_;
     std::atomic<uint64_t> async_texture_copies_{}; // written by guest thread
     std::atomic<uint64_t> async_snapshot_bytes_{};
     std::atomic<uint64_t> async_guest_wait_us_{};
     std::atomic<uint64_t> async_render_us_{};
     std::atomic<bool> async_software_used_{};
     std::atomic<uint64_t> async_texture_bytes_{};
-    std::set<TextureKey> async_software_keys_; // guarded by async_mutex_
+    std::set<TextureKey, KeyLess> async_software_keys_; // guarded by async_mutex_
     // Generic FPS counter: window title once a second (NWIIU_TITLE_FPS=0 off),
     // same line on stderr every 5 s.
     void fps_tick(uint32_t swap) {
@@ -14193,34 +14194,34 @@ private:
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
     progress::Overlay progress_overlay_{progress::async_overlay_enabled()};
     WiiUGpu::Texture gpu_null_texture_;
-    std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
-    std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
-    std::map<TextureKey, uint64_t> gpu_texture_used_;  // swap of last use (tex_budget_sweep)
+    std::map<TargetKey, WiiUGpu::Texture, KeyLess> gpu_targets_;
+    std::map<TextureKey, WiiUGpu::Texture, KeyLess> gpu_textures_;
+    std::map<TextureKey, uint64_t, KeyLess> gpu_texture_used_;  // swap of last use (tex_budget_sweep)
     uint64_t tex_budget_evicted_{};
-    std::map<TextureKey, GuestMips> guest_mips_;
-    std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
+    std::map<TextureKey, GuestMips, KeyLess> guest_mips_;
+    std::map<TextureKey, BcNative, KeyLess> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
     uint64_t bc_native_count_{};
-    std::map<std::tuple<TextureKey, uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture> gpu_cube_textures_;
+    std::map<std::tuple<TextureKey, uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture, KeyLess> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
-    std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    std::map<TextureKey, TextureSignatureState, KeyLess> gpu_texture_sigs_;
     // textfix2: content signatures of the layered (cube / 2D array) uploads
-    std::map<TextureKey, TextureSignatureState> gpu_layered_sigs_;
+    std::map<TextureKey, TextureSignatureState, KeyLess> gpu_layered_sigs_;
     std::unique_ptr<TextureSampleMemo> live_tex_memo_{
         tex_sig_fast_sample() && prep_gate("NWIIU_TEX_LIVE_MEMO")
             ? std::make_unique<TextureSampleMemo>() : nullptr};
     // csplazapre NWIIU_TEX_PRELOAD state (main thread; the pool is below).
-    std::map<TextureKey, uint64_t> tex_preload_seen_;   // announced, not yet used/adopted
-    std::map<TextureKey, TexPreloadAdopted> tex_preload_adopted_;  // preloaded, not yet sampled
+    std::map<TextureKey, uint64_t, KeyLess> tex_preload_seen_;   // announced, not yet used/adopted
+    std::map<TextureKey, TexPreloadAdopted, KeyLess> tex_preload_adopted_;  // preloaded, not yet sampled
     uint64_t tex_preload_adopted_bytes_{};              // texpre-fix: their decoded bytes
     uint64_t tex_preload_queued_raw_{};                 // texpre-fix: raw snapshots in the pool
     std::vector<uint8_t> tex_preload_verify_buf_;
     texpreload::UnlistedCache tex_preload_unlisted_;    // texpre: failed the list check lately
     std::deque<TexPreloadJob> tex_preload_ready_;
     texpreload::Stats tex_preload_stats_, tex_preload_logged_;
-    std::map<TextureKey, uint32_t> movie_tex_serials_;  // last tagged serial uploaded
-    std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
-    std::map<TextureKey, TextureSampleSignature> async_sample_sigs_;
+    std::map<TextureKey, uint32_t, KeyLess> movie_tex_serials_;  // last tagged serial uploaded
+    std::map<TextureKey, TextureSignatureState, KeyLess> async_guest_sigs_;
+    std::map<TextureKey, TextureSampleSignature, KeyLess> async_sample_sigs_;
     const AsyncCommand* current_async_{};
     // NWIIU_RT_DIRECT_SAMPLE=1: sample live render targets on the GPU
     // (gx2_rt_sample.h). Default off until validated on more scenes/titles.
@@ -14254,9 +14255,9 @@ private:
         parse_readback_policy(NWII_CACHED_GETENV("NWIIU_RT_READBACK"))};
     bool surface_cache_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_SURFACE_CACHE"))};
-    std::map<TargetKey, WiiUGpu::Texture> gpu_sample_copies_;
-    std::map<TargetKey, Target> targets_;
-    std::map<TextureKey, SDL_Texture*> textures_;
+    std::map<TargetKey, WiiUGpu::Texture, KeyLess> gpu_sample_copies_;
+    std::map<TargetKey, Target, KeyLess> targets_;
+    std::map<TextureKey, SDL_Texture*, KeyLess> textures_;
     // csshaderlist task 4: translations are immutable once built and shared between
     // this map and the content memo (a memo hit shares, it does not deep-copy).
     using SharedTranslation = std::shared_ptr<const LatteTranslation>;
@@ -14309,7 +14310,7 @@ private:
     int so_fast_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_FAST"))};
     int so_spec_mode_{socpu::parse_spec_mode(std::getenv("NWIIU_SO_SPEC"))};
     struct SoFastEntry { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
-    std::map<std::pair<uint32_t, uint32_t>, SoFastEntry> so_fast_memo_;
+    std::map<std::pair<uint32_t, uint32_t>, SoFastEntry, KeyLess> so_fast_memo_;
     uint64_t so_fast_seen_inv_{};
     struct SoYarnStats {
         uint64_t key_hits{}, key_misses{}, key_mismatch{}, fast_jobs{}, fast_words{}, fast_diff{};
@@ -14825,8 +14826,8 @@ private:
     uint64_t special_clears_{}, special_unaliased_{}, special_targets_cleared_{}, special_created_{};
     unsigned special_logged_{}, special_noop_logged_{};
     std::unique_ptr<Gx2State> special_unalias_;
-    std::map<DepthMapKey, DepthEntry> depth_targets_;
-    std::map<TargetKey, DepthClear> pending_depth_clears_;
+    std::map<DepthMapKey, DepthEntry, KeyLess> depth_targets_;
+    std::map<TargetKey, DepthClear, KeyLess> pending_depth_clears_;
     struct RasterTrace {
         uint64_t draws{}, depth{}, test{}, write{}, stencil{}, cull{},
             mask_partial{}, half_z{}, viewport{}, scissor{}, clears{};
@@ -14907,8 +14908,8 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture>
         depth_only_placeholders_;  // wwhd4 NWIIU_DEPTH_ONLY_PASS
     uint64_t depth_only_passes_{};
-    std::map<DepthMapKey, WiiUGpu::Texture> depth_snapshots_;
-    std::map<TargetKey, DepthArrayEntry> depth_arrays_;  // wwhd4 NWIIU_DEPTH_ARRAY
+    std::map<DepthMapKey, WiiUGpu::Texture, KeyLess> depth_snapshots_;
+    std::map<TargetKey, DepthArrayEntry, KeyLess> depth_arrays_;  // wwhd4 NWIIU_DEPTH_ARRAY
     uint64_t depth_array_copies_{};
     uint32_t depth_array_logs_{};
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;
