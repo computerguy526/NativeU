@@ -150,6 +150,57 @@ uint64_t rec_fallbacks();
 uint64_t rec_unwrapped();
 uint64_t rec_slot_foreign();
 
+// fableF2 SEG (NWIIU_GX2_SEG=1|check, default off; needs the draw tier active, boot line gx2_gate=draw): the owner
+// thread replays a display list that entered on the GX2 lock alone in runs. Commands outside the own/draw tier
+// take the big gate for their run only (seg_need_big), own/draw runs and nested list calls drop it again
+// (seg_drop_big), and a thread that holds the big gate and waits for the GX2 lock gets it at nested-call
+// boundaries and every 64 commands (seg_yield). A "window" = the GX2 lock was released and taken again: other
+// threads may have run gated GX2 calls in between (the replay revalidates its recording afterwards).
+// -1 = follow NWIIU_GX2_SEG, 0 = off, 1 = on, 2 = check (tests).
+inline std::atomic<int>& seg_override_storage() {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline void set_seg_override(int mode) { seg_override_storage().store(mode, std::memory_order_relaxed); }
+inline int seg_word() {
+    const int forced = seg_override_storage().load(std::memory_order_relaxed);
+    if (forced >= 0) return forced;
+    static const int level = [] {
+        const char* v = std::getenv("NWIIU_GX2_SEG");
+        if (v == nullptr) return 0;
+        if (std::strcmp(v, "1") == 0) return 1;
+        if (std::strcmp(v, "check") == 0) return 2;
+        return 0;
+    }();
+    return level;
+}
+// Called around a window (check mode: bind-state hash before the release / after the re-take).
+struct SegHook {
+    void* ctx;
+    void (*before)(void* ctx);
+    void (*after)(void* ctx);
+};
+// 0 = off, 1 = on, 2 = check: the SEG word as the host threads accepted it (0 without the draw tier).
+int seg_active();
+// The calling thread may replay segmented now: SEG active, outermost HLE call, entered on the GX2 lock alone (or
+// holds the big gate only because SEG took it).
+bool seg_can();
+// Needs the big gate for the next command: 0 = already held, 1 = taken with try_lock (no window), 2 = taken
+// through a window (GX2 lock released, big gate, GX2 lock), -1 = not in a segmented replay (nothing done).
+int seg_need_big(const SegHook* hook);
+// Releases the big gate if SEG took it (no window).
+void seg_drop_big();
+// Hands the GX2 lock to a blocked waiter (window) when there is one and the big gate is not held; true = window.
+bool seg_yield(const SegHook* hook);
+// tests only (gx2_gate_seg_test negative controls): seg_need_big stays on the GX2 lock.
+inline std::atomic<bool>& seg_big_disabled_for_test() {
+    static std::atomic<bool> v{false};
+    return v;
+}
+// Thread + import that last took the GX2 lock on the gated path (check-mode report).
+uint32_t seg_last_gated_thread();
+uint32_t seg_last_gated_pc();
+
 // -1 = follow NWIIU_GX2_GATE, 0 = off, 1 = own (tests).
 inline std::atomic<int>& override_storage() {
     static std::atomic<int> v{-1};

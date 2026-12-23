@@ -36,6 +36,13 @@ public:
     }
     void register_handler(std::string module, std::string symbol,
                           HleHandler handler);
+    // The registered (wrapped) handler, nullptr if none (tests bind late-registered imports with it).
+    const HleHandler* find_handler(const std::string& module, const std::string& symbol) const {
+        const auto m = handlers_.find(module);
+        if (m == handlers_.end()) return nullptr;
+        const auto h = m->second.find(symbol);
+        return h == m->second.end() ? nullptr : &h->second;
+    }
     // best5d: AX voice calls made with a NULL voice (ignored, return 0) - see is_ax_voice_call.
     uint64_t ax_null_voice_calls() const { return ax_null_voice_calls_.load(std::memory_order_relaxed); }
     // snd_core functions whose first argument is an AXVoice* (not acquire / global queries).
