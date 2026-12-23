@@ -846,7 +846,7 @@ static void probe_cores_and_plan() {
 bool install_thread_roles() {
     probe_cores_and_plan();
     if (lockcensus_enable_from_env())
-        log("nxgate: lock census on (malloc lock per role + operator new callers; offsets from __start__=0x%llx)",
+        log("nxgate: lock census on (malloc lock per role + operator new callers as .elf offsets; __start__=0x%llx)",
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&__start__)));
     const char* v = std::getenv("NWIIU_NX_CORES");
     if (!nwii::runtime::threadrole::parse_cores(v, 2, g_cores)) {

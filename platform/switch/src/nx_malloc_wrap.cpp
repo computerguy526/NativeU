@@ -29,8 +29,19 @@ lc::CallerTable<1024> g_callers;
 thread_local uint8_t t_role = lc::kOther;
 thread_local uint32_t t_depth = 0;  // recursive lock: count / time only the outermost acquisition
 
+// The module's load address (same as nx_watchdog module_base): __start__ is an absolute 0 symbol in the
+// devkitA64 link, so caller - &__start__ was the raw runtime address (hw/Ryujinx bases differ). caller - base =
+// the .elf address for addr2line / nxsym.
+uintptr_t module_base() {
+    MemoryInfo mi{};
+    u32 pi = 0;
+    if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, reinterpret_cast<u64>(&module_base)))) return mi.addr;
+    return reinterpret_cast<uintptr_t>(&__start__);
+}
+
 std::string extra_line(uint64_t frames) {
-    return lc::format_line(g_roles, g_callers, frames, reinterpret_cast<uintptr_t>(&__start__));
+    static const uintptr_t base = module_base();
+    return lc::format_line(g_roles, g_callers, frames, base);
 }
 }  // namespace
 
