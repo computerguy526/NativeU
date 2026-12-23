@@ -70,6 +70,12 @@ const bool g_bind_shadow = nx_env_on("NWIIU_NX_BIND_SHADOW");
 const bool g_uniform_skip = nx_env_on("NWIIU_NX_UNIFORM_SKIP");
 const bool g_uniform_trim = nx_env_on("NWIIU_NX_UNIFORM_TRIM");
 const bool g_nolock = nx_env_on("NWIIU_NX_NOLOCK");
+// nxrender R2c (default off): NWIIU_NX_UNIFORM_HASH=1 = the UNIFORM_SKIP "same bytes as the last push" test by one
+// 64-bit content hash per binding (nx/uniform_hash.h) instead of a byte compare with a shadow copy + a second copy
+// into the shadow; NWIIU_NX_UNIFORM_CACHED=1 = uniform ring chunks in CPU-cached memory (writes at cache speed, not
+// uncached stores), each chunk's written range cleaned to memory (dkMemBlockFlushCpuCache) before the submit.
+const bool g_uniform_hash = nx_env_on("NWIIU_NX_UNIFORM_HASH");
+const bool g_uniform_cached = nx_env_on("NWIIU_NX_UNIFORM_CACHED");
 
 void set_error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void set_error(const char* fmt, ...) {
@@ -225,6 +231,7 @@ struct SDL_GPUDevice {
     Pool images{"image", DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, 16u << 20};
     Pool buffers{"buffer", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, 4u << 20};
     Pool host{"host", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, 4u << 20};
+    Pool host_cached{"hostc", DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached, 4u << 20};  // nxrender R2c
     Pool code{"code", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code, 4u << 20,
               DK_SHADER_CODE_UNUSABLE_SIZE};
     Alloc image_desc, sampler_desc;
@@ -312,6 +319,7 @@ struct SDL_GPUCommandBuffer {
     std::vector<Alloc> cmd_mem;
     size_t cmd_used{0};
     std::vector<Alloc> uniform_mem;
+    std::vector<uint32_t> uniform_used;  // nxrender R2c: bytes written per chunk since acquire (cache clean range)
     size_t uniform_index{0};
     uint32_t uniform_cursor{0};
     SDL_GPUGraphicsPipeline* pipeline{};
@@ -428,15 +436,17 @@ uint8_t* uniform_alloc(SDL_GPUCommandBuffer* cb, uint32_t size, DkGpuAddr& gpu) 
     for (;;) {
         if (cb->uniform_index < cb->uniform_mem.size() && cb->uniform_cursor + size <= kUniformChunk) break;
         if (cb->uniform_index < cb->uniform_mem.size()) {
+            if (g_uniform_cached) cb->uniform_used[cb->uniform_index] = cb->uniform_cursor;
             ++cb->uniform_index;
             cb->uniform_cursor = 0;
             continue;
         }
         NX_LOCK;  // shared host allocator (only on ring growth)
-        Alloc a = cb->device->host.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
+        Pool& pool = g_uniform_cached ? cb->device->host_cached : cb->device->host;
+        Alloc a = pool.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
         if (!a) return nullptr;
         cb->uniform_mem.push_back(a);
-
+        cb->uniform_used.push_back(0);
     }
     const Alloc& chunk = cb->uniform_mem[cb->uniform_index];
     uint8_t* cpu = chunk.cpu() + cb->uniform_cursor;
@@ -472,7 +482,11 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
     // nxdraw: byte-equal to the previous push of this binding: the old address still holds these bytes and is still
     // the bound one (bind_uniforms rebinds the stored one at every pass begin), so nothing to do.
-    if (g_uniform_skip && cb->ubo[stage][slot].set && cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length)) {
+    uint64_t h = 0;
+    if (g_uniform_skip && g_uniform_hash) h = nwii::nx::uhash::hash(data, length);
+    if (g_uniform_skip && cb->ubo[stage][slot].set &&
+        (g_uniform_hash ? cb->uni_hash.same(uint32_t(stage), slot, h, length)
+                        : cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length))) {
         auto& c = nwii::nx::dkcount::counters();
         c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
         c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
@@ -484,8 +498,12 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     std::memcpy(cpu, data, length);
     const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip);
     if (zero_to > length) std::memset(cpu + length, 0, zero_to - length);
-    if (g_uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length);
-    cb->uni_hash.forget(uint32_t(stage), slot);
+    if (g_uniform_skip && g_uniform_hash) {
+        cb->uni_hash.record(uint32_t(stage), slot, h, length);
+    } else {
+        if (g_uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length);
+        cb->uni_hash.forget(uint32_t(stage), slot);
+    }
     uniform_bind(cb, stage, slot, gpu, size);
     return true;
 }
@@ -1200,6 +1218,7 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     cb->cmd_used = 0;
     cb->uniform_index = 0;
     cb->uniform_cursor = 0;
+    std::fill(cb->uniform_used.begin(), cb->uniform_used.end(), 0u);
     cb->pipeline = nullptr;
     cb->in_pass = false;
     cb->in_compute = false;
@@ -1222,6 +1241,17 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
 // Returns the submit's serial (SDL fences wait for it).
 static uint64_t finish(SDL_GPUCommandBuffer* cb) {
     SDL_GPUDevice* d = cb->device;
+    if (g_uniform_cached && !cb->uniform_mem.empty()) {  // nxrender R2c: CPU-cached uniform chunks to memory first
+        const size_t last = std::min(cb->uniform_index, cb->uniform_mem.size() - 1);
+        cb->uniform_used[last] = std::max(cb->uniform_used[last], cb->uniform_index < cb->uniform_mem.size()
+                                                                     ? cb->uniform_cursor : 0u);
+        for (size_t i = 0; i <= last; ++i) {
+            const Alloc& a = cb->uniform_mem[i];
+            if (cb->uniform_used[i] != 0)
+                dkMemBlockFlushCpuCache(a.block->mem, uint32_t(a.offset), cb->uniform_used[i]);
+            cb->uniform_used[i] = 0;
+        }
+    }
     const DkCmdList list = dkCmdBufFinishList(cb->cmd);
     dkQueueSubmitCommands(d->queue, list);
     const bool async = d->ring.async();
