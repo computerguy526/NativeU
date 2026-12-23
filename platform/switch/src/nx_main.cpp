@@ -24,6 +24,7 @@
 #include "nx/gpu_busy.h"
 #include "runtime/exec_counters.h"
 #include "nx/nx_platform.h"
+#include "nx/gpu_test_clock.h"
 #include "nx/boot_log.h"
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
@@ -452,6 +453,54 @@ void gpu_boost_stop() {
     g_gpu_boost.active = false;
     if (g_gpu_boost.saved != 0) apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, g_gpu_boost.saved);
     apmExit();
+}
+
+// best7x NWIIU_NX_GPU_TEST_MHZ (test only, nx/gpu_test_clock.h): GPU held at n MHz via clkrst (HOS >= 8) or pcv,
+// re-asserted every 2 s by its own thread; first result + any rc change logged.
+std::atomic<uint32_t> g_gpu_test_mhz{0};
+Thread g_gpu_test_thread{};
+std::atomic<bool> g_gpu_test_stop{false};
+Result gpu_test_set(uint32_t hz) {
+    if (hosversionAtLeast(8, 0, 0)) {
+        Result rc = clkrstInitialize();
+        if (R_FAILED(rc)) return rc;
+        ClkrstSession sess{};
+        rc = clkrstOpenSession(&sess, PcvModuleId_GPU, 3);
+        if (R_SUCCEEDED(rc)) { rc = clkrstSetClockRate(&sess, hz); clkrstCloseSession(&sess); }
+        clkrstExit();
+        return rc;
+    }
+    Result rc = pcvInitialize();
+    if (R_FAILED(rc)) return rc;
+    rc = pcvSetClockRate(PcvModule_GPU, hz);
+    pcvExit();
+    return rc;
+}
+void gpu_test_loop(void*) {
+    Result last = ~0u;
+    while (!g_gpu_test_stop.load(std::memory_order_relaxed)) {
+        const Result rc = gpu_test_set(nx::gputest::to_hz(g_gpu_test_mhz.load()));
+        if (rc != last) {
+            nx::log("nxgputest: GPU TEST %u MHz set rc=0x%x%s", g_gpu_test_mhz.load(), rc,
+                    R_SUCCEEDED(rc) ? "" : " (not applied: no clkrst/pcv access?)");
+            last = rc;
+        }
+        svcSleepThread(2'000'000'000ll);
+    }
+}
+void gpu_test_start() {
+    const uint32_t mhz = nx::gputest::parse_mhz(std::getenv("NWIIU_NX_GPU_TEST_MHZ"));
+    if (mhz == 0) return;
+    g_gpu_test_mhz = mhz;
+    nx::log("nxgputest: GPU TEST %u MHz (test only; LOAD_BOOST FastLoad would lower it, use LOAD_BOOST=0)", mhz);
+    if (R_SUCCEEDED(threadCreate(&g_gpu_test_thread, gpu_test_loop, nullptr, nullptr, 16 * 1024, 0x2C, -2)))
+        threadStart(&g_gpu_test_thread);
+}
+void gpu_test_stop() {
+    if (g_gpu_test_mhz.load() == 0) return;
+    g_gpu_test_stop = true;
+    threadWaitForExit(&g_gpu_test_thread);
+    threadClose(&g_gpu_test_thread);
 }
 
 std::atomic<int> g_exit_code{0};
@@ -1062,6 +1111,7 @@ int main(int, char**) {
         std::atexit(clocks_stop);
     }
     gpu_boost_start();  // nxbest3: NWIIU_NX_GPU_BOOST
+    gpu_test_start();   // best7x: NWIIU_NX_GPU_TEST_MHZ (test only)
     nx::boot_mark("main: thread roles installed; creating guest thread (16 MiB stack)");
     // The guest runs on its own thread with a large stack: recompiled code nests host calls deeply.
     Thread thread;
@@ -1078,6 +1128,7 @@ int main(int, char**) {
     threadClose(&thread);
     clocks_stop();  // nxslow: the stock clock back before the process ends
     gpu_boost_stop();
+    gpu_test_stop();
     nx::sd_model_report("exit");
     nx::log("nxm1: NXDONE exit=%d", g_exit_code.load());
     nx::boot_markf("main: NXDONE exit=%d", g_exit_code.load());
