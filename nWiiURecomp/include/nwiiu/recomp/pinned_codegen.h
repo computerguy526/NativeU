@@ -95,9 +95,12 @@ inline std::string declaration(std::string_view plain) {
 // `mark` (nxcode): the --hot-order attribute text of the block
 // (NWII_HOT_BLOCK / NWII_WARM_BLOCK + space, or empty); it goes on the
 // pinned body, which is the code that runs in chains.
+// `body` (nxcode --hot-tiers): the name the pinned body is emitted under
+// (nwii_t<tier>_<symbol>_p; symbol(plain) is then an alias); empty = symbol(plain).
 inline std::string head(std::string_view plain, bool pinned_form,
-                        std::string_view mark = {}) {
-    std::string text = "\nextern \"C\" " + std::string(mark) + "NWII_PIN_CC void " + symbol(plain) +
+                        std::string_view mark = {}, const std::string& body = {}) {
+    std::string text = "\nextern \"C\" " + std::string(mark) + "NWII_PIN_CC void " +
+                       (body.empty() ? symbol(plain) : body) +
                        "(NWII_PIN_PARAMS) {\n";
     if (pinned_form) {
         text += "    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,\n"
