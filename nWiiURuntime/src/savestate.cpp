@@ -2,6 +2,7 @@
 
 #include "runtime/savestate.h"
 #include "runtime/code_patch.h"
+#include "runtime/fs_replace.h"
 
 #include "runtime/machine.h"
 #include "runtime/state_archive.h"
@@ -221,8 +222,10 @@ std::string Machine::guest_layout() const {
 }
 
 std::optional<std::string> Machine::state_refusal() const {
-    if (host_thread_count_ != 0)
-        return "host-thread scheduler (NWIIU_HOST_THREADS) is not supported";
+    // multicore: the parallel scheduler parks every worker at the run boundary (run_host_threads returns only
+    // then), which is a stop-the-world safe point; refuse only if a worker could still be inside a slice.
+    if (host_thread_count_ != 0 && !host_threads_parked())
+        return "host-thread workers are not parked";
     if (!synchronous_callbacks_.empty())
         return "a synchronous guest callback is running";
     if (zlib_.open_streams() != 0)
@@ -554,6 +557,9 @@ void restore(Machine& machine, std::vector<uint8_t> payload) {
     ar.section("nwustate");
     machine.state_io(ar);
     if (!ar.at_end()) throw state::StateError("save state has trailing data");
+    // nxtaskwait: workers parked by a TaskWait row re-check after a load (the
+    // host-side registry of parked threads is not part of the state).
+    machine.coreinit().task_wait_release_all();
 }
 
 std::filesystem::path state_dir() {
@@ -609,7 +615,7 @@ std::filesystem::path save_file(Machine& machine, const std::filesystem::path& d
                           static_cast<std::streamsize>(bytes.size()));
                 if (!out) throw state::StateError("cannot write " + tmp.string());
             }
-            std::filesystem::rename(tmp, path);
+            ::nwii::runtime::fsx::replace(tmp, path);
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t0).count();
             char line[512];
@@ -696,8 +702,13 @@ namespace {
     fallback[0] = const_cast<char*>(exe.c_str());
     char** argv = fallback;
 #endif
+#if defined(NWIIU_PLATFORM_SWITCH)
+    (void)argv;  // nxbest: no exec on Horizon (newlib has no execv); boot into the state with NWIIU_STATE_LOAD
+    std::fprintf(stderr, "STATE RELAUNCH-FAILED: not supported on Switch (start again with NWIIU_STATE_LOAD=%s)\n", state.c_str());
+#else
     ::execv(exe.c_str(), argv);
     std::fprintf(stderr, "STATE RELAUNCH-FAILED execv %s: %s\n", exe.c_str(), std::strerror(errno));
+#endif
     std::_Exit(3);
 }
 

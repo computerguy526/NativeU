@@ -29,9 +29,11 @@
 #include "runtime/so_batch.h"
 #include <unordered_map>
 #include "runtime/latte_shader.h"
+#include "runtime/latte_so_gather.h"
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/spirv_lease.h"
 #include "runtime/shader_optimizer.h"
 
 #include <memory>
@@ -54,10 +56,39 @@
 #include <tuple>
 #include <vector>
 
+#if defined(__SWITCH__)
+// nxrender R2b: Switch SDL_GPU shim (platform/switch nx_sdl_gpu.cpp) push of an
+// image whose zero hole is not stored: head bytes, hole bytes, tail bytes.
+// zero_hole = write zeros into the hole, else leave it unwritten.
+bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot,
+                                const void* head, uint32_t head_bytes, uint32_t hole_bytes,
+                                const void* tail, uint32_t tail_bytes, bool zero_hole);
+#endif
+
 namespace nwii::runtime {
 
 class WiiUGpu {
 public:
+    // nxrender R2b NWIIU_NX_UNIFORM_SPARSE (Switch only): the renderer names
+    // the zero hole of the next draw's stage images (unidirect::fetch_hole);
+    // consumed by that draw (stream path) and cleared by every draw().
+    bool uniform_sparse() const { return uni_sparse_ != unidirect::Sparse::Off; }
+    void set_uniform_holes(unidirect::Hole vertex, unidirect::Hole fragment) {
+        pending_hole_vs_ = vertex;
+        pending_hole_fs_ = fragment;
+    }
+    // nxrender R3 NWIIU_RESIDENT_INDEX=1 (default off, stream path): the next
+    // draw's indices are this PREP-DRAW record's vector; they get one resident
+    // GPU index buffer instead of a staging copy + upload every frame.
+    bool resident_index() const { return resident_index_; }
+    void set_index_owner(std::shared_ptr<const std::vector<uint32_t>> owner) {
+        pending_index_owner_ = std::move(owner);
+    }
+    uint64_t uniform_sparse_saved_bytes() {
+        const uint64_t v = uni_sparse_saved_;
+        uni_sparse_saved_ = 0;
+        return v;
+    }
     // nucp S1 NWIIU_UNIFORM_DIRECT counters (render thread).
     struct UniformDirectStats { uint64_t dedup{}, skipped{}; };
     UniformDirectStats uniform_direct_stats() {
@@ -70,6 +101,7 @@ public:
                         bool resident = false) {
         if (stage_reuse_ != reuse) vertex_stage_cache_.clear();
         if (resident_reuse_ != resident) resident_vertices_.clear();
+        if (resident_reuse_ != resident) resident_indices_.clear();
         if (trace && !stage_trace_) stage_trace_batches_ = 0;
         stage_reuse_ = reuse; stage_trace_ = trace; stage_swap_ = swap;
         resident_reuse_ = resident;
@@ -457,7 +489,9 @@ public:
         if (sog_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_up_);
         if (sog_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_down_);
         resident_uploads_.clear();
+        index_holds_.clear();
         resident_vertices_.clear();
+        resident_indices_.clear();
         // pm30: slab buffers go before the device; regions still held elsewhere
         // only return to the allocator afterwards.
         if (slab_pool_) slab_pool_->release_all();
@@ -1053,9 +1087,13 @@ public:
             stream_draw(key, translated, target, streams, indices,
                         vertex_uniforms, fragment_uniforms, vertex_sampled,
                         sampled, extras, raster);
+            pending_hole_vs_ = pending_hole_fs_ = {};
+            pending_index_owner_.reset();
             timing_note(t0, false);
             return;
         }
+        pending_hole_vs_ = pending_hole_fs_ = {};  // only the stream path stores compact images
+        pending_index_owner_.reset();
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
             draw_immediate(key, translated, target, streams, indices,
@@ -1289,12 +1327,14 @@ public:
         }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
                                 sampled, extras, raster);
-        rec.index_offset = stage(std::span<const uint8_t>{
-            reinterpret_cast<const uint8_t*>(indices.data()),
-            indices.size_bytes()});
-        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_);
+        if (!stage_resident_index(rec, indices)) {
+            rec.index_offset = stage(std::span<const uint8_t>{
+                reinterpret_cast<const uint8_t*>(indices.data()),
+                indices.size_bytes()});
+        }
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
@@ -1545,7 +1585,10 @@ public:
                     vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
                                   binding.offset});
                 }
-                draw_bindings.geometry(pass, vb, {batch_buffer_, rec.index_offset});
+                draw_bindings.geometry(pass, vb,
+                                       {rec.index_buffer ? static_cast<SDL_GPUBuffer*>(rec.index_buffer)
+                                                         : batch_buffer_,
+                                        rec.index_offset});
                 const auto& tex = stream_.tex_pool();
                 const auto& smp = stream_.smp_pool();
                 if (decision.vs_samplers) {
@@ -1575,16 +1618,12 @@ public:
                     SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
                 }
                 if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
-                    SDL_PushGPUFragmentUniformData(
-                        command, 0, uni_bytes(rec.fragment_uniform),
-                        uni_size(rec.fragment_uniform));
+                    push_uniform(command, 1, rec.fragment_uniform);
                 }
                 for (uint32_t i = 0; i < rec.sub_count; ++i) {
                     const auto& sub = subs_[rec.sub_first + i];
                     if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
-                        SDL_PushGPUVertexUniformData(command, 0,
-                                                     uni_bytes(sub.uniform),
-                                                     uni_size(sub.uniform));
+                        push_uniform(command, 0, sub.uniform);
                     }
                     if (counting) visibility::select(sub.query);
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
@@ -1664,6 +1703,7 @@ public:
         has_queries_ = false;
         subs_.clear();
         vb_pool_.clear();
+        index_holds_.clear();
         resident_uploads_.clear();
         uniforms_.clear();
         uniform_words_.clear();
@@ -2500,7 +2540,9 @@ private:
     };
     struct UniformSlot {
         uint32_t first{};  // into uniform_words_
-        uint32_t bytes{};
+        uint32_t bytes{};  // full image bytes
+        uint32_t hole_at{};     // nxrender R2b: words stored before the hole
+        uint32_t hole_words{};  // 0 = stored whole
     };
 
     using Clock = std::chrono::steady_clock;
@@ -2699,6 +2741,37 @@ private:
         submit(command);
     }
 
+    // nxrender R3: true = rec draws from a resident index buffer (created and
+    // uploaded once per PREP-DRAW index vector, through resident_uploads_).
+    bool stage_resident_index(stream::DrawRec& rec, std::span<const uint32_t> indices) {
+        auto owner = std::move(pending_index_owner_);
+        pending_index_owner_.reset();
+        if (!resident_index_ || !owner || owner->empty() || owner->data() != indices.data() ||
+            owner->size() != indices.size())
+            return false;
+        auto entry = resident_indices_.get(owner, [&] {
+            const auto size = static_cast<uint32_t>(indices.size_bytes());
+            ResidentVertexBuffer resource;
+            SDL_GPUBufferCreateInfo info{};
+            info.usage = SDL_GPU_BUFFERUSAGE_INDEX;
+            info.size = size;
+            auto* raw = SDL_CreateGPUBuffer(device_, &info);
+            if (!raw) return ResidentVertexBuffer{};
+            resource.keep = std::shared_ptr<SDL_GPUBuffer>(raw, [device = device_](SDL_GPUBuffer* buffer) {
+                SDL_ReleaseGPUBuffer(device, buffer);
+            });
+            resource.buffer = raw;
+            const auto offset = stage(std::span<const uint8_t>{
+                reinterpret_cast<const uint8_t*>(indices.data()), indices.size_bytes()});
+            resident_uploads_.push_back({resource.keep, resource.buffer, offset, 0, size});
+            return resource;
+        });
+        if (!entry) return false;
+        rec.index_buffer = entry->resource.buffer;
+        rec.index_offset = entry->resource.offset;
+        index_holds_.push_back(std::move(entry));
+        return true;
+    }
     VertexBinding stage_vertex(const VertexStream& stream) {
         if (stream.gpu_buffer != nullptr) return {stream.gpu_buffer, stream.gpu_offset, {}, stream.gpu_hold};
         if (resident_reuse_ && gpu_batch_mode() == 2 && stream.view &&
@@ -2752,7 +2825,14 @@ private:
 
     // nucp S1 NWIIU_UNIFORM_DIRECT: a stage image byte-equal to the one staged
     // just before for that stage reuses its slot (the push is then skipped).
-    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d) {
+    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d,
+                                  unidirect::Hole hole = {}) {
+        if (uni_sparse_ != unidirect::Sparse::Off && hole.words != 0 &&
+            size_t{hole.at} + hole.words <= words.size()) {
+            // a compact slot is never a dedupe candidate (pick compares full images)
+            d.reset();
+            return stage_uniform_sparse(words, hole);
+        }
         if (!uniform_direct_) return stage_uniform(words);
         return d.pick(words, uniform_words_, uniforms_,
                       [this](std::span<const uint32_t> w) { return stage_uniform(w); });
@@ -2763,6 +2843,42 @@ private:
         uniforms_.push_back({first,
                              static_cast<uint32_t>(words.size_bytes())});
         return static_cast<uint32_t>(uniforms_.size() - 1);
+    }
+    // nxrender R2b: the image without its zero hole (head + tail stored).
+    uint32_t stage_uniform_sparse(std::span<const uint32_t> words, unidirect::Hole hole) {
+        const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
+        unidirect::append_compact(uniform_words_, words, hole);
+        uniforms_.push_back({first, static_cast<uint32_t>(words.size_bytes()), hole.at, hole.words});
+        uni_sparse_saved_ += uint64_t{hole.words} * 4;
+        return static_cast<uint32_t>(uniforms_.size() - 1);
+    }
+    // stage 0 = vertex, 1 = fragment. A compact slot goes to the Switch shim
+    // as head + hole + tail; anywhere else it is expanded first.
+    void push_uniform(SDL_GPUCommandBuffer* command, int stage, uint32_t slot) {
+        const auto& u = uniforms_[slot];
+        if (u.hole_words == 0) {
+            if (stage == 0)
+                SDL_PushGPUVertexUniformData(command, 0, uni_bytes(slot), uni_size(slot));
+            else
+                SDL_PushGPUFragmentUniformData(command, 0, uni_bytes(slot), uni_size(slot));
+            return;
+        }
+        const uint32_t* base = uniform_words_.data() + u.first;
+        const uint32_t tail_words = u.bytes / 4 - u.hole_at - u.hole_words;
+#if defined(__SWITCH__)
+        if (nx_gpu_push_uniform_sparse(command, stage, 0, base, u.hole_at * 4, u.hole_words * 4,
+                                       base + u.hole_at, tail_words * 4,
+                                       uni_sparse_ == unidirect::Sparse::Zero))
+            return;
+#endif
+        unidirect::expand_compact(uni_expand_, {base, size_t{u.hole_at} + tail_words},
+                                  {u.hole_at, u.hole_words});
+        if (stage == 0)
+            SDL_PushGPUVertexUniformData(command, 0, uni_expand_.data(),
+                                         static_cast<uint32_t>(uni_expand_.size() * 4));
+        else
+            SDL_PushGPUFragmentUniformData(command, 0, uni_expand_.data(),
+                                           static_cast<uint32_t>(uni_expand_.size() * 4));
     }
     const void* uni_bytes(uint32_t slot) const {
         return uniform_words_.data() + uniforms_[slot].first;
@@ -2930,6 +3046,15 @@ private:
                          unidirect::Mode::Off};
     unidirect::StageDedupe uni_dedupe_vs_, uni_dedupe_fs_;
     unidirect::PushShadow uni_push_;
+    // nxrender R2b: Switch only (the Metal / Vulkan push needs the whole image).
+#if defined(__SWITCH__)
+    unidirect::Sparse uni_sparse_{unidirect::parse_sparse(std::getenv("NWIIU_NX_UNIFORM_SPARSE"))};
+#else
+    unidirect::Sparse uni_sparse_{unidirect::Sparse::Off};
+#endif
+    unidirect::Hole pending_hole_vs_{}, pending_hole_fs_{};
+    uint64_t uni_sparse_saved_{};
+    std::vector<uint32_t> uni_expand_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;
@@ -2957,6 +3082,11 @@ private:
     // below 10 MiB. Keep two frames' identities while retaining the byte bound.
     ResidentGeometryCache<ResidentVertexBuffer> resident_vertices_{64u << 20, 8192};
     std::vector<ResidentUpload> resident_uploads_;
+    // nxrender R3 NWIIU_RESIDENT_INDEX
+    bool resident_index_{[] { const char* v = std::getenv("NWIIU_RESIDENT_INDEX"); return v && v[0] == '1'; }()};
+    ResidentGeometryCache<ResidentVertexBuffer, uint32_t> resident_indices_{32u << 20, 8192};
+    std::shared_ptr<const std::vector<uint32_t>> pending_index_owner_;
+    std::vector<ResidentGeometryCache<ResidentVertexBuffer, uint32_t>::EntryPtr> index_holds_;
     bool resident_reuse_{};
     struct FlushCost { double plan{}, upload{}, encode{}, submit{}; } flush_cost_;
     bool stage_reuse_{},stage_trace_{};
@@ -3340,6 +3470,24 @@ private:
         // Miss: a live compile when this is the render thread (progress card /
         // stall counters); prewarm threads are excluded by t_replay_thread.
         progress::LiveScope live_compile(progress::LiveKind::pipeline);
+        // NWIIU_SPIRV_LEASE=1 (Switch default): the translation's SPIR-V lives only while this pipeline builds.
+        static const bool spirv_lease_on = [] {
+            const char* v = std::getenv("NWIIU_SPIRV_LEASE");
+            return v != nullptr && v[0] == '1';
+        }();
+        const spirvlease::Lease spirv_lease(
+            translated,
+            [](const std::array<uint64_t, 2>& k, LatteTranslation& out) {
+                auto* cache = shcache::ShaderCache::instance();
+                return cache != nullptr &&
+                       cache->disk().load(shcache::ShaderKey{k[0], k[1]}, out) ==
+                           shcache::ShaderDiskCache::Load::hit;
+            },
+            [](const std::array<uint64_t, 2>& k) {
+                auto* cache = shcache::ShaderCache::instance();
+                return cache != nullptr && cache->disk().has_translation(shcache::ShaderKey{k[0], k[1]});
+            },
+            spirv_lease_on);
         const bool metal = backend_ == msl::Backend::metal;
         const auto card_fragment = metal ? msl::color_splash_card_fragment(translated.fragment_spirv)
                                          : msl::ColorSplashCardFragment::none;

@@ -8,6 +8,8 @@
 #include "runtime/executor.h"
 #include "runtime/heap_chunks.h"
 #include "runtime/legacy_si.h"
+#include "runtime/task_wait.h"
+#include "runtime/suspend_wait.h"
 
 #include <array>
 #include <cstdint>
@@ -24,6 +26,7 @@ namespace nwii::runtime {
 class CafeRuntime;
 struct CafeLocale;
 class Machine;
+struct TaskRow;
 
 class CafeCoreinit {
 public:
@@ -80,6 +83,20 @@ public:
     // False when the queue is full. Faults on a queue that was never inited.
     bool post_message(uint32_t queue, uint32_t message, uint32_t pc);
 
+    // nxpark (runtime/yield_park.h event mode, runtime/suspend_wait.h). A guest event that may end a parked
+    // poll; `thread` != 0: that thread's suspend / run state may have changed (also wakes OSIsThreadSuspended
+    // waiters on it). Called with the HLE gate held.
+    void park_event(uint32_t thread);
+    // Shutdown: wake every parked poller (yield park + suspend wait); nothing parks afterwards.
+    void park_release_all();
+    // OSIsThreadSuspended(target) answered `suspended` (already in r3): true = the caller was parked
+    // (pc = lr, the HLE reschedules). Always false with NWIIU_SUSPEND_WAIT off.
+    bool suspend_wait_poll(CPUContext& cpu, uint32_t target, bool suspended);
+    // NWIIU_YIELD_PARK_EVENT or NWIIU_SUSPEND_WAIT set (read at handler registration).
+    static bool park_events_wanted();
+    // The process-wide NWIIU_SUSPEND_WAIT policy (null = off; read once per process, like NWIIU_YIELD_PARK).
+    static SuspendWait* suspend_wait();
+
     void install_base_heaps(uint32_t mem1, uint32_t fg, uint32_t mem2) {
         mem1_base_ = mem1;
         fg_base_ = fg;
@@ -127,6 +144,16 @@ uint32_t block_allocatable(uint32_t handle, int32_t alignment,
     void flush_deferred_heap_mirrors(uint32_t pc);
 
     void init_mutex(uint32_t address, uint32_t pc);
+    // nxtaskwait (runtime/task_wait.h): the trampoline HLEs of TaskWait /
+    // TaskSignal rows. task_wait_park parks the current thread while the row's
+    // idle words read 0 (re-checked after every wake); task_signal wakes the
+    // row's key and hands the hooked block back to the guest code.
+    HleAction task_wait_park(CPUContext& cpu, const TaskRow& row);
+    HleAction task_signal(CPUContext& cpu, const TaskRow& row);
+    // Wakes every parked worker (shutdown). They re-check and park again
+    // unless their idle words changed.
+    void task_wait_release_all();
+    const taskwait::Registry::Stats& task_wait_stats() const { return task_wait_.stats(); }
 void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     void initialize_thread(uint32_t address, uint16_t id, int32_t priority,
                            uint32_t stack_start, uint32_t stack_end);
@@ -380,6 +407,8 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
                       const ExpandedHeap::MirrorRec& rec, uint32_t pc);
     void mirror_mutex(uint32_t address, const MutexState& state, uint32_t pc);
     HleAction lock_mutex(uint32_t address, CPUContext& cpu);
+    void yield_park_wake(uint32_t mutex_address);
+    void task_wait_wake(uint32_t key, bool unlock);  // unlock of `key` / TaskSignal
     HleAction unlock_mutex(uint32_t address, CPUContext& cpu);
     HleAction try_lock_mutex(uint32_t address, CPUContext& cpu);
     uint32_t pointer_to_mutex(CPUContext& cpu, GuestMemory& memory) const;
@@ -406,6 +435,7 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     ExecutionImage& image_;
     GuestMemory& memory_;
     Machine* machine_{};
+    taskwait::Registry task_wait_;
     std::map<uint32_t, FrameHeap> frame_heaps_;
     uint32_t mem1_base_{abi::kMem1Heap};
     uint32_t fg_base_{abi::kFgHeap};

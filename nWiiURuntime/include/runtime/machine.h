@@ -77,6 +77,10 @@ public:
     CPUContext& context(uint32_t thread_address);
     const CPUContext& context(uint32_t thread_address) const;
 
+    // nxspeed: nanoseconds the coop guest thread spent inside run() (NWIIU_RENDER_THREAD=1); 0 when the
+    // guest runs on the caller. With the live render thread the caller's wall time in run() is max(guest,
+    // render); this is the guest's own share (bench rows on the Switch).
+    uint64_t coop_guest_ns() const;
     ExecutionStop run(uint64_t global_instruction_budget,
                       uint64_t quantum);
 
@@ -111,6 +115,8 @@ public:
     // completion callbacks (client, block, status, context).
     void queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
                               uint32_t r5, uint32_t r6);
+    // nxaudio3: AX frames queued but not begun yet (pending begin-stage callbacks; O(pending), once per swap).
+    uint32_t pending_audio_frames() const;
     void queue_audio_callback(uint32_t function,
                               std::array<uint32_t, 3> arguments,
                               CafeRuntime::AudioCallbackStage stage);
@@ -232,6 +238,9 @@ private:
 
     // Host-thread mode (machine_host_threads.cpp).
     struct HostThreads;
+    // multicore: true when no host worker can be inside a slice (not started, or all parked at the run
+    // boundary): the save-state safe point of the parallel scheduler.
+    bool host_threads_parked() const;
     struct HostThreadsDeleter {
         void operator()(HostThreads* host) const;
     };

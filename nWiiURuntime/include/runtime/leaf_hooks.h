@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -29,18 +30,30 @@ namespace nwii::runtime::leaf {
 //     address-ordered free-list insertion scan.
 //   StrlenLoop(cur=rN,tmp=rN,exit=ADDR)
 //       H:     lbzu tmp,1(cur); cmpwi tmp,0; bne H              -> exit
+//   U16CopyLoop(src=rN,dst=rN,i=rN,tmp=rN,exit=ADDR)    (nxleaf 2026-12-23)
+//       H:     lhzx tmp,src,i; sthx tmp,dst,i; addi i,i,2; bdnz H  -> exit
+//     the NintendoWare g3d u16 index-table copy (ctr = element count). Reads
+//     every element and probes the destination first; a source/destination
+//     overlap, a ctr of 0, a fault or an address wrap declines. The row is
+//     installed only when the four words at the hook address are exactly the
+//     loop for the named registers (verify_pattern).
 //   ResDicFind(tail=ADDR)
 //     the whole Patricia-trie name lookup function (r3 = dictionary,
 //     r4 = name, r5 = name length; returns the entry or 0), including its
 //     linked bit-test helper; `tail` = the epilogue block (verify checkpoint).
+//     Installed only when the function's 56 words (the `bl` to the helper
+//     compared by opcode, its target by its 10 words) match the NW4F
+//     ResDicPatricia::Find code: a re-linked or recompiled copy of the same
+//     library matches wherever it sits (scan() finds the addresses).
 // The loop hooks stop at the instruction budget on an iteration boundary
 // (pc = H, state exactly as the guest's after that iteration), so a slice
 // ends where the guest's would and a corrupt cyclic list cannot hang the host.
-enum class Kind : uint8_t { fit, addr, strlen_loop, resdic };
+enum class Kind : uint8_t { fit, addr, strlen_loop, resdic, u16copy };
 
 struct Params {
     Kind kind = Kind::fit;
-    uint32_t node = 0, key = 0, tmp = 0;  // registers (cur = node for strlen)
+    uint32_t node = 0, key = 0, tmp = 0;  // registers (cur = node for strlen, i = node for u16copy)
+    uint32_t dst = 0;                     // u16copy: destination base register (key = source)
     uint32_t exit_a = 0, exit_b = 0;      // found/below/exit/tail ; end (0 = none)
     // lock60c (fit / addr, optional): heap=rN (register holding the heap object) and head=0xNN (offset of
     // its free-list head word) enable the shadow free-list index (runtime/heap_index.h).
@@ -59,6 +72,12 @@ struct Outcome {
     bool ca_clear = false;  // XER.CA cleared (sraw of a non-negative byte)
     uint32_t lr = 0;
     bool lr_set = false;
+    uint32_t ctr = 0;
+    bool ctr_set = false;
+    // u16copy: `copy.size()` big-endian halfwords stored from `copy_dst` (the
+    // destination range was probed writable; apply() stores them).
+    uint32_t copy_dst = 0;
+    std::vector<uint16_t> copy;
     uint32_t pc = 0;
     uint64_t count = 0;     // guest instructions the guest code executes
     uint32_t mem_n = 0;     // stack words written, in guest order
@@ -73,6 +92,15 @@ Outcome run(const Params& p, const CPUContext& cpu, const GuestMemory& memory,
 // Writes the stack words (in guest order), then the registers. Throws
 // GuestFault from a stack write before any register changed.
 void apply(const Outcome& o, CPUContext& cpu, GuestMemory& memory, uint32_t hook);
+
+// True when the guest words at `hook` are the code the row names (always true
+// for the heap / strlen rows, whose layout the profile author vouches for).
+bool verify_pattern(const Params& p, const GuestMemory& memory, uint32_t hook);
+
+// Finds every copy of the NW4F code in a big-endian text image loaded at
+// `base` (4-byte aligned). `spec` is a ready [hle_hooks] value.
+struct Hit { uint32_t address; std::string spec; };
+std::vector<Hit> scan(const uint8_t* text, size_t size, uint32_t base);
 
 Params parse(std::string_view spec);           // throws std::runtime_error
 // lock60c NWIIU_HLE_LEAF_HEAP="ADDR=rN@0xOFF[,ADDR=rN@0xOFF...]": heap register + head offset for the fit / addr

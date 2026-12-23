@@ -5,6 +5,7 @@
 // Found: the pipeline needs num_uniform_buffers = 2 (buffer numbering of msl::spirv_to_msl).
 #include <SDL3/SDL.h>
 #include "runtime/latte_shader.h"
+#include "runtime/latte_so_gather.h"
 #include "runtime/msl_convert.h"
 #include "runtime/so_batch.h"
 #include <cstdio>

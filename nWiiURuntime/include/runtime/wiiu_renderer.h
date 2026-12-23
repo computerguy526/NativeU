@@ -1,7 +1,11 @@
 #pragma once
+#include "runtime/guest_cores.h"
+#include "runtime/thread_role.h"
+#include "runtime/pad_script.h"
 #include "runtime/savestate.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
+#include "runtime/audio_pace.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/dock_icon.h"
 
@@ -37,6 +41,7 @@
 #include "runtime/so_guest.h"
 #include "runtime/memory_watch.h"
 #include "runtime/uniform_direct.h"
+#include "runtime/draw_memo.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
@@ -75,6 +80,9 @@
 #include "runtime/gx2_stream_pool.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/spirv_lease.h"
+#include "runtime/tex_budget.h"
+#include "runtime/mem_budget.h"
 #include "runtime/first_launch.h"
 #include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
@@ -132,8 +140,14 @@ namespace nwii::runtime {
 
 class WiiURenderer {
 public:
+    // best5: guest (GX2) swaps so far; runtime cards (prewarm/boot) are not counted. Any thread.
+    uint64_t guest_swaps() const { return guest_swaps_pub_.load(std::memory_order_relaxed); }
+
     WiiURenderer(ExecutionImage& image, CafeRuntime& cafe)
         : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
+#if defined(__APPLE__) && !defined(NWIIU_PLATFORM_SWITCH)
+        membudget::start_host_governor();  // nxmembudget NWIIU_MEMBUDGET (off by default; no-op then)
+#endif
         SDL_WindowFlags launch_flags = SDL_WINDOW_RESIZABLE;
 #if defined(__APPLE__)
         const auto* desktop_setting = NWII_CACHED_GETENV("NWIIU_DESKTOP_ONLY");
@@ -242,6 +256,18 @@ public:
                 },
                 &audio_meter_);
         }
+        {
+            // nxbest3 NWIIU_AX_SILENT=1: AX voices advance, nothing is mixed (see CafeRuntime::set_audio_silent).
+            // On the Switch NWIIU_MUTE=1 implies it (NWIIU_AX_SILENT=0 overrides); elsewhere only the explicit word.
+#if defined(NWIIU_PLATFORM_SWITCH)
+            const char* mute_word = NWII_CACHED_GETENV("NWIIU_MUTE");
+#else
+            const char* mute_word = nullptr;
+#endif
+            const bool silent = CafeRuntime::audio_silent_from_env(NWII_CACHED_GETENV("NWIIU_AX_SILENT"), mute_word);
+            cafe_.set_audio_silent(silent);
+            if (silent) std::fprintf(stderr, "AX-SILENT on: voices advance, no mix/aux/final-mix/capture\n");
+        }
         if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;
@@ -259,6 +285,8 @@ public:
         // nu-pad: the gamepad is sampled on its own thread, the guest reads the
         // latest state lock-free (NWIIU_PAD_THREAD=0 = sample on this thread).
         cafe_.set_fast_pad(input_controls_.fast_latch());
+        cafe_.set_fast_pad_downs(input_controls_.fast_downs());  // nxinput (NWIIU_PAD_MIN_READS)
+        cafe_.set_fast_pad_down_counts(input_controls_.fast_down_counts());  // nxlatch (NWIIU_PAD_LATCH_FRAMES)
         gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
@@ -285,10 +313,12 @@ public:
         if (const auto mode = rthread::parse_mode(
                 NWII_CACHED_GETENV("NWIIU_RENDER_THREAD"));
             mode != rthread::Mode::off) {
-            const char* host = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
+            // multicore: the parallel scheduler from NWIIU_GUEST_CORES=2|3 keeps the live render thread (GX2
+            // handlers run under the HLE gate, so the ring still has one producer at a time); the legacy
+            // NWIIU_HOST_THREADS word keeps its old rule.
             if (async_) {
                 std::fprintf(stderr, "RENDER-THREAD ignored: NWIIU_ASYNC_RENDER is set\n");
-            } else if (host != nullptr && std::atoi(host) != 0) {
+            } else if (!guestcores::render_thread_allowed()) {
                 std::fprintf(stderr, "RENDER-THREAD ignored: needs NWIIU_HOST_THREADS=0\n");
             } else {
                 async_ = true;
@@ -303,6 +333,12 @@ public:
                 // only makes the guest wait for one slot (back pressure).
                 live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(
                     rthread::parse_ring_slots(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_RING")));
+                // nxrender R1b: a full ring wakes the guest at half-empty (default off).
+                live_ring_->set_refill(rthread::parse_refill(
+                    NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_REFILL"), live_ring_->capacity()));
+                if (live_ring_->refill() > 1)
+                    std::fprintf(stderr, "RENDER-THREAD ring=%zu refill=%zu\n", live_ring_->capacity(),
+                                 live_ring_->refill());
                 gx2_.set_async_render(
                     [this](int timeout_us) { live_service(timeout_us); },
                     [this] { live_ring_->interrupt(); });
@@ -544,6 +580,10 @@ private:
     }
 
     void handle_audio_button(const SDL_Event& event) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)event;
+        return;  // nxm3: the Mac window's Mute button is not part of the console picture (no mouse either)
+#endif
         if (menu_controls_.attached()) return;
         if (event.type != SDL_EVENT_MOUSE_BUTTON_UP || event.button.button != SDL_BUTTON_LEFT ||
             event.button.windowID != SDL_GetWindowID(window_)) return;
@@ -557,6 +597,9 @@ private:
     }
 
     bool draw_audio_button() {
+#ifdef NWIIU_PLATFORM_SWITCH
+        return true;  // nxm3: this was the dark 96x30 box top-right on Switch (Mac hides it via the native menu)
+#endif
         if (menu_controls_.attached()) return true;
         int width = 0, height = 0, output_width = 0, output_height = 0;
         if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||
@@ -2313,6 +2356,78 @@ private:
         guest_mips_.erase(key);
         gpu_texture_sigs_.erase(key);
     }
+    // nxm4 NWIIU_TEX_BUDGET_MB: release the least recently used decoded textures beyond the byte budget
+    // (they are re-decoded from guest memory on the next use, like any miss). Every 30 swaps.
+    void tex_budget_sweep() {
+        static const uint64_t budget = texbudget::budget_bytes_from_env();
+        static const uint64_t min_age = [] {
+            const char* v = std::getenv("NWIIU_TEX_BUDGET_AGE");
+            return v != nullptr && v[0] != '\0' ? std::strtoull(v, nullptr, 10) : uint64_t{120};
+        }();
+        // nxmembudget NWIIU_MEMBUDGET: publish the decoded-texture bytes every 30 swaps and serve the governor's
+        // trim request at the next swap (render thread; releases go through the GPU's deferred release, so a
+        // texture a submit in flight still reads is freed after its fence).
+        if (membudget::env_mode() != membudget::Mode::off) membudget_sweep();
+        if (budget == 0 || swap_count_ % 30 != 0) return;
+        std::vector<texbudget::Entry> entries;
+        std::vector<TextureKey> keys;
+        entries.reserve(gpu_textures_.size());
+        keys.reserve(gpu_textures_.size());
+        for (const auto& [key, tex] : gpu_textures_) {
+            const auto used = gpu_texture_used_.find(key);
+            const uint64_t scale = tex.scale ? tex.scale : 1u;
+            uint64_t bytes = uint64_t{tex.width} * tex.height * scale * scale * WiiUGpu::texel_bytes(tex.format);
+            if (tex.levels > 1) bytes += bytes / 3;
+            entries.push_back({used != gpu_texture_used_.end() ? used->second : 0, bytes, keys.size()});
+            keys.push_back(key);
+        }
+        const auto victims = texbudget::pick_victims(std::move(entries), budget, swap_count_, min_age);
+        for (const uint64_t id : victims) {
+            tex_preload_release(keys[id]);
+            gpu_texture_used_.erase(keys[id]);
+            ++tex_budget_evicted_;
+        }
+    }
+    uint64_t gpu_texture_bytes(const WiiUGpu::Texture& tex) const {
+        const uint64_t scale = tex.scale ? tex.scale : 1u;
+        uint64_t bytes = uint64_t{tex.width} * tex.height * scale * scale * WiiUGpu::texel_bytes(tex.format);
+        if (tex.levels > 1) bytes += bytes / 3;
+        return bytes;
+    }
+    void membudget_sweep() {
+        auto& req = membudget::textures();
+        if (!req.pending() && swap_count_ % 30 != 0) return;
+        uint64_t total = 0;
+        for (const auto& [key, tex] : gpu_textures_) total += gpu_texture_bytes(tex);
+        uint64_t want = 0;
+        membudget::Level level = membudget::Level::ok;
+        if (req.take(want, level)) {
+            std::vector<membudget::Candidate> cands;
+            std::vector<TextureKey> keys;
+            cands.reserve(gpu_textures_.size());
+            keys.reserve(gpu_textures_.size());
+            for (const auto& [key, tex] : gpu_textures_) {
+                const auto used = gpu_texture_used_.find(key);
+                // textures sampled this swap or last are excluded by min_age (>= 2); fences are the GPU's job
+                cands.push_back({keys.size(), gpu_texture_bytes(tex),
+                                 used != gpu_texture_used_.end() ? used->second : 0, 0, false});
+                keys.push_back(key);
+            }
+            const auto victims =
+                membudget::pick_lru(std::move(cands), want, swap_count_, membudget::min_age_for(level, 120), 0);
+            uint64_t released = 0;
+            for (const uint64_t id : victims) {
+                if (const auto f = gpu_textures_.find(keys[id]); f != gpu_textures_.end())
+                    released += gpu_texture_bytes(f->second);
+                tex_preload_release(keys[id]);
+                gpu_texture_used_.erase(keys[id]);
+                ++tex_budget_evicted_;
+            }
+            req.report_released(released);
+            total -= std::min(total, released);
+        }
+        req.publish_bytes(total);
+    }
     void tex_preload_sweep() {
         if (tex_preload_adopted_.empty() || swap_count_ % texpreload::kAdoptedSweepEvery != 0) return;
         static const uint64_t max_age = texpreload::parse_adopted_age(NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_AGE"));
@@ -2403,6 +2518,7 @@ private:
                 std::vector<std::exception_ptr> errors(bands);
                 for (uint32_t t = 1; t < bands; ++t) {
                     workers.emplace_back([&, t] {
+                        ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
                         const auto [lo, hi] = bcn_band(t, bands, value.height);
                         Use use(value.image, value.image_size, bulk.data(), lo, hi);
                         try {
@@ -3008,6 +3124,7 @@ private:
                                : TexSource::static_upload;
         if (value.image == 0) return gpu_null_texture();
         const auto key = texture_key(value);
+        gpu_texture_used_[key] = swap_count_;  // nxm4 NWIIU_TEX_BUDGET_MB LRU stamp
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
             bool use_cached = true;
@@ -3522,9 +3639,17 @@ private:
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, out.size_bytes())) {
                     std::memcpy(out.data(), bytes, out.size_bytes());
+                    uni_up_words_[0] += out.size();
+                    return;
+                }
+                // nxrender NWIIU_UNIFORM_BULK: plain live memory = one bulk copy of the guest bytes
+                if (uniform_bulk_ && mem_.plain_live()) {
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data()), out.size_bytes()), 0);
+                    uni_up_words_[1] += out.size();
                     return;
                 }
             }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += out.size();
             for (size_t i = 0; i < out.size(); ++i)
                 out[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         };
@@ -3568,9 +3693,16 @@ private:
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, words.size_bytes())) {
                     std::memcpy(words.data(), bytes, words.size_bytes());
+                    uni_up_words_[0] += words.size();
+                    return;
+                }
+                if (uniform_bulk_ && mem_.plain_live()) {  // nxrender NWIIU_UNIFORM_BULK
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(words.data()), words.size_bytes()), 0);
+                    uni_up_words_[1] += words.size();
                     return;
                 }
             }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += words.size();
             for (size_t i = 0; i < words.size(); ++i)
                 words[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         });
@@ -3619,11 +3751,27 @@ private:
         return in;
     }
 
+    // nxm4 NWIIU_SPIRV_LEASE=1: the memos keep a translation without its SPIR-V when the disk cache can give it
+    // back (wiiu_gpu.h build_pipeline reloads it for a pipeline that is not built yet).
+    static void lean_translation(LatteTranslation& t) {
+        static const bool on = [] {
+            const char* v = std::getenv("NWIIU_SPIRV_LEASE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (!on) return;
+        spirvlease::make_lean(t, [](const std::array<uint64_t, 2>& k) {
+            auto* cache = shcache::ShaderCache::instance();
+            return cache != nullptr && cache->disk().has_translation(shcache::ShaderKey{k[0], k[1]});
+        });
+    }
+
     static LatteTranslation translate_input(const LatteShaderInput& input,
                                               bool bypass_cache = false) {
         if (auto* cache = shcache::ShaderCache::instance();
             cache != nullptr && !bypass_cache) {
-            return cache->translate(input);  // disk cache, else translate
+            LatteTranslation t = cache->translate(input);  // disk cache, else translate
+            lean_translation(t);
+            return t;
         }
         return translate_latte(input);
     }
@@ -3846,6 +3994,17 @@ private:
                             : (r.complete() ? "write failed"
                                             : "deferred (prewarm cut short: the next launch scans again)"));
         };
+        // nxslow NWIIU_PREWARM_ALL_CORES (default on; =0 off): during the hold nothing else runs (the guest
+        // starts after it), so the prewarm threads may use every host core (Switch: the guest's core 0 too).
+        {
+            const char* all = NWII_CACHED_GETENV("NWIIU_PREWARM_ALL_CORES");
+            const bool loader = hold && !(all != nullptr && all[0] == '0');
+            cache->set_prewarm_loader(loader);
+            std::fprintf(stderr, "SHADER-PREWARM-THREADS n=%u host_cores=%u all_cores=%d\n",
+                         shcache::prewarm_thread_count(NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_THREADS"),
+                                                       threadrole::host_cores()),
+                         threadrole::host_cores(), loader ? 1 : 0);
+        }
         if (prio_mode) {
             // The job logs its own SHADER-PREWARM line: this function returns before it ends.
             prewarm_job_ = std::make_unique<shcache::PrewarmJob>(
@@ -3882,6 +4041,7 @@ private:
                     SDL_Delay(16);
                     continue;
                 }
+                const uint64_t card_t0 = SDL_GetTicks();
                 auto view = overlay.step(progress::read(), progress::now_ms());
                 if (view.mode != progress::Mode::Card) {
                     view.mode = progress::Mode::Card;  // job still starting
@@ -3894,9 +4054,13 @@ private:
                 }
                 if (!draw_audio_button()) fail("SDL audio button");
                 SDL_RenderPresent(renderer_);
-                SDL_Delay(16);
+                // nxslow: the card shares the cores with the prewarm threads; where drawing it is expensive
+                // (Switch: CPU canvas) redraw less often: at most a third of this thread's time on the card.
+                const uint64_t card_cost = SDL_GetTicks() - card_t0;
+                SDL_Delay(static_cast<uint32_t>(std::clamp<uint64_t>(card_cost * 2, 16, 100)));
             }
         }
+        cache->set_prewarm_loader(false);  // the hold is over: background tail threads go back to worker cores
         if (!prio_mode) {
             const auto r = prewarm_job_->wait();
             log_prewarm(r);
@@ -5076,6 +5240,7 @@ private:
             [&](uint32_t mode, uint32_t begin, uint32_t end) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_range(begin, end);
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_range(begin, end);
@@ -5085,6 +5250,7 @@ private:
             [&](uint32_t mode) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_all();
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_all();
@@ -5220,6 +5386,29 @@ private:
         if (!shader_async::enabled()) {
             return inline_translate(state, inlinewhy::Reason::async_off);
         }
+        // nxrender R4 NWIIU_SHADER_DRAW_MEMO: repeats inside one swap skip the fingerprints and map lookups.
+        drawmemo::ShaderKey memo_key;
+        if (shader_draw_memo_on_) {
+            memo_key = {state.vertex_shader_address, state.pixel_shader_address, state.fetch_shader_address,
+                        mem_.read32(state.vertex_shader_address + 0xD4, 0),
+                        mem_.read32(state.vertex_shader_address + 0xD0, 0),
+                        mem_.read32(state.pixel_shader_address + 0xA8, 0),
+                        mem_.read32(state.pixel_shader_address + 0xA4, 0),
+                        mem_.read32(state.fetch_shader_address + 0x0C, 0),
+                        mem_.read32(state.fetch_shader_address + 0x08, 0),
+                        ps_cube_mask(state)};
+            if (const auto* hit = shader_draw_memo_.find(memo_key, swap_count_, shader_memo_gen_)) {
+                current_shader_hash_ = hit->content;
+                return hit->value;
+            }
+            const auto* found = cached_shader_or_null_full(state, kAsyncMemoCap);
+            if (found != nullptr && found != uncached_shader_.get())
+                shader_draw_memo_.store(memo_key, swap_count_, shader_memo_gen_, found, current_shader_hash_);
+            return found;
+        }
+        return cached_shader_or_null_full(state, kAsyncMemoCap);
+    }
+    const LatteTranslation* cached_shader_or_null_full(const Gx2State& state, size_t kAsyncMemoCap) {
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
         const auto key = std::tuple{
@@ -5306,6 +5495,7 @@ private:
                 LatteTranslation loaded;
                 if (cache->load_hit(owned.view(), loaded)) {
                     shader_async::queue().note_disk_hit();
+                    lean_translation(loaded);
                     auto shared = std::make_shared<const LatteTranslation>(std::move(loaded));
                     if (content_first_on()) {
                         drawprep::memo_note_content(shader_content_memo_, content, shared,
@@ -7171,6 +7361,25 @@ private:
                 }
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
+            // nxrender R3 NWIIU_RESIDENT_INDEX: a reused PREP-DRAW record's indices stay resident on the GPU.
+            if (prep_skip && gpu_->resident_index()) gpu_->set_index_owner(prep_rec->indices);
+            if (gpu_->uniform_sparse()) {
+                // nxrender R2b (Switch): the zero past each fetch block's bound bytes is not staged / pushed.
+                auto hole_of = [](unidirect::Hole h, size_t image_words) {
+                    return size_t{h.at} + h.words <= image_words ? h : unidirect::Hole{};
+                };
+                gpu_->set_uniform_holes(
+                    hole_of(unidirect::fetch_hole(state.uniforms.vertex().size(),
+                                                  translated.vertex_uniform_blocks.size(),
+                                                  translated.vertex_fetch_blocks,
+                                                  state.vertex_uniform_blocks),
+                            vertex_uniforms.size()),
+                    hole_of(unidirect::fetch_hole(state.uniforms.pixel().size(),
+                                                  translated.fragment_uniform_blocks.size(),
+                                                  translated.fragment_fetch_blocks,
+                                                  state.pixel_uniform_blocks),
+                            pixel_uniforms.size()));
+            }
             gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
@@ -9160,6 +9369,7 @@ private:
     }
 
     void draw(const Gx2State& state) {
+        ++load_draws_;  // nxslow NWIIU_BOOT_CARD: draws since the previous swap
         framecost::Scope draw_cost(framecost::Draw);
         // yoshidraw NWIIU_SO_BATCH: pending stream-out records this draw (or
         // this stream-out draw's own inputs) read must be in memory first.
@@ -9505,6 +9715,10 @@ private:
     // skip-to-swap region otherwise dumps thousands of empty frames), and
     // NWIIU_FRAME_DUMP_CROP=x,y,w,h writes only that rectangle of the scan frame.
     static bool frame_dump_window_open(uint64_t swap) {
+        // nxspeed2 NWIIU_FRAME_DUMP_SCRIPT=1: dump only at the pad script's CAPTURE points (progress-relative,
+        // pad_script.h); use with NWIIU_FRAME_DUMP_INTERVAL=1.
+        static const bool script = envparse::flag(NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_SCRIPT"));
+        if (script) return pad_script_capture_at(static_cast<uint32_t>(swap)) >= 0;
         static const uint64_t from = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_FROM");
             return v ? std::strtoull(v, nullptr, 10) : uint64_t{0};
@@ -10274,6 +10488,8 @@ private:
                          static_cast<unsigned long long>(state.draw_count - swap_base_draw_));
         }
         ++swap_count_;
+        guest_swaps_pub_.store(swap_count_, std::memory_order_relaxed);  // best5: readable from other threads
+        loadblock::guest_swap_count().store(swap_count_, std::memory_order_relaxed);  // best5d: load boost
         event_pump_.presented();
         spike_step();  // yoshismooth NWIIU_SPIKE_LOG
         swap_base_draw_ = state.draw_count;
@@ -10461,6 +10677,7 @@ private:
             load_block_.step(ev);
             if (load_block_.active() != load_block_logged_active_) {
                 load_block_logged_active_ = load_block_.active();
+                loadblock::episode_open_flag().store(load_block_logged_active_, std::memory_order_relaxed);
                 std::fprintf(stderr,
                              "LOAD-BLOCK %s reason=%s swap=%llu episodes=%llu expired=%llu "
                              "episode_opens=%llu opens_total=%llu inline_builds=%llu async_sent=%llu\n",
@@ -10514,6 +10731,8 @@ private:
         }
         if (load_view.show) {
             draw_load_card(load_view);
+        } else {
+            loadblock::card_in_frame_flag().store(false, std::memory_order_relaxed);  // a plain game picture
         }
         if (!draw_progress_overlay()) {
             fail("SDL GX2 present");
@@ -10583,6 +10802,8 @@ private:
         e.now_ms = progress::now_ms();
         e.fallback_draws = std::exchange(load_fallback_draws_, 0u);
         e.tv_scan_copied = std::exchange(load_tv_copied_, false);
+        e.draws = std::exchange(load_draws_, 0u);
+        const bool boot_was_open = load_det_.boot_open();
         {
             const uint64_t unpatched =
                 loadscreen::unpatched_binds().load(std::memory_order_relaxed);
@@ -10611,7 +10832,43 @@ private:
                          static_cast<unsigned long long>(load_det_.covered_swaps()));
         }
         load_was_shown_ = view.show;
+        if (boot_was_open && !load_det_.boot_open()) {
+            std::fprintf(stderr, "BOOT-CARD first picture swap=%llu draws=%u card_ms=%llu idle_redraws=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), e.draws,
+                         static_cast<unsigned long long>(load_boot_since_ms_ != 0 ? e.now_ms - load_boot_since_ms_ : 0),
+                         static_cast<unsigned long long>(load_boot_idle_frames_));
+        }
+        if (view.show) load_last_present_ms_ = e.now_ms;
         return view;
+    }
+
+    // nxslow NWIIU_BOOT_CARD: while the boot gate waits for the first real picture and no swap came for
+    // boot_idle_ms, redraw the card from the render thread (a blocking load with no swaps must not look
+    // like a frozen screen). Returns the service timeout, capped so the next redraw is on time.
+    int service_boot_card(int timeout_us) {
+        if (!load_det_.boot_open()) return timeout_us;
+        const uint64_t now = progress::now_ms();
+        if (load_boot_since_ms_ == 0) load_boot_since_ms_ = now;
+        if (load_det_.idle_card_due(now, load_last_present_ms_) &&
+            present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+            begin_progress_frame();
+            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+            SDL_RenderClear(renderer_);
+            loadscreen::View view;
+            view.show = true;
+            view.alpha = 1.0f;
+            view.reason = loadscreen::Reason::Boot;
+            view.shown_ms = now - load_boot_since_ms_;
+            draw_load_card(view);
+            SDL_RenderPresent(renderer_);
+            load_last_present_ms_ = now;
+            if (load_boot_idle_frames_++ == 0) {
+                std::fprintf(stderr, "BOOT-CARD idle redraw on (swap=%llu idle_ms=%llu)\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(load_det_.config().boot_idle_ms));
+            }
+        }
+        return std::min<int>(timeout_us, static_cast<int>(load_det_.config().boot_idle_ms * 1000));
     }
 
     // yoshiseam NWIIU_PRESENT_HOLD: true = skip this swap's present (window keeps the previous frame).
@@ -10707,6 +10964,7 @@ private:
     }
 
     void draw_load_card(const loadscreen::View& view) {
+        loadblock::card_in_frame_flag().store(true, std::memory_order_relaxed);
         static const char* title = [] {
             const char* t = NWII_CACHED_GETENV("NWIIU_LOAD_TITLE");
             return t != nullptr && t[0] != '\0' ? t : "LOADING";
@@ -10907,6 +11165,8 @@ private:
         }
     }
 
+    audiopace::Adaptive audio_adapt_{};   // nxaudio3
+    uint64_t audio_adapt_last_ns_{0};
     void service_audio() {
         std::string mode = "audio";
         if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE")) {
@@ -10923,6 +11183,41 @@ private:
         cafe_.set_audio_profile(mode == "profile");
         cafe_.set_audio_bulk(mode == "host-bulk");
         cafe_.set_audio_aux_enabled(mode != "no-aux");
+        // nxbest3 NWIIU_AUDIO_DEVICE_CLOCK=1: the host device's queue paces AX production (runtime/audio_pace.h);
+        // wins over the wall clock. Not with silent AX (no device output to measure): swap clock then.
+        static const audiopace::Config device_pace = audiopace::parse(NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CLOCK"),
+            NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_TARGET_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CAP"));
+        if (device_pace.on && !cafe_.audio_silent() && audio_ != nullptr && mode != "swap-clock") {
+            const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
+            // nxaudio3 NWIIU_AUDIO_DEVICE_ADAPT=1: the target follows the swap interval (audio_pace.h, Adaptive)
+            static const audiopace::AdaptConfig adapt = audiopace::parse_adapt(
+                NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_ADAPT"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MAX_MS"),
+                NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MARGIN_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_CAP"));
+            uint32_t frames = 0;
+            if (adapt.on) {
+                const uint64_t now_ns = SDL_GetTicksNS();
+                const uint64_t interval = audio_adapt_last_ns_ != 0 && now_ns > audio_adapt_last_ns_
+                                              ? now_ns - audio_adapt_last_ns_ : 0;
+                audio_adapt_last_ns_ = now_ns;
+                // frames still owed by the guest (callbacks not begun) count as queued: no pile-up when the
+                // callbacks lag behind a busy main thread
+                const uint32_t owed = cafe_.audio_frames_pending() * audiopace::kAxFrameSamples;
+                frames = audio_adapt_.frames(device_pace, adapt, interval, static_cast<uint32_t>(queued) / 4 + owed);
+                auto& st = audiopace::adapt_stats();
+                st.swaps.fetch_add(1, std::memory_order_relaxed);
+                st.frames.fetch_add(frames, std::memory_order_relaxed);
+                st.target_ms.store(audio_adapt_.target_samples() / 48, std::memory_order_relaxed);
+                st.estimate_ms.store(audio_adapt_.estimate_samples() / 48, std::memory_order_relaxed);
+                st.queued_ms.store(static_cast<uint32_t>(queued) / 192, std::memory_order_relaxed);
+            } else {
+                frames = audiopace::frames_to_queue(device_pace, static_cast<uint32_t>(queued) / 4);
+            }
+            cafe_.service_audio_frames(frames);
+            if (audio_stats_ && swap_count_ % 300 == 0)
+                std::fprintf(stderr, "AUDIO-DEVICE-CLOCK swap=%llu queued_ms=%d frames=%u\n",
+                             static_cast<unsigned long long>(swap_count_), queued / 192, frames);
+            return;
+        }
         const char* clock = NWII_CACHED_GETENV("NWIIU_AUDIO_WALL_CLOCK");
         if (clock != nullptr && clock[0] == '1' && mode != "swap-clock") {
             cafe_.service_audio_clock(SDL_GetTicksNS());
@@ -11078,6 +11373,7 @@ private:
                 }
                 if (texpreload::mode() != 0) tex_preload_swap();
                 if (gpu_) gpu_->stage_frame_end();
+                tex_budget_sweep();
                 if (render_timing_ && ++render_cost_.swaps == 30) {
                     std::fprintf(stderr,
                         "RENDER-COST swap=%u frames=%llu draws=%llu draw_ms=%.3f "
@@ -11762,6 +12058,10 @@ private:
     // predicate may have changed) or the timeout passes with nothing queued.
     // Threaded mode: a guest / host thread may be held behind the prewarm tail; this (presenting)
     // thread then draws the compile card from its idle service loop. Returns the timeout to use.
+    static bool tail_hold_now() {
+        auto* c = shcache::ShaderCache::instance();
+        return c != nullptr && c->tail_hold_active();
+    }
     int service_tail_hold_card(int timeout_us) {
         if (auto* c = shcache::ShaderCache::instance(); c != nullptr && c->tail_hold_active()) {
             c->service_tail_hold();
@@ -11772,6 +12072,7 @@ private:
 
     void async_service(int timeout_us) {
         timeout_us = service_tail_hold_card(timeout_us);
+        if (!tail_hold_now()) timeout_us = service_boot_card(timeout_us);
         std::unique_lock lock(async_mutex_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
@@ -12983,6 +13284,7 @@ private:
     // timeout passes with nothing queued.
     void live_service(int timeout_us) {
         timeout_us = service_tail_hold_card(timeout_us);
+        if (!tail_hold_now()) timeout_us = service_boot_card(timeout_us);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
         for (;;) {
@@ -13121,6 +13423,11 @@ private:
     }
 
     void live_stats() {
+        // nxrender: where uniform block words came from (captured span / bulk live / per-word live / per-word overlay)
+        std::fprintf(stderr, "UNI-UPLOAD swap=%llu kw/f span=%.1f bulk=%.1f word_live=%.1f word_overlay=%.1f\n",
+                     static_cast<unsigned long long>(swap_count_), uni_up_words_[0] / 300e3,
+                     uni_up_words_[1] / 300e3, uni_up_words_[2] / 300e3, uni_up_words_[3] / 300e3);
+        uni_up_words_ = {};
         const auto ring = live_ring_->stats();
         std::string fences;
         for (int kind = 0; kind < rthread::kFenceKinds; ++kind) {
@@ -13525,6 +13832,8 @@ private:
     WiiUGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
     std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
+    std::map<TextureKey, uint64_t> gpu_texture_used_;  // swap of last use (tex_budget_sweep)
+    uint64_t tex_budget_evicted_{};
     std::map<TextureKey, GuestMips> guest_mips_;
     std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
     uint64_t bc_native_count_{};
@@ -13591,6 +13900,12 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, SharedTranslation>
         shader_translations_;
     uint64_t current_shader_hash_{};
+    std::array<uint64_t, 4> uni_up_words_{};  // nxrender UNI-UPLOAD counters (render thread)
+    const bool uniform_bulk_{drawmemo::parse_on(std::getenv("NWIIU_UNIFORM_BULK"))};  // nxrender
+    // nxrender R4 NWIIU_SHADER_DRAW_MEMO (draw_memo.h)
+    const bool shader_draw_memo_on_{drawmemo::parse_on(std::getenv("NWIIU_SHADER_DRAW_MEMO"))};
+    drawmemo::ShaderDrawMemo<const LatteTranslation*> shader_draw_memo_;
+    uint64_t shader_memo_gen_{};
     // pmrender2 B gates (default off, gate off = legacy path bit for bit).
     static bool prep_gate(const char* name) {
         const char* v = std::getenv(name);
@@ -14016,6 +14331,10 @@ private:
     loadscreen::Detector load_det_{loadscreen::config_from_env(
         [](const char* name) { return std::getenv(name); })};
     uint32_t load_fallback_draws_{};
+    uint32_t load_draws_{};               // nxslow boot gate
+    uint64_t load_last_present_ms_{};     // last swap/card present (boot idle redraw)
+    uint64_t load_boot_since_ms_{};
+    uint64_t load_boot_idle_frames_{};
     bool load_tv_copied_{};
     bool load_was_shown_{};
     uint64_t load_async_skipped_base_{};
@@ -14041,6 +14360,7 @@ private:
     }
 
     void begin_progress_frame() {
+        loadblock::card_in_frame_flag().store(true, std::memory_order_relaxed);  // prewarm / boot card frame
         int w = 0, h = 0;
         if ((shared_renderer_ && !SDL_GetRenderOutputSize(renderer_, &w, &h)) ||
             !begin_window_frame(w, h)) {
@@ -14086,6 +14406,7 @@ private:
     std::set<std::string> dumped_;
     SdlEventPump event_pump_;
     uint64_t swap_count_{};
+    std::atomic<uint64_t> guest_swaps_pub_{0};  // best5: = swap_count_, for other threads (Switch splash)
     native_movie::FrameClassifier movie_cls_;
     std::vector<uint32_t> movie_sampled_;
     std::optional<uint32_t> movie_present_;

@@ -1,8 +1,11 @@
+#include "runtime/thread_role.h"
 #include "runtime/native_hooks.h"
 #include "runtime/cheats.h"
 #include "runtime/env_cache.h"
 #include "runtime/leaf_hooks.h"
 #include "runtime/heap_index.h"
+#include "runtime/bpe_hook.h"
+#include "runtime/task_wait.h"
 #include "runtime/lz.h"
 #include "runtime/patch_bypass.h"
 
@@ -128,6 +131,8 @@ struct LeafPending {
     uint64_t count = 0;
     uint32_t mem_n = 0;
     std::array<uint32_t, 2> mem_at{}, mem_value{};
+    uint32_t copy_dst = 0;           // U16CopyLoop: the halfwords the guest must have stored
+    std::vector<uint16_t> copy;
 };
 struct HookState {
     std::mutex mutex;
@@ -140,6 +145,9 @@ struct HookState {
     // registration only, before the guest runs.
     int leaf_mode = 0;
     std::map<uint32_t, leaf::Params> leaf_params;
+    std::map<uint32_t, bpe::Params> bpe_params;  // BpeLoop rows (NWIIU_HLE_BPE)
+    // TaskWait / TaskSignal rows (NWIIU_REWRITES, runtime/task_wait.h): hook address -> row.
+    std::map<uint32_t, TaskRow> task_rows;
     std::map<uint32_t, uint32_t> leaf_exit_of;
     std::map<uint64_t, LeafPending> leaf_pending;
     std::set<uint64_t> leaf_active;
@@ -404,6 +412,7 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
         // raw job pointer so the worker cannot become the last owner and join
         // itself when it finishes.
         job->worker = std::thread([work = job.get(), mem, hook] {
+            ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
             auto* job = work;
             try {
                 lz11_decode(*mem, job->src, job->dst, job->len, hook, job->decode);
@@ -673,7 +682,9 @@ void leaf_hook(CPUContext& cpu, GuestMemory& memory) {
     if (o.cr0_set) pending.cr[0] = o.cr0;
     pending.xer = o.ca_clear ? (cpu.xer & ~(uint32_t{1} << 29)) : cpu.xer;
     pending.lr = o.lr_set ? o.lr : cpu.lr;
-    pending.ctr = cpu.ctr;
+    pending.ctr = o.ctr_set ? o.ctr : cpu.ctr;
+    pending.copy_dst = o.copy_dst;
+    pending.copy = o.copy;
     pending.pc = o.pc;
     pending.count = cpu.instruction_count + o.count;
     pending.mem_n = o.mem_n;
@@ -737,6 +748,13 @@ void leaf_exit_check(CPUContext& cpu, GuestMemory& memory) {
         for (uint32_t i = 0; i < want.mem_n && mem_ok; ++i) {
             try {
                 mem_ok = memory.read32(want.mem_at[i], exit) == want.mem_value[i];
+            } catch (const GuestFault&) {
+                mem_ok = false;
+            }
+        }
+        for (size_t i = 0; i < want.copy.size() && mem_ok; ++i) {
+            try {
+                mem_ok = memory.read16(want.copy_dst + static_cast<uint32_t>(2 * i), exit) == want.copy[i];
             } catch (const GuestFault&) {
                 mem_ok = false;
             }
@@ -874,19 +892,80 @@ void cheat_reg(CPUContext& cpu, GuestMemory& memory) {
     request_patch_bypass(cpu, cpu.pc);  // now run the guest block
 }
 
+// ---- BpeLoop (NWIIU_HLE_BPE, runtime/bpe_hook.h) ----------------------------
+// Expands the buffered input bytes of a byte-pair decoder natively, then hands
+// the loop head back to the guest code (which handles the chunk end, buffer
+// refill and end of stream itself and re-enters the hook on its next pass).
+void bpe_loop(CPUContext& cpu, GuestMemory& memory) {
+    const uint32_t hook = cpu.pc;
+    bpe::Params p;
+    {
+        const auto state = hook_state_for(memory);
+        std::lock_guard lock(state->mutex);
+        const auto found = state->bpe_params.find(hook);
+        if (found == state->bpe_params.end()) {
+            throw std::runtime_error("BpeLoop: no parameters for hook address");
+        }
+        p = found->second;
+    }
+    const uint64_t limit = cpu.native_instruction_endpoint > cpu.instruction_count
+                               ? cpu.native_instruction_endpoint - cpu.instruction_count
+                               : 1;
+    const bpe::Outcome o = bpe::run(p, cpu, memory, hook, limit);
+    const bpe::Stats s = bpe::stats();
+    if (s.calls <= 4 || (s.calls & (s.calls - 1)) == 0) {
+        std::fprintf(stderr, "BPE-HLE calls=%llu declined=%llu inputs=%llu outputs=%llu last=%s\n",
+                     static_cast<unsigned long long>(s.calls), static_cast<unsigned long long>(s.declined),
+                     static_cast<unsigned long long>(s.inputs), static_cast<unsigned long long>(s.outputs),
+                     o.ok ? "native" : o.why);
+    }
+    request_patch_bypass(cpu, hook);  // the guest head block runs once, then loops back here
+}
+
+// ---- TaskWait / TaskSignal (NWIIU_REWRITES, runtime/task_wait.h) -----------
+// TaskWait: on the worker's idle path; while the row's idle words read 0 the
+// worker goes to the row's trampoline HLE (park under the gate), otherwise the
+// guest block runs unchanged. TaskSignal: always goes to its trampoline (wake
+// the row's key), which hands the block back to the guest code afterwards.
+std::atomic<uint64_t> g_task_wait_busy{};
+
+void task_wait_hook(CPUContext& cpu, GuestMemory& memory) {
+    const uint32_t hook = cpu.pc;
+    const TaskRow* row = nullptr;
+    {
+        // Rows are written at registration only (before the guest runs) and
+        // std::map nodes never move, so the row outlives the lock.
+        const auto state = hook_state_for(memory);
+        std::lock_guard lock(state->mutex);
+        const auto found = state->task_rows.find(hook);
+        if (found == state->task_rows.end()) throw std::runtime_error("TaskWait: no parameters for hook address");
+        row = &found->second;
+    }
+    if (!row->signal && taskwait::check(row->wait, cpu, memory) != taskwait::State::idle) {
+        g_task_wait_busy.fetch_add(1, std::memory_order_relaxed);
+        request_patch_bypass(cpu, hook);  // work queued: the guest code runs
+        return;
+    }
+    cpu.pc = row->trampoline;
+}
+
 struct NamedHook {
     std::string_view name;
     NativeThunk thunk;
 };
 
 // Sorted by name so native_hook_names() can hand out a view of it directly.
-constexpr std::array<NamedHook, 7> kNativeHooks{{
+constexpr std::array<NamedHook, 11> kNativeHooks{{
+    {"BpeLoop", &bpe_loop},
     {"CheatReg", &cheat_reg},
     {"ExpHeapAddrLoop", &leaf_hook},
     {"ExpHeapFitLoop", &leaf_hook},
     {"Lz11Loop", &lz11_loop},
     {"ResDicFind", &leaf_hook},
     {"StrlenLoop", &leaf_hook},
+    {"TaskSignal", &task_wait_hook},
+    {"TaskWait", &task_wait_hook},
+    {"U16CopyLoop", &leaf_hook},
     {"Yaz0Decode", &yaz0_decode},
 }};
 } // namespace
@@ -935,6 +1014,14 @@ NativeHookSession::~NativeHookSession() {
     // joins all native workers while guest memory is still alive.
     impl_->state->jobs.clear();
     impl_->state->pending.clear();
+}
+
+std::vector<TaskRow> NativeHookSession::task_rows() const {
+    std::lock_guard lock(impl_->state->mutex);
+    std::vector<TaskRow> out;
+    for (const auto& [hook, row] : impl_->state->task_rows) out.push_back(row);
+    std::sort(out.begin(), out.end(), [](const TaskRow& a, const TaskRow& b) { return a.trampoline < b.trampoline; });
+    return out;
 }
 
 size_t NativeHookSession::pending_jobs() const {
@@ -999,10 +1086,68 @@ std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
         std::fprintf(stderr, "CHEAT %s installed at=%08X\n", edit.cheat.c_str(), address);
         return patches;
     }
+    if (thunk == &bpe_loop) {
+        const bpe::Params p = bpe::parse(spec);  // validate even when off
+        if (bpe::mode() == 0) {
+            return patches;
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            state->bpe_params[address] = p;
+        }
+        patches.emplace_back(address, thunk);
+        std::fprintf(stderr, "BPE-HLE on at=%08X spec=%.*s\n", address, static_cast<int>(spec.size()), spec.data());
+        return patches;
+    }
+    if (thunk == &task_wait_hook) {
+        TaskRow row;
+        row.hook = address;
+        row.signal = taskwait::is_signal_hook(spec);
+        std::string rewrite;
+        bool has_expect = false;
+        uint32_t expect = 0;
+        if (row.signal) {
+            row.sig = taskwait::parse_signal(spec);  // validate even when off
+            rewrite = row.sig.rewrite, has_expect = row.sig.has_expect, expect = row.sig.expect;
+        } else {
+            row.wait = taskwait::parse_wait(spec);
+            rewrite = row.wait.rewrite, has_expect = row.wait.has_expect, expect = row.wait.expect;
+        }
+        if (!taskwait::enabled(rewrite)) return patches;
+        if (has_expect) {
+            uint32_t word = 0;
+            bool readable = true;
+            try {
+                word = impl_->memory.read32(address, address);
+            } catch (const GuestFault&) {
+                readable = false;
+            }
+            if (!readable || word != expect) {
+                std::fprintf(stderr, "TASK-WAIT %s NOT installed at=%08X: instruction %08X, expected %08X (other game version?)\n",
+                             rewrite.c_str(), address, word, expect);
+                return patches;
+            }
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->task_rows.size() >= taskwait::kMaxRows) throw std::runtime_error("too many TaskWait/TaskSignal rows");
+            row.trampoline = taskwait::kTrampolineBase + 4 * static_cast<uint32_t>(state->task_rows.size());
+            state->task_rows[address] = row;
+        }
+        patches.emplace_back(address, thunk);
+        std::fprintf(stderr, "TASK-WAIT %s on at=%08X trampoline=%08X spec=%.*s\n", rewrite.c_str(), address,
+                     row.trampoline, static_cast<int>(spec.size()), spec.data());
+        return patches;
+    }
     if (thunk == &leaf_hook) {
         const leaf::Params p = leaf::parse(spec);  // validate even when off
         const int mode = leaf::mode();
         if (mode == 0) {
+            return patches;
+        }
+        if (!leaf::verify_pattern(p, impl_->memory, address)) {
+            std::fprintf(stderr, "LEAF-HLE NOT installed at=%08X: guest code is not the pattern of %.*s\n",
+                         address, static_cast<int>(spec.size()), spec.data());
             return patches;
         }
         leaf::Params pp = p;
@@ -1044,6 +1189,15 @@ std::vector<uint32_t> native_hook_addresses(uint32_t address,
     }
     if (thunk == &cheat_reg) {
         (void)cheats::parse_reg_edit(spec);  // gate-independent, like Lz11Loop
+        return {address};
+    }
+    if (thunk == &bpe_loop) {
+        (void)bpe::parse(spec);  // gate-independent
+        return {address};
+    }
+    if (thunk == &task_wait_hook) {
+        if (taskwait::is_signal_hook(spec)) (void)taskwait::parse_signal(spec);  // gate-independent
+        else (void)taskwait::parse_wait(spec);
         return {address};
     }
     if (thunk == &leaf_hook) {

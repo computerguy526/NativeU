@@ -911,6 +911,44 @@ void test_yoshi_fast_profile() {
     }
 }
 
+// nxspeed: yoshi-nx (Switch) = yoshi-fast minus the Metal-only / key-changing rows, with the Switch memory and
+// thread choices; every yoshi correctness row is kept.
+void test_yoshi_nx_profile() {
+    if (!title_config_present("yoshi-eu-v16.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/yoshi-eu-v16.toml";
+    const auto plain = title_profile_vars("yoshi", path.c_str());
+    const auto fast = title_profile_vars("yoshi-fast", path.c_str());
+    const auto nx = title_profile_vars("yoshi-nx", path.c_str());
+    test::require(nx.found && nx.error.empty(), "yoshi-nx parses");
+    for (const auto& [k, v] : plain.vars) {
+        if (k == "NWIIU_AUDIO_WALL_CLOCK") continue;  // nxbest3: the one Switch exception, checked below
+        test::require(has(nx.vars, k.c_str(), v.c_str()), "yoshi-nx keeps every yoshi row: " + k);
+    }
+    // nxbest3: swap-clock audio (wall clock = 91 AX callbacks per slow Switch frame) and no guest scan-buffer copy
+    test::require(has(nx.vars, "NWIIU_AUDIO_WALL_CLOCK", "0") && has(nx.vars, "NWIIU_SCAN_GUEST_SKIP", "1"),
+                  "yoshi-nx: swap-clock audio, guest scan copy skipped");
+    test::require(!has(plain.vars, "NWIIU_SCAN_GUEST_SKIP", "1") && !has(fast.vars, "NWIIU_SCAN_GUEST_SKIP", "1"),
+                  "the Mac yoshi profiles keep the guest scan copy");
+    // the speed rows of yoshi-fast carry over unless the Switch profile names them
+    static const char* const kSwitchRows[] = {"NWIIU_SHADER_OPTIMIZE", "NWIIU_MSL_SCALAR_REGS",
+        "NWIIU_METAL_PARALLEL_STAGES", "NWIIU_RENDER_THREAD_RING", "NWIIU_TEX_PRELOAD_THREADS", "NWIIU_SCAN_SKIP_DRC",
+        "NWIIU_AUDIO_WALL_CLOCK"};
+    for (const auto& [k, v] : fast.vars) {
+        bool switch_row = false;
+        for (const char* r : kSwitchRows) switch_row = switch_row || k == r;
+        if (!switch_row) test::require(has(nx.vars, k.c_str(), v.c_str()), "yoshi-nx keeps yoshi-fast row: " + k);
+    }
+    test::require(has(nx.vars, "NWIIU_SHADER_OPTIMIZE", "0") && has(nx.vars, "NWIIU_MSL_SCALAR_REGS", "0"),
+                  "yoshi-nx: no shader-module changes (offline DKSH keyed by the plain SPIR-V)");
+    test::require(has(nx.vars, "NWIIU_RENDER_THREAD", "1") && has(nx.vars, "NWIIU_HOST_THREADS", "0") &&
+                      has(nx.vars, "NWIIU_RENDER_THREAD_RING", "256"),
+                  "yoshi-nx: live render thread with a small ring");
+    test::require(has(nx.vars, "NWIIU_NATIVE_CHAIN", "2") && has(nx.vars, "NWIIU_BLOCK_CHAIN", "1") &&
+                      has(nx.vars, "NWIIU_GPU_BATCH", "2") && has(nx.vars, "NWIIU_SCAN_SKIP_DRC", "1"),
+                  "yoshi-nx: chained runner rows, batched GPU submits, no GamePad readback");
+    test::require(has(nx.vars, "NWIIU_SWAP_PACE", "1"), "yoshi-nx is paced");
+}
+
 // wp12: unpaced play is harvest-only. No built-in profile and no shipped title config (every
 // [env_profile.*] of every configs/**/*.toml) sets NWIIU_HARVEST_UNPACED or NWIIU_SWAP_PACE=0, so
 // a shipped app can never run the game faster than real time.
@@ -1210,6 +1248,7 @@ int main() {
     test_unknown_and_empty();
     test_shared_fast_profiles();
     test_yoshi_fast_profile();
+    test_yoshi_nx_profile();
     test_no_shipped_unpaced_profile();
     test_color_splash();
     test_wwhd();

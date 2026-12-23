@@ -9,6 +9,7 @@
 #include "runtime/gx2_visibility.h"
 #include "runtime/gx2_aperture_fast.h"
 #include "runtime/swap_pacer.h"
+#include "runtime/frame_target.h"
 #include "runtime/display_list_arena.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_sampler_value.h"
@@ -415,6 +416,10 @@ public:
         attach_clock_tie();
     }
     SwapPacer* swap_pacer() { return pacer_.get(); }
+    // nxcount: host time the guest spent in pacing sleeps (vsync/swap sleeps + idle jumps), ns since start.
+    int64_t pace_wait_ns_total() const {
+        return pace_sleep_ns_ + (clock_tie_ ? clock_tie_->idle_sleep_ns() : 0);
+    }
     void attach_event_callback(void* context, Gx2EventCallback callback) {
         event_context_ = context;
         event_callback_ = callback;
@@ -520,6 +525,7 @@ public:
     uint64_t lazy_scan_deferred() const { return lazy_scan_deferred_; }
     uint64_t scan_copy_fast_count() const { return scan_copy_fast_count_; }
     uint64_t lazy_scan_flushes() const { return lazy_scan_flushes_; }
+    uint64_t scan_guest_skipped() const { return scan_guest_skipped_; }
     std::vector<std::pair<uint32_t, uint32_t>> take_texture_invalidates() {
         return std::exchange(pending_texture_invalidates_, {});
     }
@@ -702,6 +708,19 @@ private:
     void pace_stats(uint64_t flips);
     std::unique_ptr<SwapPacer> pacer_;
     bool pacer_resolved_{};
+    // nx30: NWIIU_NX_TARGET_FPS + NWIIU_FRAME_PIN_<fps> (runtime/frame_target.h). Off = one branch per swap.
+    void frame_target_on_swap(GuestMemory& memory);
+    uint32_t set_guest_swap_interval(uint32_t interval);
+    int frame_target_state_{};  // 0 unresolved, 1 off, 2 on
+    uint32_t frame_target_fps_{};
+    uint32_t frame_target_floor_{1};
+    bool frame_pinned_{};
+    uint32_t guest_swap_interval_{1};
+    std::vector<frametarget::Word> frame_pin_;
+    frametarget::Stats frame_pin_stats_{};
+    frametarget::Pace frame_pace_{};
+    int64_t frame_pace_t0_ns_{};
+    uint64_t frame_pace_last_log_{};
     int64_t pace_stat_wall_{};
     uint64_t pace_stat_flips_{};
     uint64_t pace_stat_vsyncs_{};
@@ -738,6 +757,13 @@ private:
     };
     std::array<LazyScan, 2> lazy_scan_{};
     std::array<bool, 2> lazy_scan_sticky_{};
+    // nxbest3 NWIIU_SCAN_GUEST_SKIP=1: the guest-memory scan copy is not made (the renderer presents from the GPU
+    // target); the last descriptor per target is kept and copied once if the title asks for GX2GetLastFrame, after
+    // which that target is eager again.
+    std::array<uint32_t, 2> skip_scan_descriptor_{};
+    std::array<bool, 2> skip_scan_sticky_{};
+    uint64_t scan_guest_skipped_{};
+    static bool scan_guest_skip_on();
     uint64_t lazy_scan_deferred_{};
     uint64_t lazy_scan_flushes_{};
     std::vector<HleHandler> display_list_handlers_;

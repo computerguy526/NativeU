@@ -2282,6 +2282,14 @@ void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
     memory_.write_bytes(scan.address, scan_scratch_, pc);
 }
 
+bool Gx2Runtime::scan_guest_skip_on() {
+    static const bool on = [] {
+        const char* value = NWII_CACHED_GETENV("NWIIU_SCAN_GUEST_SKIP");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
 int Gx2Runtime::scan_guest_lazy_level() {
     static const int level = [] {
         const char* value = NWII_CACHED_GETENV("NWIIU_SCAN_GUEST_LAZY");
@@ -3302,9 +3310,15 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         const std::vector<std::string>* names;
         double threshold;
         static uint64_t cpu_ns() {
+#if defined(NWIIU_PLATFORM_SWITCH)
+            // newlib on Horizon has no per-thread CPU clock; wall time is close enough for this diagnostic.
+            return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+#else
             timespec ts{};
             clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
             return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+#endif
         }
         static std::chrono::steady_clock::time_point now() {
             return std::chrono::steady_clock::now();
@@ -4213,6 +4227,8 @@ runtime.register_handler(
             // csrender F2: the frame's draws are finished before the flip
             // is paced, so no draw of this frame is in flight when the guest
             // starts the next one and the present stays on the vblank grid.
+            // nx30: pin the title's frame mode (NWIIU_NX_TARGET_FPS) before pacing this flip.
+            if (frame_target_state_ != 1) frame_target_on_swap(swap_memory);
             const timeline::Tag tag{state_.swap_count + 1,
                                     timeline::enabled() && render_live_ ? live_ticket_() : 0};
             if (timeline::enabled()) timeline::log("issue", tag, timeline::cpu(),
@@ -5497,7 +5513,12 @@ runtime.register_handler(
             // reports "no frame" and logs once so a title that reads it shows up.
             const bool skip_drc_guest =
                 std::getenv("NWIIU_SCAN_SKIP_DRC_GUEST") != nullptr;
-            if (!(skip_drc_guest && target == 4)) {
+            const int skip_index = target == 1 ? 0 : 1;
+            if (scan_guest_skip_on() && !skip_scan_sticky_[skip_index]) {
+                // nxbest3: no guest-memory copy (19.6 ms/frame on Switch hardware without the arena)
+                skip_scan_descriptor_[skip_index] = cpu.gpr[3];
+                ++scan_guest_skipped_;
+            } else if (!(skip_drc_guest && target == 4)) {
                 copy_color_buffer_to_scan(
                     cpu.gpr[3],
                     target == 1 ? state_.tv_scan_buffer : state_.drc_scan_buffer,
@@ -5552,6 +5573,16 @@ runtime.register_handler(
                                  MemoryAccess::read);
             }
 
+            // nxbest3 NWIIU_SCAN_GUEST_SKIP: make the skipped copy now and keep this target eager.
+            if (scan_guest_skip_on() && !skip_scan_sticky_[target == 1 ? 0 : 1]) {
+                const int index = target == 1 ? 0 : 1;
+                skip_scan_sticky_[index] = true;
+                if (skip_scan_descriptor_[index] != 0) {
+                    copy_color_buffer_to_scan(skip_scan_descriptor_[index], *scan, cpu.pc, index);
+                }
+                std::fprintf(stderr, "[gx2] GX2GetLastFrame(%u): scan target now eager (NWIIU_SCAN_GUEST_SKIP, %llu skipped)\n",
+                             target, static_cast<unsigned long long>(scan_guest_skipped_));
+            }
             // pmgmem: the returned texture points at the guest scan bytes;
             // flush, and keep this target eager from now on (the title may
             // hold the texture and expect fresh bytes every frame).
@@ -5625,8 +5656,7 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2SetSwapInterval", [this](CPUContext& cpu, GuestMemory&) {
-            if (pacer_ && state_.swap_interval != cpu.gpr[3]) pacer_->reset_phase();
-            state_.swap_interval = cpu.gpr[3];
+            set_guest_swap_interval(cpu.gpr[3]);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -6780,7 +6810,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2GetSwapInterval",
         [this](CPUContext& cpu, GuestMemory&) {
-            cpu.gpr[3] = state_.swap_interval;
+            // nx30: the game reads back what it set, not the target-fps floor.
+            cpu.gpr[3] = guest_swap_interval_;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -7052,6 +7083,80 @@ runtime.register_handler(
 
 namespace nwii::runtime {
 
+uint32_t Gx2Runtime::set_guest_swap_interval(uint32_t interval) {
+    guest_swap_interval_ = interval;
+    const uint32_t eff = frametarget::effective_interval(interval, frame_target_floor_, frame_pinned_);
+    if (pacer_ && state_.swap_interval != eff) pacer_->reset_phase();
+    state_.swap_interval = eff;
+    return eff;
+}
+
+// nx30: NWIIU_NX_TARGET_FPS=30|20 + the title's NWIIU_FRAME_PIN_<fps> row (runtime/frame_target.h).
+void Gx2Runtime::frame_target_on_swap(GuestMemory& memory) {
+    if (frame_target_state_ == 0) {
+        frame_target_state_ = 1;
+        frame_target_fps_ = frametarget::parse_target_fps(std::getenv("NWIIU_NX_TARGET_FPS"));
+        if (frame_target_fps_ == 0) return;
+        const std::string key = "NWIIU_FRAME_PIN_" + std::to_string(frame_target_fps_);
+        const char* row = std::getenv(key.c_str());
+        if (row == nullptr || *row == '\0') {
+            std::fprintf(stderr, "FRAMETARGET %u fps ignored: no %s row for this title (a swap-interval floor "
+                                 "alone would be slow motion)\n", frame_target_fps_, key.c_str());
+            return;
+        }
+        try {
+            frame_pin_ = frametarget::parse_pin(row);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FRAMETARGET %u fps ignored: %s\n", frame_target_fps_, e.what());
+            return;
+        }
+        frame_target_floor_ = frametarget::interval_floor(frame_target_fps_);
+        frame_pace_t0_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "FRAMETARGET on: %u fps, %zu pinned words, interval floor %u\n", frame_target_fps_,
+                     frame_pin_.size(), frame_target_floor_);
+        frame_target_state_ = 2;
+    }
+    const auto out = frametarget::apply(
+        frame_pin_,
+        [&memory](uint32_t a, uint32_t& v) {
+            try {
+                v = memory.read32(a, 0);
+                return true;
+            } catch (const GuestFault&) {
+                return false;
+            }
+        },
+        [&memory](uint32_t a, uint32_t v) {
+            try {
+                memory.write32(a, v, 0);
+            } catch (const GuestFault&) {
+            }
+        },
+        frame_pin_stats_);
+    const bool pinned = out == frametarget::Outcome::pinned;
+    if (pinned != frame_pinned_) {
+        frame_pinned_ = pinned;
+        set_guest_swap_interval(guest_swap_interval_);
+    }
+    frame_pace_.on_swap(state_.swap_interval);
+    const uint64_t n = frame_pin_stats_.swaps;
+    if (n == 1 || n - frame_pace_last_log_ >= 300) {
+        frame_pace_last_log_ = n;
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double wall = static_cast<double>(now - frame_pace_t0_ns_) * 1e-9;
+        std::fprintf(stderr,
+                     "FRAMETARGET swap=%llu pinned=%llu switched=%llu writes=%llu foreign=%llu interval=%u/%u "
+                     "game_s=%.1f wall_s=%.1f pace=%.3f\n",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(frame_pin_stats_.pinned),
+                     static_cast<unsigned long long>(frame_pin_stats_.switched),
+                     static_cast<unsigned long long>(frame_pin_stats_.writes),
+                     static_cast<unsigned long long>(frame_pin_stats_.foreign), state_.swap_interval,
+                     guest_swap_interval_, frame_pace_.game_s, wall, frame_pace_.pace(wall));
+    }
+}
+
 // NWIIU_SWAP_PACE=1 enables wall-clock vblank pacing (default off);
 // NWIIU_SWAP_PACE=0 (or unset) leaves swaps uncapped for benchmarking.
 // NWIIU_HARVEST_UNPACED=1 (harvest only) forces unpaced over SWAP_PACE=1.
@@ -7271,6 +7376,10 @@ void Gx2Runtime::state_io(state::Archive& ar) {
     ar.io(names);
     ar.io(recorded_display_lists_);
     if (ar.saving()) return;
+    // nxreview: GX2GetSwapInterval answers guest_swap_interval_ (nx30); a restored state brings its own interval
+    // (the frame pin, if on, re-applies its floor at the next swap).
+    guest_swap_interval_ = state_.swap_interval;
+    frame_pinned_ = false;
     replay_quarantine_.clear();
     for (const auto& [capacity, address] : quarantine) arena_add_free(capacity, address);
     g_synth.fast_cache.clear();

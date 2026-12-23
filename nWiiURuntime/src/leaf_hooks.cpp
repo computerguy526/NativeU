@@ -1,6 +1,8 @@
 #include "runtime/leaf_hooks.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -132,6 +134,44 @@ Outcome run_strlen(const Params& p, const CPUContext& cpu, const GuestMemory& m,
     o.cr0 = cr_signed(static_cast<int32_t>(byte), 0, cpu.xer);
     o.cr0_set = true;
     o.count = count;
+    o.ok = true;
+    return o;
+}
+
+// H: lhzx tmp,src,i; sthx tmp,dst,i; addi i,i,2; bdnz H (ctr = element count).
+// Reads every element and probes the destination before anything is written.
+constexpr uint64_t kCopyMaxElements = uint64_t{1} << 24;
+Outcome run_u16copy(const Params& p, const CPUContext& cpu, const GuestMemory& m,
+                    uint32_t hook, uint64_t limit) {
+    Outcome o;
+    const uint32_t ctr = cpu.ctr;
+    if (ctr == 0) return o;  // bdnz would wrap to 2^32 iterations: let the guest run
+    const uint32_t i0 = cpu.gpr[p.node], src = cpu.gpr[p.key], dst = cpu.gpr[p.dst];
+    const uint64_t budget = (limit + 3) / 4;  // whole iterations; at least one
+    const uint64_t k = std::min<uint64_t>(ctr, budget == 0 ? 1 : budget);
+    if (k > kCopyMaxElements) return o;
+    const uint64_t span = 2 * k;
+    if (uint64_t{i0} + span > 0xFFFFFFFFull || uint64_t{src} + i0 + span > 0x100000000ull ||
+        uint64_t{dst} + i0 + span > 0x100000000ull) {
+        return o;  // an address would wrap: the guest's arithmetic is modular
+    }
+    const uint32_t s0 = src + i0, d0 = dst + i0;
+    if (uint64_t{s0} < uint64_t{d0} + span && uint64_t{d0} < uint64_t{s0} + span) {
+        return o;  // overlapping ranges: element order matters, the guest runs
+    }
+    o.copy.resize(static_cast<size_t>(k));
+    for (uint64_t n = 0; n < k; ++n) {
+        o.copy[static_cast<size_t>(n)] = m.read16(s0 + static_cast<uint32_t>(2 * n), hook);
+    }
+    m.validate_range(d0, static_cast<uint32_t>(span), hook, MemoryAccess::write);
+    o.copy_dst = d0;
+    set(o, p.tmp, o.copy.back());
+    set(o, p.node, i0 + static_cast<uint32_t>(span));
+    o.ctr = ctr - static_cast<uint32_t>(k);
+    o.ctr_set = true;
+    o.count = 4 * k;
+    o.partial = k < ctr;
+    o.pc = o.partial ? hook : p.exit_a;
     o.ok = true;
     return o;
 }
@@ -354,7 +394,8 @@ Counters g_stats;
 
 bool is_leaf_hook(std::string_view name) {
     return name == "ExpHeapFitLoop" || name == "ExpHeapAddrLoop" ||
-           name == "StrlenLoop" || name == "ResDicFind";
+           name == "StrlenLoop" || name == "ResDicFind" ||
+           name == "U16CopyLoop";
 }
 
 Params parse(std::string_view spec) {
@@ -410,6 +451,26 @@ Params parse(std::string_view spec) {
             throw std::runtime_error("HLE hook '" + std::string(spec) +
                                      "': lbzu needs cur != r0 and cur != tmp");
         }
+    } else if (name == "U16CopyLoop") {
+        p.kind = Kind::u16copy;
+        p.key = parse_reg(take("src"), spec);
+        p.dst = parse_reg(take("dst"), spec);
+        p.node = parse_reg(take("i"), spec);
+        p.tmp = parse_reg(take("tmp"), spec);
+        p.exit_a = parse_addr(take("exit"), spec);
+        const uint32_t regs[4] = {p.key, p.dst, p.node, p.tmp};
+        for (int a = 0; a < 4; ++a) {
+            for (int b = a + 1; b < 4; ++b) {
+                if (regs[a] == regs[b]) {
+                    throw std::runtime_error("HLE hook '" + std::string(spec) +
+                                             "': registers must differ");
+                }
+            }
+        }
+        if (p.key == 0 || p.dst == 0) {
+            throw std::runtime_error("HLE hook '" + std::string(spec) +
+                                     "': lhzx/sthx base registers cannot be r0");
+        }
     } else if (name == "ResDicFind") {
         p.kind = Kind::resdic;
         p.exit_a = parse_addr(take("tail"), spec);
@@ -449,6 +510,123 @@ bool apply_heap_override(const char* list, uint32_t address, Params& p) {
     return applied;
 }
 
+namespace {
+// The NW4F ResDicPatricia::Find function (56 words) and its bit-test helper
+// (10 words). The `bl` at word 14 is compared by opcode and its target by
+// the helper words, so a re-linked copy matches wherever it sits.
+constexpr uint32_t kResDicWords[56] = {
+    0x7C0802A6, 0x90010004, 0x9421FFF8, 0xA183000C, 0x7C872378, 0x38C30008, 0x80030008,
+    0x55892036, 0x7CA42B78, 0x7CA6482E, 0x7C002840, 0x7D664A14, 0x4081004C, 0x7CE33B78,
+    0x48000001, 0x2C030000, 0x810B0000, 0x41820020, 0xA18B0006, 0x55802036, 0x7CA6002E,
+    0x7C082840, 0x7D660214, 0x4181FFD8, 0x4800001C, 0xA18B0004, 0x55802036, 0x7CA6002E,
+    0x7C082840, 0x7D660214, 0x4181FFBC, 0x800B0008, 0x2C000000, 0x38CB0008, 0x41820040,
+    0x7D460214, 0x800AFFFC, 0x7C002040, 0x392AFFFC, 0x4082002C, 0x38E7FFFF, 0x39890003,
+    0x8D0C0001, 0x8D270001, 0x7C084840, 0x4082000C, 0x28080000, 0x4082FFEC, 0x7D494051,
+    0x41820008, 0x39600000, 0x8001000C, 0x7C0803A6, 0x38210008, 0x7D635B78, 0x4E800020};
+constexpr uint32_t kResDicHelper[10] = {0x54A8E8FE, 0x54AA077E, 0x7C6C1B78, 0x7C082040,
+                                        0x38600000, 0x4C800020, 0x7C0C40AE, 0x7C095630,
+                                        0x552307FE, 0x4E800020};
+constexpr uint32_t kResDicBl = 14;      // word index of the `bl helper`
+constexpr uint32_t kResDicTail = 0xCC;  // epilogue block offset
+
+uint32_t u16copy_word(const Params& p, int n) {
+    switch (n) {
+    case 0: return (31u << 26) | (p.tmp << 21) | (p.key << 16) | (p.node << 11) | (279u << 1);  // lhzx
+    case 1: return (31u << 26) | (p.tmp << 21) | (p.dst << 16) | (p.node << 11) | (407u << 1);  // sthx
+    case 2: return (14u << 26) | (p.node << 21) | (p.node << 16) | 2u;                           // addi i,i,2
+    default: return 0x4200FFF4u;                                                                 // bdnz -12
+    }
+}
+
+template <class Fetch>
+bool resdic_matches(const Fetch& word) {  // word(addr) -> optional-like via bool + value
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < 56; ++i) {
+        if (!word(i * 4, w)) return false;
+        if (i == kResDicBl) {
+            if ((w & 0xFC000003u) != kResDicWords[i]) return false;
+            const int32_t disp = static_cast<int32_t>((w & 0x03FFFFFCu) << 6) >> 6;
+            uint32_t h = 0;
+            for (uint32_t k = 0; k < 10; ++k) {
+                if (!word(static_cast<uint32_t>(i * 4 + disp + 4 * k), h) || h != kResDicHelper[k]) {
+                    return false;
+                }
+            }
+        } else if (w != kResDicWords[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool verify_pattern(const Params& p, const GuestMemory& memory, uint32_t hook) {
+    try {
+        if (p.kind == Kind::u16copy) {
+            for (int n = 0; n < 4; ++n) {
+                if (memory.read32(hook + 4 * n, hook) != u16copy_word(p, n)) return false;
+            }
+            return true;
+        }
+        if (p.kind == Kind::resdic) {
+            if (p.exit_a != hook + kResDicTail) return false;
+            return resdic_matches([&](uint32_t off, uint32_t& w) {
+                w = memory.read32(hook + off, hook);
+                return true;
+            });
+        }
+    } catch (const GuestFault&) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<Hit> scan(const uint8_t* text, size_t size, uint32_t base) {
+    std::vector<Hit> hits;
+    const auto at = [&](uint64_t off, uint32_t& w) {
+        if (off + 4 > size) return false;
+        w = (uint32_t{text[off]} << 24) | (uint32_t{text[off + 1]} << 16) |
+            (uint32_t{text[off + 2]} << 8) | text[off + 3];
+        return true;
+    };
+    char buf[128];
+    for (uint64_t off = 0; off + 16 <= size; off += 4) {
+        uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        at(off, w0);
+        // lhzx tmp,src,i ... bdnz
+        if ((w0 & 0xFC0007FFu) == ((31u << 26) | (279u << 1))) {
+            Params p;
+            p.kind = Kind::u16copy;
+            p.tmp = (w0 >> 21) & 31;
+            p.key = (w0 >> 16) & 31;
+            p.node = (w0 >> 11) & 31;
+            at(off + 4, w1);
+            p.dst = (w1 >> 16) & 31;
+            at(off + 8, w2);
+            at(off + 12, w3);
+            const bool regs_ok = p.key != 0 && p.dst != 0 && p.key != p.dst && p.tmp != p.key &&
+                                 p.tmp != p.dst && p.node != p.tmp && p.node != p.key &&
+                                 p.node != p.dst;
+            if (regs_ok && w1 == u16copy_word(p, 1) && w2 == u16copy_word(p, 2) &&
+                w3 == u16copy_word(p, 3)) {
+                const uint32_t a = base + static_cast<uint32_t>(off);
+                std::snprintf(buf, sizeof buf, "U16CopyLoop(src=r%u,dst=r%u,i=r%u,tmp=r%u,exit=%08X)",
+                              p.key, p.dst, p.node, p.tmp, a + 16);
+                hits.push_back({a, buf});
+            }
+        }
+        if (w0 == kResDicWords[0] &&
+            resdic_matches([&](uint32_t o2, uint32_t& w) {
+                return at(static_cast<uint64_t>(static_cast<int64_t>(off) + static_cast<int32_t>(o2)), w);
+            })) {
+            const uint32_t a = base + static_cast<uint32_t>(off);
+            std::snprintf(buf, sizeof buf, "ResDicFind(tail=%08X)", a + kResDicTail);
+            hits.push_back({a, buf});
+        }
+    }
+    return hits;
+}
+
 std::vector<uint32_t> exits(const Params& p) {
     std::vector<uint32_t> out{p.exit_a};
     if (p.exit_b != 0) out.push_back(p.exit_b);
@@ -463,6 +641,7 @@ Outcome run(const Params& p, const CPUContext& cpu, const GuestMemory& memory,
         case Kind::addr: return run_addr(p, cpu, memory, hook, limit);
         case Kind::strlen_loop: return run_strlen(p, cpu, memory, hook, limit);
         case Kind::resdic: return run_resdic(p, cpu, memory, hook);
+        case Kind::u16copy: return run_u16copy(p, cpu, memory, hook, limit);
         }
     } catch (const GuestFault&) {
         // The guest code faults at the same read; let it, precisely.
@@ -474,10 +653,14 @@ void apply(const Outcome& o, CPUContext& cpu, GuestMemory& memory, uint32_t hook
     for (uint32_t i = 0; i < o.mem_n; ++i) {
         memory.write32(o.mem_at[i], o.mem_value[i], hook);
     }
+    for (size_t n = 0; n < o.copy.size(); ++n) {
+        memory.write16(o.copy_dst + static_cast<uint32_t>(2 * n), o.copy[n], hook);
+    }
     for (uint32_t m = o.gpr_mask; m != 0; m &= m - 1) {
         const int i = __builtin_ctz(m);
         cpu.gpr[i] = o.gpr[i];
     }
+    if (o.ctr_set) cpu.ctr = o.ctr;
     if (o.cr0_set) cpu.cr[0] = o.cr0;
     if (o.ca_clear) cpu.xer &= ~kXerCa;
     if (o.lr_set) cpu.lr = o.lr;

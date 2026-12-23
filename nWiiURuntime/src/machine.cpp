@@ -2,6 +2,9 @@
 #include "runtime/code_patch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/guest_cores_policy.h"
+#include "runtime/host_notify.h"
+#include "runtime/guest_cores.h"
 #include "runtime/cafe_turn_budget.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/frame_cost.h"
@@ -9,9 +12,11 @@
 #include "runtime/idle_skip.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
+#include "runtime/thread_dump_request.h"
 #include <map>
 
 #include <algorithm>
+#include <unordered_map>
 #include <string_view>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +25,7 @@
 #include <cstring>
 #include <chrono>
 #include <iostream>
+#include <sstream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -64,13 +70,23 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     current_ = nullptr;
     slice_start_instruction_count_ = 0;
     current_core_ = 0;
-    if (const char* host_threads = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
-        host_threads != nullptr) {
-        // 1 = on with one host thread per Cafe core (3); 2/3 = that many host
-        // threads sharing the 3 cores; 0/unset = cooperative (reference).
-        const unsigned long value = std::strtoul(host_threads, nullptr, 10);
-        host_thread_count_ =
-            value == 0 ? 0 : (value == 1 || value > 3 ? 3 : static_cast<uint32_t>(value));
+    // multicore: NWIIU_GUEST_CORES=1 (default, cooperative reference) | 2 | 3 host threads for the Cafe cores;
+    // the legacy NWIIU_HOST_THREADS (1 = 3 threads, 2/3, 0) only when GUEST_CORES is unset (guest_cores.h).
+    host_thread_count_ = guestcores::host_threads_from(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"),
+                                                       NWII_CACHED_GETENV("NWIIU_HOST_THREADS"));
+    if (guestcores::from_guest_cores_word(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"))) {
+        // The serial fast paths in the shard headers (integer regions, counted copies) read the legacy word on
+        // their first use, which is after this point. multicore2: with parallel cores they stay on (word 0) unless
+        // a page watch can be installed or NWIIU_GUEST_CORES_FAST=0 (guest_cores_policy.h); overrides a profile's =0.
+        const bool fast = guestcores::serial_fast_paths_ok(std::getenv("NWIIU_GUEST_CORES_FAST"),
+                                                           std::getenv("NWIIU_SO_GUEST_SYNC"),
+                                                           std::getenv("NWIIU_SO_AUDIT"));
+        const unsigned word = guestcores::shard_host_threads_word(host_thread_count_, fast);
+        setenv("NWIIU_HOST_THREADS", std::to_string(word).c_str(), 1);
+        if (host_thread_count_ != 0) {
+            std::fprintf(stderr, "GUEST-CORES %u host threads, shard fast paths %s\n", host_thread_count_,
+                         word == 0 ? "on" : "off");
+        }
     }
     // NWIIU_STARVE_GUARD_MS=<ms> (default off): see select_ready. Read per
     // Machine (not cached) so tests can construct machines with and without.
@@ -88,7 +104,9 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     misc_.register_handlers(cafe_runtime_);
     filesystem_.set_async_post(
         [this](uint32_t queue, uint32_t message, uint32_t pc) {
-            return coreinit_.post_message(queue, message, pc);
+            const bool posted = coreinit_.post_message(queue, message, pc);
+            coreinit_.park_event(0);  // nxpark: FS async completion
+            return posted;
         });
     filesystem_.set_async_callback(
         [this](uint32_t function, uint32_t client, uint32_t block,
@@ -111,6 +129,15 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     // map60: NWIIU_CODE_PATCH_<NAME> rows enabled by NWIIU_<NAME>=1 (runtime/code_patch.h);
     // nothing without them. Before any guest thread runs.
     code_patch::install_from_env(image_.memory);
+    // nxtaskwait: TaskWait / TaskSignal rows hand idle workers and signals to
+    // a per-row HLE trampoline (Cafe waits need the scheduler and its gate).
+    for (const TaskRow& row : native_hooks_.task_rows()) {
+        if (!image_.imports.emplace(row.trampoline, ImportTarget{"nwiiu", row.signal ? "TaskSignal" : "TaskWait"}).second)
+            throw std::runtime_error("TaskWait trampoline address collision");
+        executor_.register_hle(row.trampoline, [this, row](CPUContext& cpu, GuestMemory&) {
+            return row.signal ? coreinit_.task_signal(cpu, row) : coreinit_.task_wait_park(cpu, row);
+        });
+    }
 
     CPUContext main;
     initialize_cpu(image_, main);
@@ -292,6 +319,7 @@ void Machine::finish_thread(Thread& target) {
     target.wait_object = 0;
     coreinit_.set_thread_state(target.address, abi::kThreadMoribund);
     wake_waiters(target.address + abi::kOsThreadExitValueOffset);
+    coreinit_.park_event(target.address);  // nxpark: a thread exit ends parked polls on it
 }
 
 bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_only) {
@@ -355,6 +383,15 @@ uint32_t Machine::active_thread_count() const {
 
 extern std::atomic<bool> nwii_ring_dump_req;
 static std::atomic<bool> g_dump_threads_req{false};
+// nxreview: another host thread asked for a dump (thread_dump_mailbox); runs where this thread owns the scheduler
+// state (run loop top; host_worker under the HLE gate).
+void service_thread_dump_request(const Machine& machine) {
+    thread_dump_mailbox().service([&machine] {
+        std::ostringstream os;
+        machine.dump_threads(os);
+        return os.str();
+    });
+}
 void Machine::dump_threads(std::ostream& output) const {
     for (const auto& item : threads_) {
         // Other host cores may be updating a running CPU context. Scheduler
@@ -471,6 +508,27 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         cross_core_wake_ = 0;
     }
 
+    // nxover: one pass collects the ready threads (in threads_ order, so ties break exactly as before); the up to six
+    // per-core tries and the starve guard then look at that short list instead of re-walking every Thread (each a
+    // ~1 KiB CPUContext apart: one cache miss per thread per walk). macOS sample on the Yoshi motorbike had
+    // select_ready at ~9 % of the guest thread. Every eligible() test starts with state == ready, so the result is
+    // the same; nothing in the loop changes a thread's state.
+    static thread_local std::vector<Thread*> ready;
+    ready.clear();
+    for (auto& candidate : threads_) {
+        if (candidate.state == ThreadState::ready) ready.push_back(&candidate);
+    }
+    if (ready.empty()) {
+        // every try would find nothing: advance the rotation exactly as six empty tries do
+        for (uint32_t tried = 0; tried < 6; ++tried) {
+            scheduled_threads_[scheduler_slot_++] = 0;
+            if (scheduler_slot_ == scheduled_threads_.size()) {
+                scheduler_slot_ = 0;
+                scheduled_threads_.fill(0);
+            }
+        }
+        return nullptr;
+    }
     constexpr std::array<uint32_t, 3> core_order{1, 0, 2};
     for (uint32_t tried = 0; tried < 6; ++tried) {
         const uint32_t core = core_order[scheduler_slot_ % core_order.size()];
@@ -484,7 +542,8 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
                              candidate.address) == scheduled_threads_.end();
         };
         Thread* selected = nullptr;
-        for (auto& candidate : threads_) {
+        for (Thread* candidate_ptr : ready) {
+            auto& candidate = *candidate_ptr;
             if (!eligible(candidate)) {
                 continue;
             }
@@ -509,7 +568,8 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
         if (selected != nullptr && starve_guard_ticks_ != 0) {
             const uint64_t now = current_time_ticks();
             Thread* starved = nullptr;
-            for (auto& candidate : threads_) {
+            for (Thread* candidate_ptr : ready) {
+            auto& candidate = *candidate_ptr;
                 if (!eligible(candidate) || candidate.priority <= selected->priority ||
                     now < candidate.ready_tick ||
                     now - candidate.ready_tick < starve_guard_ticks_) {
@@ -548,6 +608,59 @@ void Machine::enqueue(Thread& candidate) {
     if (candidate.state == ThreadState::waiting) {
         trace_movie_thread(candidate, "wake");
     }
+    // nxbootmc NWIIU_THREAD_CORE (guest_cores_policy.h): scheduler-side core override for named threads.
+    // nximport: rules may also match the entry point or the thread name (entry=<hex>:<core>, name=<text>:<core>).
+    static const auto thread_rules = [] {
+        auto v = guestcores::parse_thread_core_rules(std::getenv("NWIIU_THREAD_CORE"));
+        for (const auto& r : v) {
+            if (r.kind == guestcores::ThreadCoreRule::name)
+                std::fprintf(stderr, "THREAD-CORE name=%s -> Cafe core %u\n", r.text.c_str(), r.core);
+            else
+                std::fprintf(stderr, "THREAD-CORE %s%08X -> Cafe core %u\n",
+                             r.kind == guestcores::ThreadCoreRule::entry ? "entry=" : "", r.value, r.core);
+        }
+        return v;
+    }();
+    if (!thread_rules.empty()) {
+        static const bool guest_keys = std::any_of(thread_rules.begin(), thread_rules.end(), [](const auto& r) {
+            return r.kind != guestcores::ThreadCoreRule::address;
+        });
+        int core = guestcores::match_thread_core(thread_rules, candidate.address, 0, nullptr);
+        if (core < 0 && guest_keys) {
+            // Entry and name pointer are read per enqueue (two guest words); the name text only when the pair
+            // changed (a new thread at a recycled address, or OSSetThreadName after the first enqueue).
+            struct Seen { uint32_t entry, name_ptr; int core; };
+            static std::unordered_map<uint32_t, Seen> seen;
+            uint32_t entry = 0, name_ptr = 0;
+            try {
+                entry = image_.memory.read32(candidate.address + abi::kOsThreadEntryOffset, 0);
+                name_ptr = image_.memory.read32(candidate.address + abi::kOsThreadNameOffset, 0);
+            } catch (const GuestFault&) {
+            }
+            auto it = seen.find(candidate.address);
+            if (it == seen.end() || it->second.entry != entry || it->second.name_ptr != name_ptr) {
+                char name[64] = {};
+                try {
+                    for (uint32_t i = 0; name_ptr != 0 && i + 1 < sizeof name; ++i) {
+                        const auto c = static_cast<char>(image_.memory.read8(name_ptr + i, 0));
+                        if (c == '\0') break;
+                        name[i] = c;
+                    }
+                } catch (const GuestFault&) {
+                }
+                const int found = guestcores::match_thread_core(thread_rules, candidate.address, entry, name);
+                if (found >= 0)
+                    std::fprintf(stderr, "THREAD-CORE thread %08X entry=%08X name=%s -> Cafe core %d\n",
+                                 candidate.address, entry, name[0] != '\0' ? name : "-", found);
+                it = seen.insert_or_assign(candidate.address, Seen{entry, name_ptr, found}).first;
+            }
+            core = it->second.core;
+        }
+        if (core >= 0) {
+            candidate.affinity = static_cast<uint8_t>(1u << core);
+            candidate.pinned_core = 0xFF;
+        }
+    }
     candidate.state = ThreadState::ready;
     candidate.wait_object = 0;
     candidate.sleeping = false;
@@ -557,6 +670,10 @@ void Machine::enqueue(Thread& candidate) {
     }
     coreinit_.set_thread_state(candidate.address, abi::kThreadReady);
     if (host_ != nullptr) {
+        // multicore2: wake only the idle workers that can run it (a queued callback may borrow any thread).
+        hostnotify::t_cores = pending_callbacks_.empty()
+                                  ? hostnotify::cores_of(candidate.affinity, candidate.pinned_core)
+                                  : hostnotify::kAll;
         notify_host_threads();
     }
 }
@@ -754,6 +871,14 @@ void Machine::queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
     callback.extra_arguments = {r4, r5};
     callback.extra_arguments_set = true;
     callback.r6_argument = r6;
+}
+
+uint32_t Machine::pending_audio_frames() const {
+    uint32_t n = 0;
+    for (const auto& pending : pending_callbacks_)
+        n += pending.audio_stage == CafeRuntime::AudioCallbackStage::begin &&
+             pending.audio_generation == cafe_runtime_.audio_generation();
+    return n;
 }
 
 void Machine::queue_audio_callback(uint32_t function,
@@ -988,6 +1113,9 @@ bool Machine::return_from_callback() {
     } else {
         cafe_runtime_.capture_audio_frame(active_callback_->argument);
     }
+    // nxpark: an FS async completion callback (queue_callback_args4) has now run; what it published (request
+    // state words, flags) may end a parked poll. Audio / alarm callbacks are not events (too frequent).
+    const bool fs_completion = active_callback_->r6_argument.has_value();
     const uint64_t instruction_count = current_->cpu.instruction_count;
     current_->cpu = std::move(*callback_saved_context_);
     current_->cpu.instruction_count = instruction_count;
@@ -995,6 +1123,7 @@ bool Machine::return_from_callback() {
     active_callback_.reset();
     callback_thread_address_ = 0;
     enqueue(*current_);
+    if (fs_completion) coreinit_.park_event(0);
     return true;
 }
 
@@ -1232,6 +1361,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
     (void)sig_dump_on;
     while (executed < global_instruction_budget) {
         if (g_dump_threads_req.exchange(false)) { std::cerr << "THREADDUMP\n"; dump_threads(std::cerr); std::cerr << std::dec; }
+        service_thread_dump_request(*this);  // nxreview: cross-thread dump requests (runtime/thread_dump_request.h)
         wake_elapsed_sleepers();
         fire_due_alarms();
         current_ = select_ready();

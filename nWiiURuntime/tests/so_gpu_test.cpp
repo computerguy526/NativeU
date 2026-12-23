@@ -6,6 +6,7 @@
 #include "runtime/so_batch.h"
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/latte_shader.h"
+#include "runtime/latte_so_gather.h"
 #include "test_support.h"
 
 #include <cstdio>
