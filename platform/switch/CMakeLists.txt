@@ -194,6 +194,11 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS
-        "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
+    # nxpin5: -DNWIIU_NX_CODEGEN_TAG=<tag> (the export's codegen flavour, e.g. tiers+pinned) goes on the boot features: line.
+    set(NWIIU_NX_CODEGEN_TAG "" CACHE STRING "codegen flavour named on the boot features: line (empty = not printed)")
+    set(nx_main_defs "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
+    if(NWIIU_NX_CODEGEN_TAG)
+        list(APPEND nx_main_defs "NWIIU_NX_CODEGEN_TAG=\"${NWIIU_NX_CODEGEN_TAG}\"")
+    endif()
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS "${nx_main_defs}")
 endif()

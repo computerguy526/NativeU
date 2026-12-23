@@ -24,6 +24,13 @@ int main() {
     req(nwii::nx::features::line(get).find(" splash bench=BPEA |") != std::string::npos, "EXIT_SWAP=0 does not force splash off");
     env["NWIIU_EXIT_SWAP"] = "4600";
     req(nwii::nx::features::line(get).find("splash(off:scripted)") != std::string::npos, "EXIT_SWAP>0 forces splash off");
+    // nxpin5: codegen tag first, pinned_entry word last
+    req(nwii::nx::features::line(get, "tiers+pinned").find("features: codegen=tiers+pinned bpe ") == 0, "codegen tag first");
+    req(nwii::nx::features::line(get, "") == nwii::nx::features::line(get), "empty codegen tag = unchanged line");
+    req(nwii::nx::features::line(get).find(" pinned_entry") > nwii::nx::features::line(get).find("| off:"), "pinned_entry off when unset");
+    env["NWIIU_PINNED_ENTRY"] = "1";
+    l = nwii::nx::features::line(get);
+    req(l.find(" bench=BPEA pinned_entry |") != std::string::npos, "pinned_entry on, last word");
     if (!fails) std::printf("nx_features_line_test: ok\n");
     return fails ? 1 : 0;
 }
