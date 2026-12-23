@@ -1253,8 +1253,29 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         }();
                         const uint32_t downs = (min_reads != 0 && fast_pad_downs_ != nullptr && !script_only)
                             ? fast_pad_downs_->exchange(0, std::memory_order_acquire) : 0u;
-                        const uint32_t host_buttons =
-                            pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
+                        // nxlatch: NWIIU_PAD_LATCH_FRAMES=n: every press edge is a queued press held for >= n
+                        // whole game frames (swap count) then released for one; replaces the read-counting stretch.
+                        static const unsigned latch_frames = [] {
+                            const char* v = NWII_CACHED_GETENV("NWIIU_PAD_LATCH_FRAMES");
+                            const unsigned n = v ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : 0u;
+                            if (n != 0) std::fprintf(stderr, "PAD-LATCH-FRAMES n=%u (frame press latch on)\n", n);
+                            return n;
+                        }();
+                        uint32_t host_buttons;
+                        if (latch_frames != 0 && !pro_only) {
+                            uint8_t counts[32];
+                            const bool have_counts = fast_pad_down_counts_ != nullptr && !script_only;
+                            if (have_counts) {
+                                for (int i = 0; i < 32; ++i)
+                                    counts[i] = fast_pad_down_counts_[i].exchange(0, std::memory_order_acquire);
+                            }
+                            host_buttons = script_only ? 0u
+                                : frame_latch_.apply(host.buttons, have_counts ? counts : nullptr, input_swap,
+                                                     latch_frames);
+                        } else {
+                            host_buttons =
+                                pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
+                        }
                         uint32_t held = host_buttons | scripted;
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)

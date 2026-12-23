@@ -107,4 +107,79 @@ struct PressStretch {
     }
 };
 
+// nxlatch: frame-based press latch (NWIIU_PAD_LATCH_FRAMES=n, 0/unset = off). The title detects a press as an edge
+// between its own frames, so at 5-6 fps a frame lasts ~200 ms and a tap that is released before the game's next
+// poll, or that only the pad thread saw, is lost. PressStretch counts reads (a game that reads VPAD three times
+// per frame burns its latch inside one frame). Here every press edge becomes a queued press that is reported held
+// for at least n whole game frames (frame = swap count change, with a read-count fallback for loops that do not
+// swap) and is followed by at least one released frame; further queued presses play out one per held+release
+// frame pair, so press-release-press inside one slow frame gives two presses over successive frames. Physical
+// holds longer than that stay held and release at once. Pure; unit tested (pad_frame_latch_test).
+struct FrameLatch {
+    static constexpr unsigned kMaxQueue = 4;
+    static constexpr unsigned kMaxReadsPerFrame = 24;  // no swap for this many reads: treat as a new frame
+    enum Phase : uint8_t { idle, hold, gap };
+    struct Btn {
+        Phase phase{idle};
+        uint8_t q{0};
+        uint8_t adv{0};
+    };
+    Btn btn[32]{};
+    uint32_t prev{0};
+    uint32_t unc{0};  // held edges seen without a pad-thread count yet (the count may arrive one read later)
+    uint32_t frame{0};
+    bool have_frame{false};
+    unsigned reads_in_frame{0};
+
+    // held: host buttons now; counts: pad-thread press counts since the previous read (nullable); frame: guest swap
+    // count; min_frames: hold length (>=1).
+    uint32_t apply(uint32_t held, const uint8_t* counts, uint32_t frame_id, unsigned min_frames) {
+        if (min_frames == 0) { prev = held; return held; }
+        const bool advanced = !have_frame || frame_id != frame || reads_in_frame >= kMaxReadsPerFrame;
+        if (advanced) { frame = frame_id; reads_in_frame = 0; }
+        have_frame = true;
+        ++reads_in_frame;
+        const uint8_t nf = static_cast<uint8_t>(min_frames > 255 ? 255 : min_frames);
+        uint32_t out = 0;
+        for (int b = 0; b < 32; ++b) {
+            const uint32_t m = 1u << b;
+            Btn& s = btn[b];
+            const bool h = (held & m) != 0;
+            const bool edge = h && !(prev & m);
+            const unsigned n = counts != nullptr ? counts[b] : 0u;
+            unsigned add = 0;
+            if (counts == nullptr) {
+                add = edge ? 1u : 0u;
+            } else if (n > 0) {
+                // a count for a press whose held edge already went by on the previous read is not a new press
+                add = (!edge && h && (unc & m)) ? 0u : n;
+                unc &= ~m;
+            } else if (edge) {
+                add = 1;
+                unc |= m;
+            } else {
+                unc &= ~m;
+            }
+            if (add != 0) s.q = static_cast<uint8_t>(s.q + add > kMaxQueue ? kMaxQueue : s.q + add);
+            const bool was_hold = s.phase == hold;
+            if (s.phase == gap && advanced) s.phase = idle;
+            if (s.phase == idle) {
+                if (s.q > 0) { --s.q; s.phase = hold; s.adv = 0; }
+                else if (h) out |= m;  // a hold that started before the latch saw an edge
+            }
+            if (s.phase == hold) {
+                if (was_hold && advanced && s.adv < 255) ++s.adv;
+                if (s.adv < nf || (h && s.q == 0)) {
+                    out |= m;
+                } else {
+                    s.phase = s.q > 0 ? gap : idle;
+                    s.adv = 0;
+                }
+            }
+        }
+        prev = held;
+        return out;
+    }
+};
+
 }  // namespace nwii::runtime

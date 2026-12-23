@@ -70,6 +70,7 @@ public:
     // at read time, lock-free. nullptr = off (the main sample only).
     void set_fast_pad(const SeqLatch<VpadInput>* latch) { fast_pad_ = latch; }
     void set_fast_pad_downs(std::atomic<uint32_t>* downs) { fast_pad_downs_ = downs; }
+    void set_fast_pad_down_counts(std::atomic<uint8_t>* counts) { fast_pad_down_counts_ = counts; }
     // The host pad as the guest sees it now (main sample merged with the fast one).
     VpadInput host_pad_sample() const;
     // nu-pad: stick -> hold bits for one VPADRead (VPAD_STICK_{L,R}_EMULATION_*
@@ -174,6 +175,8 @@ private:
     SeqLatch<VpadInput> vpad_latch_;
     const SeqLatch<VpadInput>* fast_pad_{};
     std::atomic<uint32_t>* fast_pad_downs_{};  // nxinput: pad-thread press edges
+    std::atomic<uint8_t>* fast_pad_down_counts_{};  // nxlatch: pad-thread press counts per button
+    FrameLatch frame_latch_;                   // nxlatch: NWIIU_PAD_LATCH_FRAMES (guest thread)
     PressStretch press_stretch_;               // nxinput: NWIIU_PAD_MIN_READS (guest thread)
     stick_dpad::Pair stick_state_;
     stick_dpad::State kpad_pro_dpad_state_;

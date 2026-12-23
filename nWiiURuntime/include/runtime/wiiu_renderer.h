@@ -283,6 +283,7 @@ public:
         // latest state lock-free (NWIIU_PAD_THREAD=0 = sample on this thread).
         cafe_.set_fast_pad(input_controls_.fast_latch());
         cafe_.set_fast_pad_downs(input_controls_.fast_downs());  // nxinput (NWIIU_PAD_MIN_READS)
+        cafe_.set_fast_pad_down_counts(input_controls_.fast_down_counts());  // nxlatch (NWIIU_PAD_LATCH_FRAMES)
         gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
