@@ -228,7 +228,15 @@ public:
         }
         bumps_[src].fetch_add(1, std::memory_order_relaxed);
         pages_bumped_.fetch_add(last - first + 1, std::memory_order_relaxed);
+        if (observer_ != nullptr) [[unlikely]] observer_(observer_ctx_, address, size, src);
         return g;
+    }
+    // tests only (revA): called on the bumping thread after every ranged bump,
+    // so a test can check that the bytes had already landed when it happened.
+    using Observer = void (*)(void* ctx, uint32_t address, uint64_t size, Source src);
+    void set_observer_for_test(Observer fn, void* ctx) {
+        observer_ctx_ = ctx;
+        observer_ = fn;
     }
     // nxL1 diag NWIIU_NX_GEN_WHO=1: remember which source bumped each page last,
     // so a range that is never reused can name its writer (range_who). Call
@@ -323,6 +331,8 @@ private:
     std::atomic<uint64_t> pages_bumped_{};
     std::atomic<uint8_t> inval_policy_{0};
     std::atomic<uint64_t> inv_all_mode_[kInvModeMask + 1]{};
+    Observer observer_{};
+    void* observer_ctx_{};
 };
 
 // The process-wide map (null = off). Set once by the renderer before it
@@ -403,6 +413,9 @@ inline const char* address_class(uint32_t a) {
 class Store {
 public:
     static constexpr uint64_t kMiss = ~uint64_t{0};
+    // content_gen of a block whose bytes no generation names (verify refill after an
+    // unnotified write). Above Map::kLimit, so never a real generation.
+    static constexpr uint32_t kNoLabel = ~uint32_t{0};
     static constexpr uint32_t kMinShift = 8;   // 256 B
     static constexpr uint32_t kMaxShift = 20;  // 1 MiB
     static constexpr uint32_t kClasses = kMaxShift - kMinShift + 1;
@@ -479,9 +492,17 @@ public:
                     // the reuse would have been stale: new block with the fresh bytes
                     retire(e->block, e->last_ticket);
                     e->block = kNone;
-                    return fill_entry(e, cls, size, gen, ticket, completed, [&](uint8_t* d) {
+                    const uint64_t o = fill_entry(e, cls, size, gen, ticket, completed, [&](uint8_t* d) {
                         std::memcpy(d, scratch_.data(), size);
                     });
+                    // revA: `gen` already named the stale bytes (an unnotified write did not move
+                    // it), so it cannot name these: no label until the generation moves (a scan
+                    // memo keyed by content_gen would otherwise serve the stale bytes' result).
+                    if (o != kMiss) {
+                        e->content_gen = kNoLabel;
+                        if (content_gen) *content_gen = kNoLabel;
+                    }
+                    return o;
                 }
             }
             e->last_ticket = ticket;

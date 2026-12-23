@@ -2276,7 +2276,10 @@ void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
         uint8_t* dst = memory_.checked_span(
             scan.address, static_cast<uint32_t>(scan_size), pc, MemoryAccess::write);
         if (src != nullptr && dst != nullptr) {
-            memory_.mark_written(scan.address, static_cast<uint32_t>(scan_size));
+            // revA: pages first (residency, before the direct writes), the nxgen bump only after the
+            // bytes landed (below): bumped first, a reader could label the old bytes with the new
+            // generation (write_gen.h: generation read before the copy).
+            memory_.mark_pages_written(scan.address, static_cast<uint32_t>(scan_size));
             static const bool quads = [] {
                 const char* v = NWII_CACHED_GETENV("NWIIU_SCAN_QUADS");
                 return v && v[0] == '1' && v[1] == 0;
@@ -2288,6 +2291,7 @@ void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
                 scan_apply_offsets_parallel(table.data(), src, dst, scan.width,
                                             scan.height, scan.pitch, bgra, kScanCopyBands);
             }
+            wgen::note_write(scan.address, scan_size, wgen::kSrcMemWrite);
             ++scan_copy_fast_count_;
             return;
         }
