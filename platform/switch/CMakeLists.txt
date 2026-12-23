@@ -182,7 +182,7 @@ if(NWIIU_NX_GENERATED)
     if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
         file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
         file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
-            ".text : {\n  KEEP (*(.crt0))\n${nx_hot_sections}"
+            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n${nx_hot_sections}"
             # The runtime goes right after the tiers: a recompiled block calls it on every guest access (no
             # arena in an NRO), and from the front of a ~400 MB .text it would be out of CALL26 range at the end
             # (every call through a long-branch stub: A run 1, ~1.7 MB of stubs, slower than the base).
@@ -196,6 +196,12 @@ if(NWIIU_NX_GENERATED)
             "-Wl,--stub-group-size=0x2000000")
         set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_GENERATED}/hot_sections.ld)
         message(STATUS "nxcode: hot sections packed from ${NWIIU_NX_GENERATED}/hot_sections.ld")
+    else()
+        # nxfault: the exception-entry wrapper right after crt0 (see nx_fault_entry.cpp: no range veneer).
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
+            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n}\n")
+        target_link_options(yoshi_nx PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld")
     endif()
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
