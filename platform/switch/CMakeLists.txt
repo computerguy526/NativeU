@@ -60,7 +60,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_libs.cpp ${R}/dynamic_rpl.cpp ${R}/cafe_nfp.cpp ${R}/cafe_zlib.cpp ${R}/cafe_misc.cpp
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
-    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/flightrec.cpp
+    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/flightrec.cpp
     ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
