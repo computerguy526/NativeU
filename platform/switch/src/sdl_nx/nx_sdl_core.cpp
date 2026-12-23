@@ -2,6 +2,7 @@
 // time. Gamepad = libnx HID (nxm3, below); events and audio are inert here (audout comes later).
 #include "nx/audio_ring.h"
 #include "nx/fake_hid.h"
+#include "runtime/pad_read_stats.h"
 #include "nx/hid_map.h"
 #include "runtime/thread_role.h"
 #include "nx/nx_platform.h"
@@ -314,8 +315,8 @@ nwii::nx::SdlPadState g_pad_state;
 std::mutex g_pad_mutex;  // SDL_UpdateGamepads is called from the render and the fast pad threads
 
 nwii::nx::PadActivity g_pad_activity;      // under g_pad_mutex
-nwii::nx::FakeHid g_fake_hid;              // nxinput: NWIIU_NX_FAKE_HID (test only)
-uint64_t g_fake_t0_ms = 0, g_fake_samples = 0;  // under g_pad_mutex
+nwii::nx::FakeHidRoute g_fake_hid;         // nxinput: NWIIU_NX_FAKE_HID (test only)
+uint64_t g_fake_samples = 0;               // under g_pad_mutex
 nwii::nx::HidPad g_pad_first;              // the first sample with input (for the boot log)
 uint32_t g_pad_first_style = 0, g_pad_first_handheld = 0;
 
@@ -376,13 +377,21 @@ void SDL_UpdateGamepads(void) {
         const char* v = std::getenv("NWIIU_NX_FAKE_HID");
         if (v == nullptr || *v == '\0') return false;
         g_fake_hid.parse(v);
-        std::fprintf(stderr, "NX-FAKE-HID presses=%d rejected=%d value=%s\n", g_fake_hid.count, g_fake_hid.rejected, v);
-        return g_fake_hid.count > 0;
+        std::fprintf(stderr, "NX-FAKE-HID presses=%d segments=%d rejected=%d value=%s\n", g_fake_hid.presses,
+                     g_fake_hid.segs, g_fake_hid.rejected, v);
+        if (g_fake_hid.segs > 1) {
+            nwii::runtime::pad_stats::file_event_hook().store(+[](const char* path) {
+                std::lock_guard<std::mutex> lock(g_pad_mutex);
+                const uint64_t now = armTicksToNs(armGetSystemTick()) / 1000000ull;
+                if (g_fake_hid.on_file(path, now))
+                    std::fprintf(stderr, "NX-FAKE-HID segment=%d file=%s\n", g_fake_hid.active, path);
+            });
+        }
+        return g_fake_hid.presses > 0;
     }();
     if (fake_on) {
         const uint64_t now = armTicksToNs(armGetSystemTick()) / 1000000ull;
-        if (g_fake_t0_ms == 0) g_fake_t0_ms = now == 0 ? 1 : now;
-        const uint64_t fake = g_fake_hid.buttons_at(now - g_fake_t0_ms);
+        const uint64_t fake = g_fake_hid.buttons_at(now);
         if (fake != 0) ++g_fake_samples;
         in.buttons |= fake;
     }

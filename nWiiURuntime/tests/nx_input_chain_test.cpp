@@ -68,6 +68,19 @@ void fake_hid_case() {
                   "bad name / missing field / hold >= period / non-number rejected");
     test::require(f.buttons_at(5) == nx::hid_bit::ZR, "the good entry survives");
     test::require(f.parse("") == 0 && f.parse(nullptr) == 0, "empty value");
+    // route segments: the second segment starts on the first matching file open after the first started
+    nx::FakeHidRoute r;
+    test::require(r.parse("A:0:1000:100;@WORLDMAP_000|UP:500:0:200;@drawenv/map0|RIGHT:0:0:1000") == 3 && r.segs == 3 &&
+                      r.rejected == 0, "three segments");
+    test::require(r.buttons_at(10000) == nx::hid_bit::A, "segment 0 from the first poll");
+    test::require(!r.on_file("vol/content/data/drawenv/map008.txt", 10100), "segment 2 cannot skip segment 1");
+    test::require(r.on_file("vol/content/data/drawenv/WORLDMAP_000.txt", 10200) && r.active == 1, "map marker");
+    test::require(r.buttons_at(10200) == 0 && r.buttons_at(10700) == nx::hid_bit::Up &&
+                      r.buttons_at(10900) == 0, "segment 1 clock restarts at the marker");
+    test::require(!r.on_file("vol/content/data/drawenv/WORLDMAP_000.txt", 11000), "a marker fires once");
+    test::require(r.on_file("vol/content/data/drawenv/map008_sample_000.txt", 12000) && r.active == 2, "level marker");
+    test::require(r.buttons_at(12500) == nx::hid_bit::Right, "segment 2");
+    test::require(r.parse("A:0:10:5;nomarker|B:0:10:5") == 1 && r.rejected == 1, "segment without @ rejected");
     std::puts("fake hid case ok");
 }
 
