@@ -82,6 +82,74 @@ inline Kind classify(std::string_view module, std::string_view symbol, bool samp
     return kGx2;
 }
 
+// fableF2 REC (NWIIU_GX2_REC=1|check, default off): the recordable gx2 imports. While the calling Cafe core
+// records a display list (GX2BeginDisplayListEx .. GX2EndDisplayList) their handler only appends the call to that
+// core's unfinished list (gx2_command_handler.h). Single source: CafeRuntime::register_handler installs the record
+// wrapper exactly for these, and the import cache flags them (kRecordable) for HleGate::enter().
+inline bool is_query_or_setup(std::string_view symbol) {
+    return symbol.starts_with("GX2Get") || symbol.starts_with("GX2Calc") || symbol.starts_with("GX2Init") ||
+           symbol.starts_with("GX2QueryGet") || symbol.starts_with("GX2Temp") || symbol.starts_with("GX2Sample") ||
+           symbol.starts_with("GX2GPUTime") || symbol.starts_with("GX2DebugTag") ||
+           symbol == "GX2SurfaceIsCompressed" || symbol == "GX2SetDefaultAllocator" ||
+           symbol == "GX2CopyDisplayList" || symbol == "GX2SetSurfaceSwizzle" || symbol == "GX2SetEventCallback" ||
+           symbol == "GX2Flush" || symbol == "GX2DrawDone" || symbol == "GX2WaitForVsync" ||
+           symbol == "GX2SwapScanBuffers" || symbol == "GX2SetTVBuffer" || symbol == "GX2SetDRCBuffer" ||
+           symbol == "GX2SetTVEnable" || symbol == "GX2SetDRCEnable" || symbol == "GX2SetTVScale" ||
+           symbol == "GX2SetDRCScale" || symbol == "GX2SetSwapInterval" || symbol == "GX2SetDRCGamma" ||
+           symbol == "GX2Shutdown" ||
+           // tphd-gx2: setup / debug calls and the tiling aperture (returns values)
+           symbol == "GX2SetTVGamma" || symbol == "GX2SetMiscParam" || symbol == "GX2PrintGPUStatus" ||
+           symbol == "GX2RSetAllocator" || symbol == "GX2RGetDebugOptions" || symbol == "GX2SetDebugMode" ||
+           symbol == "GX2RInvalidateSurface" || symbol == "GX2RCreateSurfaceUserMemory" ||
+           symbol == "GX2ResolveAAColorBuffer" || symbol == "GX2AllocateTilingApertureEx" ||
+           symbol == "GX2FreeTilingAperture";
+}
+inline bool records_display_command(std::string_view module, std::string_view symbol) {
+    // Queries, setup routines, and list-copy helpers execute immediately; only GPU state/draw calls belong in the
+    // deferred command stream.
+    return module == "gx2" && symbol != "GX2BeginDisplayListEx" && symbol != "GX2GetCurrentDisplayList" &&
+           symbol != "GX2EndDisplayList" && symbol != "GX2PatchDisplayList" && !is_query_or_setup(symbol);
+}
+// Flag bit on the cached kind (ImportBinding::gx2, t_kind): the import is recordable. enter() masks it off.
+inline constexpr uint8_t kRecordable = 0x80;
+inline constexpr uint8_t kKindMask = 0x7F;
+inline uint8_t cached_kind(std::string_view module, std::string_view symbol, bool sampler_value) {
+    return static_cast<uint8_t>(classify(module, symbol, sampler_value) |
+                                (records_display_command(module, symbol) ? kRecordable : 0));
+}
+
+// -1 = follow NWIIU_GX2_REC, 0 = off, 1 = on, 2 = check (tests).
+inline std::atomic<int>& rec_override_storage() {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline void set_rec_override(int mode) { rec_override_storage().store(mode, std::memory_order_relaxed); }
+// NWIIU_GX2_REC: 0 = off, 1 = on, 2 = check (+ per-slot host-thread assert, rec_fallback / unwrapped log lines).
+// The record tier needs the GX2 gate (NWIIU_GX2_GATE=own|draw with the import cache); refused (logged) otherwise.
+inline int rec_word() {
+    const int forced = rec_override_storage().load(std::memory_order_relaxed);
+    if (forced >= 0) return forced;
+    static const int level = [] {
+        const char* v = std::getenv("NWIIU_GX2_REC");
+        if (v == nullptr) return 0;
+        if (std::strcmp(v, "1") == 0) return 1;
+        if (std::strcmp(v, "check") == 0) return 2;
+        return 0;
+    }();
+    return level;
+}
+// Record tier state of the calling thread: 0 = not in it, 1 = enter() took it (no lock), 2 = the record wrapper
+// was reached (display_command_handler). leave() resets it; 1 at leave() = the handler was not the record wrapper.
+extern thread_local uint8_t t_rec;
+// The record wrapper found no active list after all while the thread is in the record tier (no lock held): take
+// the big gate + GX2 lock before the immediate handler runs (counted as rec_fallback, expected 0). Returns true
+// when the locks were taken.
+bool escalate_rec_to_big();
+// Totals since process start (tests, census line).
+uint64_t rec_fallbacks();
+uint64_t rec_unwrapped();
+uint64_t rec_slot_foreign();
+
 // -1 = follow NWIIU_GX2_GATE, 0 = off, 1 = own (tests).
 inline std::atomic<int>& override_storage() {
     static std::atomic<int> v{-1};

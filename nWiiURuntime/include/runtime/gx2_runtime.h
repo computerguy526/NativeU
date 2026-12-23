@@ -2,6 +2,7 @@
 #include "runtime/state_archive.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include "runtime/gx2_stream_out.h"
 #include "runtime/special_state.h"
 #include "runtime/env_cache.h"
@@ -217,6 +218,44 @@ private:
     }
 };
 
+// fableF2 REC: the per-Cafe-core display-list recorders inside Gx2State. With NWIIU_GX2_REC a core records into
+// its slot without any lock (only the host thread serving that core touches it), so a whole-state copy must
+// neither read nor write another core's recorder: copy-construct = value-initialise, copy-assign = no-op (also for
+// moves). GX2Init clears them with reset(); save states go field by field (Gx2State::state_io, same bytes and
+// schema as the former std::array<Gx2DisplayListContext, 3>). Equality ignores them (not part of the bind state).
+// Each slot sits on its own cache line.
+struct RecorderSlots {
+    struct alignas(64) Slot {
+        Gx2DisplayListContext v;
+    };
+    std::array<Slot, 3> slots{};
+
+    RecorderSlots() = default;
+    RecorderSlots(const RecorderSlots& other) : slots{} {
+        if (plain_copy_for_test().load(std::memory_order_relaxed)) slots = other.slots;
+    }
+    RecorderSlots& operator=(const RecorderSlots& other) {
+        if (this != &other && plain_copy_for_test().load(std::memory_order_relaxed)) slots = other.slots;
+        return *this;
+    }
+    Gx2DisplayListContext& operator[](size_t core) { return slots[core].v; }
+    const Gx2DisplayListContext& operator[](size_t core) const { return slots[core].v; }
+    static constexpr size_t size() { return 3; }
+    void reset() {
+        for (auto& s : slots) s.v = {};
+    }
+    std::array<Gx2DisplayListContext, 3> to_array() const { return {slots[0].v, slots[1].v, slots[2].v}; }
+    void from_array(const std::array<Gx2DisplayListContext, 3>& a) {
+        for (size_t i = 0; i < 3; ++i) slots[i].v = a[i];
+    }
+    bool operator==(const RecorderSlots&) const { return true; }
+    // Negative control of gx2_gate_rec_test: whole-state copies carry the recorders again (the pre-REC behaviour).
+    static std::atomic<bool>& plain_copy_for_test() {
+        static std::atomic<bool> v{false};
+        return v;
+    }
+};
+
 struct Gx2State {
     bool initialized{};
     uint32_t main_core_id{0xFFFFFFFFu};
@@ -298,7 +337,7 @@ struct Gx2State {
     uint32_t flip_count{};
     uint64_t last_flip{};
     uint64_t last_vsync{};
-    std::array<Gx2DisplayListContext, 3> display_lists{};
+    RecorderSlots display_lists;
     uint32_t vertex_shader_address{};
     uint32_t pixel_shader_address{};
     uint32_t fetch_shader_address{};
@@ -324,8 +363,13 @@ struct Gx2State {
     uint64_t invalidate_seq{};
     std::array<Gx2InvalidateRecord, 128> invalidate_ring{};
 
-    // nustate (savestate.h): every member, in declaration order.
-    NWII_STATE_FIELDS(initialized, main_core_id, command_buffer_base, command_buffer_size,
+    // nustate (savestate.h): every member, in declaration order. As NWII_STATE_FIELDS, with the recorders walked
+    // as the plain array they were (the local `display_lists` shadows the member: same field names, bytes, schema).
+#define NWII_GX2_STATE_IO(...) nwii_ar.fields_named(#__VA_ARGS__, __VA_ARGS__)
+    template <class NwiiStateAr>
+    void state_io(NwiiStateAr& nwii_ar) {
+        auto display_lists = this->display_lists.to_array();
+        NWII_GX2_STATE_IO(initialized, main_core_id, command_buffer_base, command_buffer_size,
                       app_io_stack_base, app_io_stack_size, argc, argv, profile_mode, toss_stage,
                       events_initialized, flip_callback_installed,
                       command_buffer_pool_initialized, default_state_initialized, flush_count,
@@ -348,7 +392,10 @@ struct Gx2State {
                       misc_params, gx2r_allocator, vertex_bindings, pixel_bindings,
                       vertex_texture_addresses, pixel_texture_addresses, attribute_buffers,
                       draw_count, last_draw, pixel_sampler_addresses, last_invalidate,
-                      invalidate_seq, invalidate_ring)
+                      invalidate_seq, invalidate_ring);
+        if (nwii_ar.loading()) this->display_lists.from_array(display_lists);
+    }
+#undef NWII_GX2_STATE_IO
     bool operator==(const Gx2State&) const = default;
 };
 
@@ -837,10 +884,23 @@ private:
     uint32_t display_list_index(std::string_view name);
     std::vector<uint8_t> display_list_stack_words_;
     std::vector<uint32_t> display_list_payload_bytes_;
-    std::array<std::vector<RecordedDisplayListCommand>, 3>
-        recording_display_lists_;
-    std::array<std::array<std::vector<RecordedDisplayListCommand>, 4>, 3>
-        recording_display_list_stack_;
+    // fableF2 REC: per-core recorder buffers, one cache line per core (cores record in parallel without a lock).
+    template <class T>
+    struct PerCoreLines {
+        struct alignas(64) Line {
+            T v;
+        };
+        std::array<Line, 3> lines{};
+        T& operator[](size_t core) { return lines[core].v; }
+        const T& operator[](size_t core) const { return lines[core].v; }
+        static constexpr size_t size() { return 3; }
+        // save states: walked as the plain std::array<T, 3> they were (swapped out and back, no copy)
+        void swap_with(std::array<T, 3>& a) {
+            for (size_t i = 0; i < 3; ++i) std::swap(lines[i].v, a[i]);
+        }
+    };
+    PerCoreLines<std::vector<RecordedDisplayListCommand>> recording_display_lists_;
+    PerCoreLines<std::array<std::vector<RecordedDisplayListCommand>, 4>> recording_display_list_stack_;
     using RecordedLists = std::map<uint32_t, RecordedDisplayList>;
     RecordedLists recorded_display_lists_;
     // Optional, producer-only lookup accelerator. The ordered map still owns

@@ -128,6 +128,10 @@ void note_gx2_own() {
     totals().gx2own[t_slot < kSlots ? t_slot : 3].fetch_add(1, std::memory_order_relaxed);
     totals().gx2own_cum.fetch_add(1, std::memory_order_relaxed);
 }
+void note_gx2_rec() {
+    totals().gx2rec[t_slot < kSlots ? t_slot : 3].fetch_add(1, std::memory_order_relaxed);
+    totals().gx2rec_cum.fetch_add(1, std::memory_order_relaxed);
+}
 std::string take_census_line(uint64_t frames, const char* (*name)(void* ctx, uint32_t pc), void* ctx) {
     auto& t = totals();
     const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
@@ -197,6 +201,15 @@ std::string take_census_line(uint64_t frames, const char* (*name)(void* ctx, uin
         gx2 += buf;
     }
     if (!gx2.empty()) out += " gx2gated=" + gx2;
+    // fableF2 REC: record-tier calls (no lock), per slot; printed when any was counted.
+    std::string rec;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        const uint64_t n = t.gx2rec[s].exchange(0);
+        if (n == 0) continue;
+        std::snprintf(buf, sizeof buf, "%s%s:%.1f", rec.empty() ? "" : ",", kSlotName[s], n / f);
+        rec += buf;
+    }
+    if (!rec.empty()) out += " gx2rec=" + rec;
     return out;
 }
 void note_gx2_gated(uint32_t kind_index, bool recording) {
@@ -390,6 +403,13 @@ gatehandoff::HandoffLock& gx2_lock_object() {
 thread_local uint32_t t_gx2_depth = 0;
 std::atomic<bool> g_gx2_active{false};  // word on AND the gate is in use (set by run_host_threads)
 std::atomic<bool> g_gx2_draw{false};    // NWIIU_GX2_GATE=draw AND the live render thread (kOwnDraw -> own)
+// fableF2 NWIIU_GX2_REC: 0 = off, 1 = record tier on, 2 = on + check (set by run_host_threads with g_gx2_active).
+std::atomic<int> g_gx2_rec{0};
+std::atomic<uint64_t> g_rec_fallback{0}, g_rec_unwrapped{0}, g_rec_slot_foreign{0};
+// check mode: the host thread that first recorded into each Cafe core's slot without a lock (0 = none yet).
+std::array<std::atomic<uint64_t>, 3> g_rec_slot_thread{};
+std::atomic<uint64_t> g_rec_thread_ids{0};
+thread_local uint64_t t_rec_thread_id = 0;
 void gx2_lock() {
     if (t_gx2_depth++ == 0) gx2_lock_object().lock();
 }
@@ -413,6 +433,15 @@ namespace {
 bool (*g_escalate)(void*) = nullptr;
 std::atomic<void*> g_escalate_host{nullptr};
 }  // namespace
+bool (*g_escalate_rec)(void*) = nullptr;
+thread_local uint8_t t_rec = 0;
+uint64_t rec_fallbacks() { return g_rec_fallback.load(std::memory_order_relaxed); }
+uint64_t rec_unwrapped() { return g_rec_unwrapped.load(std::memory_order_relaxed); }
+uint64_t rec_slot_foreign() { return g_rec_slot_foreign.load(std::memory_order_relaxed); }
+bool escalate_rec_to_big() {
+    void* host = g_escalate_host.load(std::memory_order_acquire);
+    return host != nullptr && g_escalate_rec != nullptr && g_escalate_rec(host);
+}
 bool escalate_to_big() {
     if (escalation_disabled_for_test().load(std::memory_order_relaxed)) return false;
     void* host = g_escalate_host.load(std::memory_order_acquire);
@@ -425,12 +454,25 @@ struct Machine::HostThreads final : HleGate {
 
     // nxgate: the executor stores the import's gx2gate kind + pc in thread-locals right before enter().
     // Taken: 1 = big gate, 2 = GX2 lock only (owner thread, own-kind setter), 3 = big gate + GX2 lock.
+    // fableF2 REC: 4 = no lock (record tier: a recordable gx2 import while the caller's own Cafe core records a
+    // display list; the handler only appends to that core's list, gx2_gate.h).
     void enter() override {
-        const uint8_t kind = gx2gate::t_kind;
+        const uint8_t cached = gx2gate::t_kind;
+        const uint8_t kind = cached & gx2gate::kKindMask;
         gx2gate::t_kind = gx2gate::kNone;
         gatecost::t_import_pc = gx2gate::t_pc;
         uint8_t took = 1;
         if (kind != gx2gate::kNone && g_gx2_active.load(std::memory_order_relaxed)) {
+            if ((cached & gx2gate::kRecordable) != 0 && t_depth == 0 &&
+                g_gx2_rec.load(std::memory_order_relaxed) != 0 && core_recording()) {
+                took = 4;
+                gx2gate::t_rec = 1;
+                if (gatecost::on()) gatecost::note_gx2_rec();
+                if (g_gx2_rec.load(std::memory_order_relaxed) == 2) rec_check_slot();
+                t_took[0] = took;
+                ++t_depth;
+                return;
+            }
             const bool own_kind =
                 kind == gx2gate::kOwn || (kind == gx2gate::kOwnDraw && g_gx2_draw.load(std::memory_order_relaxed));
             if (own_kind && owner_ok()) {
@@ -454,8 +496,53 @@ struct Machine::HostThreads final : HleGate {
         gatecost::t_import_pc = 0;
         --t_depth;
         const uint8_t took = t_depth < kDepth ? t_took[t_depth] : 1;
+        if (took == 4) {
+            if (gx2gate::t_rec == 1) rec_note_unwrapped();
+            gx2gate::t_rec = 0;
+            return;
+        }
         if (took != 1) gx2_unlock();
         if (took != 2) big.unlock();
+    }
+    // fableF2 REC: reading the own slot's `active` needs no lock: only the host thread serving this Cafe core
+    // writes it (Begin/End; the worker -> core map is static), and RecorderSlots keeps whole-state copies off it.
+    bool core_recording() const {
+        if (Machine::current_ == nullptr || Machine::current_core_ >= 3) return false;
+        return machine.cafe_runtime_.gx2().state().display_lists[Machine::current_core_].active;
+    }
+    // =check: each Cafe core's slot is recorded without a lock by one host thread only.
+    static void rec_check_slot() {
+        if (gx2gate::t_rec == 0) return;
+        if (t_rec_thread_id == 0) t_rec_thread_id = g_rec_thread_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+        auto& slot = g_rec_slot_thread[Machine::current_core_];
+        uint64_t expected = 0;
+        if (slot.compare_exchange_strong(expected, t_rec_thread_id, std::memory_order_relaxed) ||
+            expected == t_rec_thread_id)
+            return;
+        if (g_rec_slot_foreign.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "gx2rec-check: core %u slot recorded by host thread %llu (first was %llu) pc %08X\n",
+                         Machine::current_core_, static_cast<unsigned long long>(t_rec_thread_id),
+                         static_cast<unsigned long long>(expected), gx2gate::t_pc);
+    }
+    static void rec_note_unwrapped() {
+        const uint64_t n = g_rec_unwrapped.fetch_add(1, std::memory_order_relaxed);
+        if (n < 8 && g_gx2_rec.load(std::memory_order_relaxed) == 2)
+            std::fprintf(stderr, "gx2rec-check: record tier without the record wrapper pc %08X (#%llu)\n",
+                         gatecost::t_import_pc, static_cast<unsigned long long>(n + 1));
+    }
+    // fableF2 gx2gate::escalate_rec_to_big: the record tier (no lock) -> big gate + GX2 lock. Only at depth 1,
+    // where the thread holds nothing (enter() takes the record tier only at depth 0), so lock order holds.
+    bool escalate_rec() {
+        if (t_depth != 1 || t_took[0] != 4) return false;
+        big.lock();
+        gx2_lock();
+        t_took[0] = 3;
+        gx2gate::t_rec = 0;
+        const uint64_t n = g_rec_fallback.fetch_add(1, std::memory_order_relaxed);
+        if (n < 8 && g_gx2_rec.load(std::memory_order_relaxed) == 2)
+            std::fprintf(stderr, "gx2rec-check: rec_fallback (no active list in the record tier) pc %08X (#%llu)\n",
+                         gatecost::t_import_pc, static_cast<unsigned long long>(n + 1));
+        return true;
     }
     // nxL3 gx2gate::escalate_to_big: innermost enter() took only the GX2 lock -> big gate + GX2 lock.
     bool escalate() {
@@ -1182,6 +1269,13 @@ void Machine::host_worker(uint32_t worker) {
                                       gs.blocked.exchange(0) / f, gs.block_ns.exchange(0) / 1e6 / f,
                                       gs.spun.exchange(0) / f);
                         line += buf;
+                        if (g_gx2_rec.load(std::memory_order_relaxed) != 0) {
+                            std::snprintf(buf, sizeof buf, " rec_fallback=%llu rec_unwrapped=%llu rec_foreign=%llu",
+                                          static_cast<unsigned long long>(g_rec_fallback.load()),
+                                          static_cast<unsigned long long>(g_rec_unwrapped.load()),
+                                          static_cast<unsigned long long>(g_rec_slot_foreign.load()));
+                            line += buf;
+                        }
                     }
                     if (auto hook = gatecost::extra_hook()) line += hook(frames);
                     line += schedphase::take_line(frames, sched_ns);
@@ -1259,6 +1353,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
         host_->main_id = std::this_thread::get_id();
         executor_.set_hle_gate(host_.get());
         gx2gate::g_escalate = [](void* h) { return static_cast<HostThreads*>(h)->escalate(); };
+        gx2gate::g_escalate_rec = [](void* h) { return static_cast<HostThreads*>(h)->escalate_rec(); };
         gx2gate::g_escalate_host.store(host_.get(), std::memory_order_release);
         // nxgate: one boot line for the gate words (off = nothing changes).
         {
@@ -1267,11 +1362,18 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             g_gx2_active.store(want_gx2 && cache, std::memory_order_relaxed);
             const bool live = cafe_runtime_.gx2().render_live();
             g_gx2_draw.store(want_gx2 && cache && gx2gate::word_level() >= 2 && live, std::memory_order_relaxed);
+            // fableF2 REC: needs the GX2 gate (own or draw) with the import cache (the kRecordable bit).
+            const int want_rec = gx2gate::rec_word();
+            g_gx2_rec.store(want_gx2 && cache ? want_rec : 0, std::memory_order_relaxed);
+            for (auto& slot : g_rec_slot_thread) slot.store(0, std::memory_order_relaxed);  // new host threads
+            if (want_rec != 0 && !(want_gx2 && cache))
+                std::fprintf(stderr, "nxgate: NWIIU_GX2_REC refused: needs NWIIU_GX2_GATE=own|draw and the "
+                                     "NWIIU_GX2_LEAN import cache\n");
             if (want_gx2 || gate_handoff_enabled() || gatecost::census_on()) {
                 const auto c = gatehandoff::config_from_env();
                 std::fprintf(stderr,
                              "nxgate: handoff=%s spin_us=%u starve_us=%u safety_ms=%u wake_spin_us=%u gx2_gate=%s%s "
-                             "census=%s\n",
+                             "rec=%s census=%s\n",
                              gate_handoff_enabled() ? "on" : "off", c.spin_ns / 1000, c.starve_ns / 1000,
                              c.safety_ms, c.wake_spin_ns / 1000,
                              !(want_gx2 && cache) ? "off"
@@ -1279,6 +1381,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
                              : gx2gate::word_level() >= 2 ? "own (draw tier refused: no live render thread)"
                                                           : "own",
                              want_gx2 && !cache ? " (refused: needs the NWIIU_GX2_LEAN import cache)" : "",
+                             g_gx2_rec.load() == 2 ? "check" : g_gx2_rec.load() == 1 ? "1" : "0",
                              gatecost::census_on() ? "on" : "off");
             }
         }

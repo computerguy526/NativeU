@@ -3199,40 +3199,8 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
             return inner(cpu, memory);
         };
     }
-    const bool is_gx2_query_or_setup =
-        symbol.starts_with("GX2Get") || symbol.starts_with("GX2Calc") ||
-        symbol.starts_with("GX2Init") || symbol.starts_with("GX2QueryGet") ||
-        symbol.starts_with("GX2Temp") || symbol.starts_with("GX2Sample") ||
-        symbol.starts_with("GX2GPUTime") ||
-        symbol.starts_with("GX2DebugTag") ||
-        symbol == "GX2SurfaceIsCompressed" ||
-        symbol == "GX2SetDefaultAllocator" ||
-        symbol == "GX2CopyDisplayList" ||
-        symbol == "GX2SetSurfaceSwizzle" ||
-        symbol == "GX2SetEventCallback" || symbol == "GX2Flush" ||
-        symbol == "GX2DrawDone" || symbol == "GX2WaitForVsync" ||
-        symbol == "GX2SwapScanBuffers" || symbol == "GX2SetTVBuffer" ||
-        symbol == "GX2SetDRCBuffer" || symbol == "GX2SetTVEnable" ||
-        symbol == "GX2SetDRCEnable" || symbol == "GX2SetTVScale" ||
-        symbol == "GX2SetDRCScale" || symbol == "GX2SetSwapInterval" ||
-        symbol == "GX2SetDRCGamma" || symbol == "GX2Shutdown" ||
-        // tphd-gx2: setup / debug calls and the tiling aperture (returns values)
-        symbol == "GX2SetTVGamma" || symbol == "GX2SetMiscParam" ||
-        symbol == "GX2PrintGPUStatus" || symbol == "GX2RSetAllocator" ||
-        symbol == "GX2RGetDebugOptions" ||
-        symbol == "GX2SetDebugMode" || symbol == "GX2RInvalidateSurface" ||
-        symbol == "GX2RCreateSurfaceUserMemory" ||
-        symbol == "GX2ResolveAAColorBuffer" ||
-        symbol == "GX2AllocateTilingApertureEx" ||
-        symbol == "GX2FreeTilingAperture";
-    const bool records_display_command =
-        module == "gx2" && symbol != "GX2BeginDisplayListEx" &&
-        symbol != "GX2GetCurrentDisplayList" &&
-        symbol != "GX2EndDisplayList" &&
-        symbol != "GX2PatchDisplayList" &&
-        // Queries, setup routines, and list-copy helpers execute immediately;
-        // only GPU state/draw calls belong in the deferred command stream.
-        !is_gx2_query_or_setup;
+    // fableF2: one predicate for the record wrapper and the import cache's kRecordable flag (gx2_gate.h).
+    const bool records_display_command = gx2gate::records_display_command(module, symbol);
     if (records_display_command) {
         const uint32_t command =
             gx2_.register_display_list_handler(symbol, handler);
