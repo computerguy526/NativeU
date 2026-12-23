@@ -25,6 +25,9 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 "02C44910" = "ResDicFind(tail=02C449DC)"
 "02C44A0C" = "StrlenLoop(cur=r12,tmp=r0,exit=02C44A18)"
 "02C44A7C" = "StrlenLoop(cur=r12,tmp=r11,exit=02C44A88)"
+# nxleaf 2026-12-23: NW4F g3d u16 index-table copy (lhzx/sthx/addi/bdnz; ctr = count), called from 02C46E4C
+# at scene init. ResDicFind and this row install only when the guest words match the NW4F pattern.
+"02C46E38" = "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=02C46E48)"
 # nxboot 2026-12-23: the archive loader's byte-pair (BPE) expansion loop head (job worker, the whole boot load
 # on Switch hardware: ~50 ns per guest instruction). Installed only with NWIIU_HLE_BPE=1 (runtime/bpe_hook.h).
 "02BBBB04" = "BpeLoop(ctx=r27,count=r30,stack=r23,left=8,right=264)"
