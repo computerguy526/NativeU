@@ -312,6 +312,10 @@ public:
         // write generations per guest page; unchanged ranges are neither
         // copied (guest side, retained store) nor re-hashed (render side).
         gen_cfg_ = wgen::config_from_env();
+        // nxF3a NWIIU_NX_SHADER_BULK=1 (default off): descriptor and fetch
+        // program compares on live spans instead of word reads.
+        nx_shader_bulk_ = envparse::flag(NWII_CACHED_GETENV("NWIIU_NX_SHADER_BULK"));
+        shader_memo_.set_bulk(nx_shader_bulk_, gen_cfg_.verify, &gen_render_);
         if (gen_cfg_.on()) {
             gen_map_ = wgen::activate();
             gen_map_->set_inval_policy(gen_cfg_.inval);  // nxgen2 NWIIU_NX_GEN_INVAL
@@ -1046,13 +1050,7 @@ private:
             if (r.semantic == semantic) return r.instance;
         return false;
     }
-    // Compare every byte on lookup. Reuse storage without retaining a guest
-    // pointer or sharing mutable entries across renderer instances.
-    struct FetchRateEntry {
-        std::vector<uint8_t> program;
-        std::vector<LatteFetchRate> rates;
-    };
-    std::map<uint32_t, FetchRateEntry> fetch_rate_cache_;
+    drawprep::FetchRateCache fetch_rate_cache_;
     std::vector<uint8_t> fetch_program_;
     const std::vector<LatteFetchRate>& fetch_rates(const Gx2State& state) {
         const uint32_t fs = state.fetch_shader_address;
@@ -1060,15 +1058,8 @@ private:
         const uint32_t size = mem_.read32(fs + 8, 0);
         const uint32_t address = mem_.read32(fs + 12, 0);
         if (size == 0 || size > 0x10000) return no_fetch_rates();
-        fetch_program_.resize(size);
-        mem_.read_bytes(address, fetch_program_, 0);
-        if (fetch_rate_cache_.size() > 4096) fetch_rate_cache_.clear();
-        auto& e = fetch_rate_cache_[fs];
-        if (e.program != fetch_program_) {
-            e.rates = latte_fetch_rates(fetch_program_);
-            e.program.swap(fetch_program_);
-        }
-        return e.rates;
+        return drawprep::cached_fetch_rates(mem_, fetch_rate_cache_, fetch_program_, fs, address, size,
+                                            nx_shader_bulk_);
     }
 
     // pmspike NWIIU_TEX_FAST_DECODE=1: decoders read the surface from one bulk
@@ -13284,6 +13275,13 @@ private:
                 n += std::snprintf(text + n, room(), " cmp(same/f,KB/f)=%.1f,%.1f", st.same / kF,
                                    st.same_bytes / kF / 1024.0);
         }
+        if (nx_shader_bulk_ && room()) {  // nxF3a: fetch byte memo
+            const uint64_t hits = shader_memo_.fetch_hits(), fresh = shader_memo_.fetch_fresh();
+            n += std::snprintf(text + n, room(), " | bulk fetch_hits/f=%.1f fetch_fresh/f=%.1f",
+                               (hits - gen_fetch_prev_[0]) / kF, (fresh - gen_fetch_prev_[1]) / kF);
+            gen_fetch_prev_[0] = hits;
+            gen_fetch_prev_[1] = fresh;
+        }
         std::fprintf(stderr, "%s\n", text);
     }
 
@@ -13994,6 +13992,7 @@ private:
     wgen::Config gen_cfg_{};
     wgen::Map* gen_map_{};
     bool gen_tex_on_{};
+    bool nx_shader_bulk_{};  // nxF3a NWIIU_NX_SHADER_BULK
     std::unique_ptr<wgen::Store> gen_store_;            // guest thread only
     wgen::ScanMemo<drawprep::IndexRange> gen_scan_memo_;  // guest thread only
     struct GenIndexHit {
@@ -14302,6 +14301,7 @@ private:
         return on;
     }
     drawprep::ShaderMemo shader_memo_;
+    std::array<uint64_t, 2> gen_fetch_prev_{};  // nxF3a: guest thread
     drawcensus::Census census_;
     bool census_on_{drawcensus::Census::env_enabled(std::getenv("NWIIU_DRAW_RUN_CENSUS"))};
     drawprep::StreamCache stream_cache_;

@@ -7,6 +7,7 @@
 // (stale in fast, counted and corrected in verify).
 #undef NDEBUG
 #include "runtime/gx2_draw_prep.h"
+#include "runtime/async_render.h"
 #include "runtime/write_gen.h"
 #include "test_support.h"
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <memory>
 #include <random>
+#include <span>
 #include <vector>
 
 namespace {
@@ -24,7 +26,19 @@ using namespace nwii::runtime::drawprep;
 struct Mem {
     std::vector<uint8_t> ram = std::vector<uint8_t>(1u << 20);
     bool spans{};
-    mutable uint64_t reads{}, program_reads{};
+    mutable uint64_t reads{}, program_reads{}, byte_reads{};
+    void read_bytes(uint32_t a, std::span<uint8_t> out, uint32_t) const {
+        ++byte_reads;
+        std::copy_n(ram.begin() + a, out.size(), out.begin());
+    }
+    // nxF3a: live spans (RenderMemory::live_span); [refuse_lo, refuse_hi) stands
+    // for a captured piece / a page that is not fast-readable.
+    bool live{};
+    uint32_t refuse_lo{}, refuse_hi{};
+    const uint8_t* live_span(uint32_t a, uint64_t n) const {
+        if (!live || n == 0 || a + n > ram.size() || (a < refuse_hi && a + n > refuse_lo)) return nullptr;
+        return ram.data() + a;
+    }
     uint32_t prog_lo{0x40000}, prog_hi{0x100000};
     uint32_t read32(uint32_t a, uint32_t) const {
         ++reads;
@@ -331,6 +345,210 @@ void test_random_model(bool strict, bool spans) {
     }
 }
 
+// nxF3a NWIIU_NX_SHADER_BULK: word on == word off on every draw of the random
+// model (notified and un-notified writes), with and without the gen kind.
+void test_bulk_random(bool with_gen, bool strict) {
+    for (uint32_t seed = 0; seed < 30; ++seed) {
+        Scene s(3000 + seed);
+        s.mem.live = true;
+        std::mt19937 rng(11 + seed);
+        constexpr uint32_t kShaders = 6;
+        const auto vs = [](uint32_t i) { return 0x1000 + i * 0x100; };
+        const auto ps = [](uint32_t i) { return 0x2000 + i * 0x100; };
+        const auto fs = [](uint32_t i) { return 0x3000 + i * 0x100; };
+        const auto vsd = [](uint32_t i) { return 0x40000 + i * 0x3000; };
+        const auto psd = [](uint32_t i) { return 0x80000 + i * 0x0C00; };
+        const auto fsd = [](uint32_t i) { return 0xC0000 + i * 0x800; };
+        for (uint32_t i = 0; i < kShaders; ++i) {
+            s.setup(vs(i), vs_layout, vsd(i), 0x400 + i * 0x230 * 4);
+            s.setup(ps(i), ps_layout, psd(i), 0x200 + i * 0x60 * 4);
+            // the last fetch program is above the cap (word path)
+            s.setup(fs(i), fs_layout, fsd(i), i + 1 == kShaders ? 0x600 : 0x20 + i * 8);
+        }
+        wgen::Map map;
+        wgen::KindCounters co, cb;
+        ShaderMemo off, on;
+        if (with_gen) {
+            off.set_gen(&map, true, false, &co);
+            on.set_gen(&map, true, false, &cb);
+        }
+        on.set_bulk(true);
+        uint64_t swap = 1;
+        for (int step = 0; step < 1500; ++step) {
+            const uint32_t op = rng() % 100;
+            const uint32_t i = rng() % kShaders;
+            if (op < 6) {
+                ++swap;
+                switch (rng() % 4) {
+                case 0: {
+                    const uint32_t at = vsd(i) + (rng() % 0x100) * 4;
+                    s.mem.write32(at, rng());
+                    map.bump(at, 4, wgen::kSrcDcFlush);
+                    break;
+                }
+                case 1: s.mem.write32(vs(i) + (rng() % (vs_layout.regs_bytes / 4)) * 4, rng()); break;
+                case 2: s.mem.write32(fsd(i) + (rng() % 8) * 4, rng()); break;
+                default: s.mem.write32(fs(i) + fs_layout.data_offset, fsd(rng() % kShaders)); break;
+                }
+            } else {
+                if (!strict && op < 12) s.mem.write32(fsd(i) + (rng() % 8) * 4, rng());  // inside a swap
+                if (op >= 90) {  // some range refuses a span for a while
+                    const uint32_t at = op & 1 ? fsd(i) + 4 : vs(i) + 8;
+                    s.mem.refuse_lo = at, s.mem.refuse_hi = at + 4;
+                } else if (op >= 80) {
+                    s.mem.refuse_lo = s.mem.refuse_hi = 0;
+                }
+                const ShaderTriple t{vs(i), ps(rng() % kShaders), fs(rng() % kShaders)};
+                const uint64_t a = off.resolve(s.mem, t, swap);
+                const uint64_t b = on.resolve(s.mem, t, swap);
+                // vs / ps change only between swaps, so the current bytes are the
+                // answer on every draw; inside a swap (loose) the byte memo is
+                // exact, only its word-path fallbacks (over the cap, refused
+                // span) keep the old once-per-swap guarantee
+                const bool word_path = t.fs == fs(kShaders - 1) || s.mem.refuse_hi != 0;
+                if (strict || !word_path) test::require(b == shader_combined_hash(s.mem, t), "bulk on == uncached");
+                if (strict) test::require(a == b, "bulk on == off");
+            }
+        }
+        test::require(on.fetch_hits() > on.fetch_fresh() && off.fetch_hits() == 0 && off.fetch_fresh() == 0,
+                      "the byte memo reuses, and only with the word");
+    }
+}
+
+void test_bulk_fetch_and_fallbacks() {
+    Scene s(8);
+    standard(s);
+    s.mem.live = true;
+    ShaderMemo memo;
+    memo.set_bulk(true);
+    const uint64_t ref = shader_combined_hash(s.mem, kT);
+    test::require(memo.resolve(s.mem, kT, 1) == ref && memo.fetch_fresh() == 1 && memo.fetch_hits() == 0, "fill");
+    s.mem.reads = 0, s.mem.prog_lo = kFsData, s.mem.program_reads = 0;
+    test::require(memo.resolve(s.mem, kT, 1) == ref && memo.fetch_hits() == 1 && s.mem.program_reads == 0,
+                  "same bytes: no fetch word read");
+    // a fetch program byte flip (unsampled word, no notification) is seen on the next draw
+    s.mem.ram[kFsData + 9] ^= 1;
+    const uint64_t flipped = shader_combined_hash(s.mem, kT);
+    test::require(flipped != ref && memo.resolve(s.mem, kT, 1) == flipped && memo.fetch_fresh() == 2, "byte flip");
+    test::require(memo.resolve(s.mem, kT, 1) == flipped && memo.fetch_hits() == 2, "copy refreshed by the re-hash");
+    // span refused (captured piece / unreadable page): the word path, same hash
+    for (const uint32_t at : {uint32_t{kT.fs + 8}, kFsData + 4}) {
+        s.mem.refuse_lo = at, s.mem.refuse_hi = at + 4;
+        const uint64_t hits = memo.fetch_hits(), fresh = memo.fetch_fresh();
+        s.mem.ram[kFsData + 13] ^= 1;
+        test::require(memo.resolve(s.mem, kT, 2) == shader_combined_hash(s.mem, kT) && memo.fetch_hits() == hits &&
+                          memo.fetch_fresh() == fresh,
+                      "refused span: word path");
+        s.mem.refuse_lo = s.mem.refuse_hi = 0;
+        s.mem.ram[kFsData + 13] ^= 1;
+        test::require(memo.resolve(s.mem, kT, 2) == shader_combined_hash(s.mem, kT), "back on the byte path");
+    }
+    // program over the cap: word path
+    s.setup(kT.fs, fs_layout, kFsData, ShaderMemo::kFetchProgramCap + 4);
+    const uint64_t fresh = memo.fetch_fresh();
+    test::require(memo.resolve(s.mem, kT, 3) == shader_combined_hash(s.mem, kT) && memo.fetch_fresh() == fresh,
+                  "over the cap: word path");
+    s.setup(kT.fs, fs_layout, kFsData, ShaderMemo::kFetchProgramCap);
+    test::require(memo.resolve(s.mem, kT, 3) == shader_combined_hash(s.mem, kT) && memo.fetch_fresh() == fresh + 1,
+                  "at the cap: byte memo");
+    // invalidate drops byte entries too
+    memo.invalidate_range(kFsData, kFsData + 4);
+    test::require(memo.resolve(s.mem, kT, 3) == shader_combined_hash(s.mem, kT) && memo.fetch_fresh() == fresh + 2,
+                  "GX2Invalidate drops the entry");
+    // word off: live spans are never asked
+    ShaderMemo old;
+    test::require(old.resolve(s.mem, kT, 1) == shader_combined_hash(s.mem, kT) && old.fetch_fresh() == 0, "off");
+}
+
+void test_bulk_verify() {
+    Scene s(9);
+    standard(s);
+    s.mem.live = true;
+    wgen::KindCounters counters;
+    ShaderMemo memo;
+    memo.set_bulk(true, true, &counters);
+    const uint64_t ref = shader_combined_hash(s.mem, kT);
+    memo.resolve(s.mem, kT, 1);
+    test::require(memo.resolve(s.mem, kT, 1) == ref && counters.checked[wgen::kShader] == 1 &&
+                      counters.bad[wgen::kShader] == 0,
+                  "verify: fetch reuse checked, none bad");
+}
+
+// fetch_rates: same bytes = the same rates object with no copy, a changed
+// byte = copied and parsed again; word off / refused span = the copy path.
+void test_bulk_fetch_rates() {
+    Scene s(10);
+    standard(s);
+    s.mem.live = true;
+    FetchRateCache cache;
+    std::vector<uint8_t> scratch;
+    // two CF words of zero and a RETURN-less body: content does not matter here
+    const auto get = [&](bool bulk) -> const std::vector<LatteFetchRate>& {
+        return cached_fetch_rates(s.mem, cache, scratch, kT.fs, kFsData, kFsBytes, bulk);
+    };
+    const auto* first = &get(true);
+    test::require(s.mem.byte_reads == 1, "fill copies");
+    test::require(&get(true) == first && s.mem.byte_reads == 1, "same bytes: same rates object, no copy");
+    s.mem.ram[kFsData + 21] ^= 1;
+    get(true);
+    test::require(s.mem.byte_reads == 2 && cache[kT.fs].program[21] == s.mem.ram[kFsData + 21],
+                  "changed byte: parsed again from the new bytes");
+    test::require(&get(true) == first && s.mem.byte_reads == 2, "and reused again");
+    s.mem.refuse_lo = kFsData + 8, s.mem.refuse_hi = kFsData + 12;
+    get(true);
+    test::require(s.mem.byte_reads == 3, "refused span: copy path");
+    s.mem.refuse_lo = s.mem.refuse_hi = 0;
+    get(false);
+    test::require(s.mem.byte_reads == 4, "word off: copy path");
+}
+
+// The real RenderMemory::live_span: refused when a captured byte is in the
+// range, on a page that is not fast-readable, across an unmapped page, with a
+// read check; answered from the SnapView's cached gap.
+void test_live_span() {
+    GuestMemory guest(GmemMode::fast);
+    guest.map(0x11000, 0x2000, {true, true, false});
+    guest.map(0x13000, 0x1000, {false, true, false});
+    for (uint32_t a = 0x11000; a < 0x13000; a += 4) guest.write32(a, a, 0);
+    if (guest.mode() != GmemMode::fast || !guest.fast_read_span(0x11000, 4)) {
+        std::puts("live_span: no fast arena here, skipped");
+        return;
+    }
+    RenderMemory view(guest);
+    test::require(view.live_span(0x11100, 64) == guest.fast_read_span(0x11100, 64) && view.live_span(0x11100, 64),
+                  "plain live");
+    test::require(!view.live_span(0x11100, 0) && !view.live_span(0x12FFC, 8) && !view.live_span(0x13000, 4) &&
+                      !view.live_span(0x14000, 4) && !view.live_span(0xFFFFFFFC, 8),
+                  "empty / unreadable / unmapped / wrapping");
+    std::array<uint8_t, 4> bytes{};
+    std::vector<rthread::SnapRange> ranges{{0x11200, 4, 0}};
+    std::vector<rthread::SnapView::Sorted> scratch;
+    const rthread::SnapView one(ranges.data(), 1, bytes.data());
+    view.overlay(&one);
+    test::require(view.live_span(0x11100, 0x100) && !view.live_span(0x11100, 0x101) && !view.live_span(0x111F0, 0x40) &&
+                      view.live_span(0x11204, 16),
+                  "overlay overlap");
+    // > 64 ranges: find() fills the gap cache that clear_of() answers from
+    for (uint32_t i = 1; i < 80; ++i) ranges.push_back({0x11200 + i * 0x20, 4, 0});
+    const rthread::SnapView many(ranges.data(), ranges.size(), bytes.data(), &scratch);
+    view.overlay(&many);
+    test::require(many.find(0x11208, 4) == nullptr, "a gap");
+    test::require(many.clear_of(0x11208, 8) && many.clear_of(0x11204, 0x1C) && !many.clear_of(0x11204, 0x1D) &&
+                      !many.clear_of(0x11200, 4),
+                  "gap answer == overlap test");
+    test::require(view.live_span(0x11208, 8) && !view.live_span(0x11208, 0x40), "through live_span");
+    view.overlay(nullptr);
+    rthread::ReadCheck check;
+    view.check(&check);
+    test::require(!view.live_span(0x11100, 64), "read verification keeps single reads");
+    view.check(nullptr);
+    RenderSnapshot snapshot;
+    snapshot.add(0x11100, 64);
+    snapshot.finalize(guest);
+    view.bind(&snapshot);
+    test::require(!view.live_span(0x11100, 64), "a bound snapshot is not live");
+}
+
 // NWIIU_NX_GEN_WHO census: the source of the newest bump over a range.
 void test_who() {
     wgen::Map map;
@@ -460,6 +678,12 @@ int main() {
     test_epoch();
     test_fetch_shader_old_path();
     test_verify_negative_control();
+    for (const bool with_gen : {false, true})
+        for (const bool strict : {true, false}) test_bulk_random(with_gen, strict);
+    test_bulk_fetch_and_fallbacks();
+    test_bulk_verify();
+    test_bulk_fetch_rates();
+    test_live_span();
     for (const bool spans : {false, true}) {
         test_random_model(true, spans);
         test_random_model(false, spans);
