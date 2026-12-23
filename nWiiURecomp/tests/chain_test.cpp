@@ -388,6 +388,15 @@ void test_generator_output() {
                           chained.find("    cpu.instruction_count += ") == std::string::npos &&
                           count_of(chained, "    cpu.account(") == 10,
                       "pinned bodies use the view helpers and the pinned count");
+        // nxcode: on the Switch flavour the bclr block (B7) tail-calls the
+        // pinned body the indirect table holds, on the pinned budget.
+        test::require(count_of(chained, "nwii::runtime::pin::indirect_target(cpu.real, cpu.budget)") ==
+                              (kFast ? 1u : 0u) &&
+                          count_of(chained, "nwii::runtime::indirect_target(cpu)") == 0,
+                      "pinned indirect tail exactly with --indirect-chain");
+        test::require(!kFast || (chained.find("chain_fast(") == std::string::npos &&
+                                 count_of(chained, "if (fault.pc != 0) cpu.pc = fault.pc;") == 10),
+                      "pinned form needs no fast guard; lean-pc keeps its fault arm");
         test::require(chained.find("&recomp_02000024, &recomp_02000024_p);") !=
                           std::string::npos,
                       "blocks are registered with their standard entry and "
@@ -425,6 +434,22 @@ void test_generator_output() {
                           fallback.find("return next_p(NWII_PIN_RELOAD);") != std::string::npos &&
                           fallback.find("    cpu.instruction_count += 2;") != std::string::npos,
                       "a block with psq_l is emitted in fallback form");
+        opt.fast_guard = true;  // nxcode: fallback blocks keep the fast guard
+        const auto fallback_fast = nwiiu::recomp::generate_native_block(
+            "fallback", kText, words, {}, opt);
+        test::require(fallback_fast.find("nwii::runtime::chain_fast(cpu, 1)") != std::string::npos &&
+                          fallback_fast.find("return next_p(NWII_PIN_RELOAD);") != std::string::npos,
+                      "a fallback block under --fast-guard uses chain_fast, then reloads");
+        opt.fast_guard = false;
+        opt.bail_miss = true;
+        bool refused_bail = false;
+        try {
+            (void)nwiiu::recomp::generate_native_block("x", kText, multi, {}, opt);
+        } catch (const std::invalid_argument&) {
+            refused_bail = true;
+        }
+        test::require(refused_bail, "--pinned-args refuses --bail-miss");
+        opt.bail_miss = false;
         opt.lean_guard = false;
         bool refused = false;
         try {

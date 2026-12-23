@@ -809,10 +809,10 @@ ProjectSummary generate_native_project(
     block_options.pinned_args = options.pinned_args;
     if (options.pinned_args &&
         (!options.chain_blocks || !options.batch_accounting ||
-         !options.lean_guard || train || fuse || emit_leaf_chains()))
+         !options.lean_guard || options.bail_miss || train || fuse || emit_leaf_chains()))
         throw std::invalid_argument(
             "--pinned-args needs --chain-blocks --batch-accounting --lean-guard "
-            "and excludes trace fusion, edge training and NWIIU_CHAIN_LEAVES");
+            "and excludes trace fusion, edge training, --bail-miss and NWIIU_CHAIN_LEAVES");
     if (options.chain_blocks) {
         block_options.chain = true;
         const bool leaves = emit_leaf_chains();
