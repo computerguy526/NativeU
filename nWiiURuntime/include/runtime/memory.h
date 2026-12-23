@@ -379,6 +379,8 @@ public:
     }
     // Marks the pages of a span written through checked_span as resident.
     void mark_written(uint32_t address, uint32_t size);
+    // mark_written without the nxgen bump: for the bulk writers, whose GenNoteWrite bumps once after the bytes land.
+    void mark_pages_written(uint32_t address, uint32_t size);
     // pmspeed3: direct view of `size` guest bytes (raw big-endian bytes) when
     // the flat mapping is active, else null. Same bytes read_bytes copies,
     // without the copy; the caller must not write through it.
