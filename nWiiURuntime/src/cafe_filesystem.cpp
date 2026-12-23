@@ -2648,6 +2648,17 @@ void CafeFilesystem::state_io(state::Archive& ar) {
         return rel.generic_string();
     };
     uint64_t n = ar.count(files_.size());
+    if (ar.schema()) {
+        // nustate2: one open-file record stands for the list.
+        uint32_t h{};
+        uint8_t kind{};
+        std::string where;
+        File file;
+        ar.fields(h, kind, where, file.client, file.decoded_contents, file.position, file.read,
+                  file.write, file.append, file.namespace_writable, file.system_language,
+                  file.save_quota);
+        return;
+    }
     if (ar.saving()) {
         for (auto& [handle, file] : files_) {
             if (file.write) file.stream.flush();

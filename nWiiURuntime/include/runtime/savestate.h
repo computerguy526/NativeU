@@ -15,11 +15,24 @@
 // cooperative scheduler is idle there and every guest thread is a CPUContext
 // record (a blocked HLE call is retried on wake, so no host frame is live).
 // A save request ends the scheduler's budget right after the next swap, so a
-// state is frame aligned. A state only loads into the build that wrote it.
+// state is frame aligned.
+//
+// nustate2 (2026-12-23), format v3: the header carries the SCHEMA key of the
+// writer's state layout (state_archive.h schema walk over Machine::state_io).
+// A state loads when the guest layout matches and this build reads the
+// writer's schema (same key, or a key listed in schema_reads()). v2 states
+// (no key) load while this build's layout is still a v2 wire layout. A state
+// this build cannot read is refused with both keys, never half-loaded.
+//   NWIIU_STATE_FORCE=1           try to load a state whose schema is not known to be readable
+//                                 (the section markers still stop a misread; boot load exits 3)
+//   NWIIU_STATE_SCHEMA_DUMP=<file>  write this build's schema, one line per field (diff two builds)
+// After a load every derived host cache is invalidated (restore_epoch(),
+// on_restore() callbacks, write generations) and parked pollers are woken.
 
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -44,8 +57,8 @@ namespace nwii::runtime::savestate {
 
 inline constexpr char kMagic[8] = {'N', 'W', 'U', 'S', 'T', 'A', 'T', '1'};
 // v2 adds title + layout (cross-build loading). v1 states still read; they
-// load only into the build that wrote them (build_id).
-inline constexpr uint32_t kFormatVersion = 2;
+// load only into the build that wrote them (build_id). v3 adds schema.
+inline constexpr uint32_t kFormatVersion = 3;
 
 struct Header {
     uint32_t version{kFormatVersion};
@@ -61,13 +74,25 @@ struct Header {
     // Host-only changes (renderer, HLE, pacing) leave it unchanged.
     std::string title;
     std::string layout;
+    // v3: schema key of the writer's state layout (16 hex digits).
+    std::string schema;
 };
 
 // What a state must match to load here.
 struct Identity {
     std::string build_id;
     std::string layout;
+    std::string schema;  // "" = not checked (tests without a Machine)
 };
+
+// This build's schema key / its readable form (a walk of Machine::state_io:
+// type level, the same for every machine of one build).
+std::string schema_key(Machine& machine);
+std::string schema_text(Machine& machine);
+// True when a build whose schema is `mine` reads a payload written under
+// `writer` as it is. `writer` empty = a v2 state (no key).
+bool schema_reads(std::string_view writer, std::string_view mine);
+void set_schema_for_tests(std::string schema);
 
 // Identity of the running executable: Mach-O LC_UUID on Apple, else
 // "<size>-<mtime>" of /proc/self/exe. Overridable for tests.
@@ -90,7 +115,14 @@ Identity identity(Machine& machine);
 
 // Machine payload (tests use these directly).
 std::vector<uint8_t> capture(Machine& machine);
-void restore(Machine& machine, std::vector<uint8_t> payload);
+// `version`: format version of the file the payload came from.
+void restore(Machine& machine, std::vector<uint8_t> payload, uint32_t version = kFormatVersion);
+// Derived host caches (anything computed from guest memory or guest state and
+// kept outside the state) must not survive a load: restore() bumps the epoch,
+// bumps every write generation (runtime/write_gen.h, where present) and runs
+// the callbacks. Callbacks run on the restoring thread at the run boundary.
+uint64_t restore_epoch();
+void on_restore(std::function<void()> callback);
 
 // File level (main thread, at a run boundary).
 std::filesystem::path state_dir();

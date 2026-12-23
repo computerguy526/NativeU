@@ -7569,7 +7569,7 @@ void Gx2Runtime::state_io(state::Archive& ar) {
     std::vector<std::string> names = display_list_handler_names_;
     ar.io(names);
     ar.io(recorded_display_lists_);
-    if (ar.saving()) return;
+    if (!ar.loading()) return;  // saving, or the schema walk (nustate2)
     // nxreview: GX2GetSwapInterval answers guest_swap_interval_ (nx30); a restored state brings its own interval
     // (the frame pin, if on, re-applies its floor at the next swap).
     guest_swap_interval_ = state_.swap_interval;

@@ -5,6 +5,12 @@
 
 #include "runtime/machine.h"
 #include "runtime/state_archive.h"
+#include "runtime/suspend_wait.h"
+#include "runtime/yield_park.h"
+#if __has_include("runtime/write_gen.h")
+#include "runtime/write_gen.h"  // nxgen lines only
+#define NWII_STATE_HAS_WGEN 1
+#endif
 
 #include <zstd.h>
 
@@ -110,6 +116,11 @@ void memory_state_io(GuestMemory& memory, state::Archive& ar) {
     constexpr uint32_t kEnd = 0xFFFFFFFFu;
     const auto page_c = stolen(PageConstTag{});
     const auto page_m = stolen(PageMutTag{});
+    if (ar.schema()) {
+        // nustate2: mapping records (address, size, permissions), then (page index, 4 KiB) records.
+        ar.schema_note("memory-pages-v1", sizeof(MemoryPermissions));
+        return;
+    }
     if (memory.flat_span(0, 1) != nullptr)
         throw state::StateError("save state: host-mapped guest memory is not supported");
     std::vector<MapRec> saved;
@@ -374,6 +385,7 @@ void header_io(state::Archive& ar, Header& h) {
     ar.fields(h.version, h.build_id, h.title_id, h.swap, h.created, h.note, h.env,
               h.payload_bytes);
     if (h.version >= 2) ar.fields(h.title, h.layout);
+    if (h.version >= 3) ar.fields(h.schema);
 }
 
 std::vector<uint8_t> read_all(const std::filesystem::path& path) {
@@ -513,12 +525,71 @@ std::pair<Header, std::vector<uint8_t>> decode(const std::vector<uint8_t>& file)
     return {std::move(header), std::move(payload)};
 }
 
+// ---- schema ---------------------------------------------------------------
+//
+// kWireSchema is the key of the state layout of THIS source (savestate_test
+// "schema is pinned" fails when a change moves it). When it moves:
+//   - the wire bytes did not change (a field was only renamed): put the new key
+//     in kWireSchema and the old one in kSameWire;
+//   - they did change: bump kFormatVersion, read the new fields only
+//     `if (ar.version() >= N)` (state_archive.h) so older payloads still load,
+//     put the new key in kWireSchema, keep the old keys in kSameWire only if
+//     that migration reads them, and drop kV2Wire if v2 payloads no longer read.
+// v2 states carry no key: they were written with the layout of the 12-21/12-22
+// play builds, which is kWireSchema's layout (USER states of 12-22 load in it).
+namespace {
+constexpr std::string_view kWireSchema = "cf03b3e96b0df4e8";
+constexpr std::string_view kSameWire[] = {kWireSchema};
+constexpr bool kV2Wire = true;  // a v2 payload has kWireSchema's layout
+std::string g_schema_override;
+}  // namespace
+
+bool schema_reads(std::string_view writer, std::string_view mine) {
+    if (mine.empty()) return true;  // not checked
+    if (writer.empty()) return kV2Wire && mine == kWireSchema;
+    if (writer == mine) return true;
+    if (mine != kWireSchema) return false;  // a layout nobody pinned: only its own states
+    for (const auto k : kSameWire)
+        if (writer == k) return true;
+    return false;
+}
+
+void set_schema_for_tests(std::string schema) { g_schema_override = std::move(schema); }
+
+std::string schema_key(Machine& machine) {
+    if (!g_schema_override.empty()) return g_schema_override == "-" ? "" : g_schema_override;
+    state::Archive ar(state::Archive::SchemaTag{});
+    ar.section("nwustate");
+    machine.state_io(ar);
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(ar.schema_hash()));
+    return buf;
+}
+
+std::string schema_text(Machine& machine) {
+    std::string text;
+    state::Archive ar(state::Archive::SchemaTag{}, &text);
+    ar.section("nwustate");
+    machine.state_io(ar);
+    return text;
+}
+
 std::optional<std::string> refusal(const Header& header, const Identity& mine) {
     if (header.version >= 2 && !header.layout.empty() && !mine.layout.empty()) {
         if (header.layout != mine.layout)
             return "state is for a different game binary/version (guest layout " + header.layout +
                    ", this build's is " + mine.layout + ")";
-        return std::nullopt;  // same guest code: any host build can load it
+        // Same guest code: any host build whose state layout reads the writer's can load it.
+        const std::string_view writer = header.version >= 3 ? std::string_view(header.schema)
+                                                             : std::string_view();
+        if (header.version >= 3 && writer.empty()) return std::nullopt;  // writer did not check
+        if (schema_reads(writer, mine.schema) || env("NWIIU_STATE_FORCE") != nullptr)
+            return std::nullopt;
+        return "state layout differs: the state was written with schema " +
+               (writer.empty() ? std::string("v2 (no key)") : std::string(writer)) +
+               " by build " + header.build_id + ", this build's is " + mine.schema +
+               " (a serialized struct changed since; load it with the build that wrote it, or "
+               "take the spot again. NWIIU_STATE_FORCE=1 tries anyway)";
     }
     if (header.build_id != mine.build_id)
         return "state was saved by build " + header.build_id + ", this build is " +
@@ -534,9 +605,10 @@ void set_layout_for_tests(std::string layout) { g_layout_override = std::move(la
 
 Identity identity(Machine& machine) {
     static std::string cached;
-    if (!g_layout_override.empty()) return {build_id(), g_layout_override == "-" ? "" : g_layout_override};
+    if (!g_layout_override.empty())
+        return {build_id(), g_layout_override == "-" ? "" : g_layout_override, schema_key(machine)};
     if (cached.empty()) cached = machine.guest_layout();
-    return {build_id(), cached};
+    return {build_id(), cached, schema_key(machine)};
 }
 
 std::vector<uint8_t> capture(Machine& machine) {
@@ -546,14 +618,44 @@ std::vector<uint8_t> capture(Machine& machine) {
     return std::move(ar.buffer());
 }
 
-void restore(Machine& machine, std::vector<uint8_t> payload) {
+namespace {
+std::atomic<uint64_t> g_restore_epoch{0};
+std::mutex g_restore_mutex;
+std::vector<std::function<void()>> g_restore_callbacks;
+}  // namespace
+
+uint64_t restore_epoch() { return g_restore_epoch.load(std::memory_order_acquire); }
+
+void on_restore(std::function<void()> callback) {
+    const std::lock_guard lock(g_restore_mutex);
+    g_restore_callbacks.push_back(std::move(callback));
+}
+
+void restore(Machine& machine, std::vector<uint8_t> payload, uint32_t version) {
     state::Archive ar(std::move(payload));
+    ar.set_version(version);
     ar.section("nwustate");
     machine.state_io(ar);
     if (!ar.at_end()) throw state::StateError("save state has trailing data");
     // nxtaskwait: workers parked by a TaskWait row re-check after a load (the
     // host-side registry of parked threads is not part of the state).
     machine.coreinit().task_wait_release_all();
+    // nustate2: the same for the other host-side park registries (yield park,
+    // suspend wait): a restored thread asleep on their wait object polls again
+    // at once instead of sleeping out a timeout nobody registered.
+    machine.wake_waiters(YieldPark::kWaitObject);
+    machine.wake_waiters(SuspendWait::kWaitObject);
+    // Derived host caches: every guest page was rewritten under them.
+#if defined(NWII_STATE_HAS_WGEN)
+    wgen::note_all(wgen::kSrcOther);
+#endif
+    g_restore_epoch.fetch_add(1, std::memory_order_acq_rel);
+    std::vector<std::function<void()>> callbacks;
+    {
+        const std::lock_guard lock(g_restore_mutex);
+        callbacks = g_restore_callbacks;
+    }
+    for (const auto& callback : callbacks) callback();
 }
 
 std::filesystem::path state_dir() {
@@ -588,6 +690,7 @@ std::filesystem::path save_file(Machine& machine, const std::filesystem::path& d
     header.build_id = build_id();
     header.title = title_name();
     header.layout = identity(machine).layout;
+    header.schema = identity(machine).schema;
     header.swap = machine.cafe_runtime().gx2().state().swap_count;
     header.created = now_text("%Y-%m-%d %H:%M:%S");
     header.note = note;
@@ -647,12 +750,13 @@ void load_file(Machine& machine, const std::filesystem::path& path) {
             std::fprintf(stderr, "STATE env differs from the save: %s=%s (now %s)\n", k.c_str(),
                          v.c_str(), it == mine.end() ? "unset" : it->second.c_str());
     }
-    restore(machine, std::move(payload));
+    restore(machine, std::move(payload), header.version);
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     char line[512];
-    std::snprintf(line, sizeof line, "LOADED %s swap=%" PRIu64 " saved=%s ms=%.0f",
-                  path.filename().c_str(), header.swap, header.created.c_str(), ms);
+    std::snprintf(line, sizeof line, "LOADED %s swap=%" PRIu64 " saved=%s ms=%.0f format=v%u epoch=%" PRIu64,
+                  path.filename().c_str(), header.swap, header.created.c_str(), ms, header.version,
+                  restore_epoch());
     set_status(line);
 }
 
@@ -722,9 +826,16 @@ void parse_save_at() {
 
 void at_run_boundary(Machine& machine) {
     parse_save_at();
-    (void)identity(machine);  // layout key from the boot image, before guest code runs
+    const Identity mine = identity(machine);  // layout key from the boot image, before guest code runs
     if (!g_boot_load_done) {
         g_boot_load_done = true;
+        std::fprintf(stderr, "STATE format=v%u schema=%s%s layout=%s build=%s\n", kFormatVersion,
+                     mine.schema.c_str(), mine.schema == kWireSchema ? "" : " (unpinned)",
+                     mine.layout.c_str(), mine.build_id.c_str());
+        if (const char* dump = env("NWIIU_STATE_SCHEMA_DUMP")) {
+            std::ofstream out(dump, std::ios::trunc);
+            out << "schema " << mine.schema << "\n" << schema_text(machine);
+        }
         if (const char* load = env("NWIIU_STATE_LOAD")) {
             std::filesystem::path path = load;
             if (path == "latest") {
