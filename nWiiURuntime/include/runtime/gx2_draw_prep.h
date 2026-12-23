@@ -937,8 +937,16 @@ public:
 
     // Guest wrote [begin, end): drops every stream decoded from an overlapping
     // byte range (GX2Invalidate attribute-buffer mode).
+    // nxrcpu NWIIU_RCPU_INVAL=1: the same set of entries is found through a
+    // source-range index (narrow ranges by begin address, wide/wrapped ones in
+    // a side set) instead of walking the whole map per invalidate (HW hw22
+    // hub: invalidate_range + map iteration ~15 % of the render thread).
     void invalidate_range(uint32_t begin, uint32_t end) {
         memo_.clear();
+        if (indexed_) {
+            invalidate_indexed(begin, end);
+            return;
+        }
         for (auto it = map_.begin(); it != map_.end();) {
             const ByteRange r = source_range(it->first);
             if (r.begin < end && begin < r.end) {
@@ -984,6 +992,7 @@ private:
         e.tick = ++tick_;
         const auto ins = map_.emplace(key, std::move(e)).first;
         ins->second.pos = lru_.insert(lru_.end(), &ins->first);
+        if (indexed_) index_add(ins->first, ins->second);
         while (map_.size() > max_entries_ || bytes_ > max_bytes_) {
             evict_one();
         }
@@ -996,7 +1005,16 @@ public:
         map_.clear();
         lru_.clear();
         bytes_ = 0;
+        by_begin_.clear();
+        wide_.clear();
+        max_span_ = 0;
     }
+    // nxrcpu: index on/off (tests / A-B; set before the first insert).
+    void set_indexed(bool on) { indexed_ = on; }
+    bool indexed() const { return indexed_; }
+    // Ranges longer than this (or wrapping the address space) are kept in the
+    // linear side set so the begin-address window stays short.
+    static constexpr uint32_t kNarrowSpanMax = 1u << 20;
     // Test / A-B hook: false = the legacy O(n) scan for the victim.
     void set_lru(bool on) { lru_on_ = on; }
     bool contains(const StreamKey& key) const { return map_.count(key) != 0; }
@@ -1013,11 +1031,54 @@ private:
         uint64_t used_swap{};
         uint64_t tick{};
         std::list<const StreamKey*>::iterator pos;  // node in lru_
+        // nxrcpu NWIIU_RCPU_INVAL: node in by_begin_ (narrow) or member of wide_
+        std::multimap<uint32_t, const StreamKey*>::iterator ipos{};
+        bool wide{};
     };
     void drop(std::map<StreamKey, Entry>::iterator it) {
         bytes_ -= it->second.data->size();
         lru_.erase(it->second.pos);
+        if (indexed_) index_remove(it->first, it->second);
         map_.erase(it);
+    }
+    void index_add(const StreamKey& key, Entry& e) {
+        const ByteRange r = source_range(key);
+        if (r.end < r.begin || r.end - r.begin > kNarrowSpanMax) {
+            e.wide = true;
+            wide_.insert(&key);
+            return;
+        }
+        e.wide = false;
+        max_span_ = std::max(max_span_, r.end - r.begin);
+        e.ipos = by_begin_.emplace(r.begin, &key);
+    }
+    void index_remove(const StreamKey& key, Entry& e) {
+        if (e.wide) {
+            wide_.erase(&key);
+        } else {
+            by_begin_.erase(e.ipos);
+        }
+        if (by_begin_.empty()) max_span_ = 0;
+    }
+    // Every narrow entry overlapping [begin, end) has r.begin in
+    // [begin - max_span_, end); wide ones are checked one by one.
+    void invalidate_indexed(uint32_t begin, uint32_t end) {
+        inval_hits_.clear();
+        const uint32_t lo = begin > max_span_ ? begin - max_span_ : 0;
+        for (auto i = by_begin_.lower_bound(lo); i != by_begin_.end() && i->first < end; ++i) {
+            const ByteRange r = source_range(*i->second);
+            if (r.begin < end && begin < r.end) inval_hits_.push_back(i->second);
+        }
+        for (const StreamKey* k : wide_) {
+            const ByteRange r = source_range(*k);
+            if (r.begin < end && begin < r.end) inval_hits_.push_back(k);
+        }
+        for (const StreamKey* k : inval_hits_) {
+            const auto it = map_.find(*k);
+            if (it == map_.end()) continue;
+            drop(it);
+            ++stats_.invalidated;
+        }
     }
     // Victim = least (used_swap, tick). Both are set together on every touch
     // and the swap argument never decreases, so that order is the touch order:
@@ -1051,6 +1112,14 @@ private:
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> memo_;
     uint64_t memo_swap_{~uint64_t{0}};
     StreamCacheStats stats_;
+    bool indexed_ = [] {  // nxrcpu NWIIU_RCPU_INVAL=1 (default off)
+        const char* v = std::getenv("NWIIU_RCPU_INVAL");
+        return v != nullptr && v[0] == '1';
+    }();
+    std::multimap<uint32_t, const StreamKey*> by_begin_;
+    std::set<const StreamKey*> wide_;
+    uint32_t max_span_{};
+    std::vector<const StreamKey*> inval_hits_;
 };
 
 // ------------------------------------------------------- invalidate log

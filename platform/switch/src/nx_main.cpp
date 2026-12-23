@@ -898,7 +898,7 @@ void run_title(void*) {
                 last_beat = Clock::now();
                 runtime::fallback_log::dump_now();  // nxperf: NWIIU_FALLBACK_LOG, rewritten every beat (a crash keeps it)
                 m = nx::memory_totals();
-                const struct mallinfo mi = mallinfo();
+                const nx::HeapInfo mi = nx::heap_info();  // nxrcpu: cached with NWIIU_RCPU_MALLINFO_S
                 static unsigned long long last_dump_heap = 0;
                 const auto gs = nx_sdl_gpu_stats();
                 const auto ws = nx::window_stats();

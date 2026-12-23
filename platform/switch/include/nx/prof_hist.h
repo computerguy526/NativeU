@@ -107,7 +107,10 @@ inline size_t guest_rows(const char* v) {
 }
 // nxover: NWIIU_NX_PROF_LR=1 also histograms the guest thread's LR (x30): for a leaf helper (the paged-store
 // accessors, a veneer) that is its caller, so the generated function paying for an access shows up by name.
-inline bool lr_enabled(const char* v) { return v != nullptr && v[0] == '1'; }
+inline bool lr_enabled(const char* v) { return v != nullptr && (v[0] == '1' || v[0] == '2'); }
+// nxrcpu: NWIIU_NX_PROF_LR=2 adds the render thread's LR ("render_lr" rows): the render thread's top leaf is
+// memcpy/memmove (hw22 hub: 42 % of its non-wait samples), whose LR names the copying caller.
+inline bool render_lr_enabled(const char* v) { return v != nullptr && v[0] == '2'; }
 // " dropped=<g>/<r> zero=<g>/<r>" appended to the #window line (table overflow / PC 0 samples).
 inline int window_extra(char* buf, size_t n, const PcHist& g, const PcHist& r) {
     return std::snprintf(buf, n, " dropped=%llu/%llu zero=%llu/%llu", static_cast<unsigned long long>(g.dropped()),

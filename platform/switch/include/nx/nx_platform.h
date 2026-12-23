@@ -62,6 +62,11 @@ struct MemoryTotals {
     uint64_t total{}, used{}, heap_region{}, alias_region{}, system_resource{};
 };
 MemoryTotals memory_totals();
+// nxrcpu NWIIU_RCPU_MALLINFO_S: newlib mallinfo(), walked at most once per period (0/unset = every call).
+struct HeapInfo {
+    uint64_t arena{}, uordblks{}, fordblks{};
+};
+HeapInfo heap_info();
 
 // nxm4: track live operator-new blocks >= 64 KiB by call site (NWIIU_NX_ALLOCTRACK=1) and log the top sites.
 void alloc_track_enable();

@@ -43,6 +43,8 @@ int main() {
     require(guest_rows(nullptr) == 1000 && guest_rows("10") == 50 && guest_rows("99999") == 16384 && guest_rows("2000") == 2000,
             "rows clamp");
     require(lr_enabled("1") && !lr_enabled("0") && !lr_enabled(nullptr), "NWIIU_NX_PROF_LR");
+    require(lr_enabled("2") && render_lr_enabled("2") && !render_lr_enabled("1") && !render_lr_enabled(nullptr),
+            "NWIIU_NX_PROF_LR=2: guest + render LR");
     char ex[128];
     window_extra(ex, sizeof ex, small, h);
     char want[128];

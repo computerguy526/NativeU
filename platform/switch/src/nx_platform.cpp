@@ -467,6 +467,23 @@ uint64_t g_boot_t0 = 0;
 int g_boot_on = -1;  // -1 = not decided (before env.txt was read: on)
 }  // namespace
 
+HeapInfo heap_info() {
+    static const uint32_t period_s = bootlog::mallinfo_period_s(std::getenv("NWIIU_RCPU_MALLINFO_S"));
+    if (period_s == 0) {
+        const struct mallinfo mi = mallinfo();
+        return {static_cast<unsigned>(mi.arena), static_cast<unsigned>(mi.uordblks), static_cast<unsigned>(mi.fordblks)};
+    }
+    static std::mutex mu;
+    static bootlog::HeapInfoCache cache;
+    static HeapInfo value;
+    std::lock_guard<std::mutex> lock(mu);
+    if (cache.refresh(armGetSystemTick(), armGetSystemTickFreq() * period_s)) {
+        const struct mallinfo mi = mallinfo();
+        value = {static_cast<unsigned>(mi.arena), static_cast<unsigned>(mi.uordblks), static_cast<unsigned>(mi.fordblks)};
+    }
+    return value;
+}
+
 void boot_mark(const char* stage, bool full) {
     if (g_boot_on == -1 && g_early_env_lines_known()) g_boot_on = bootlog::enabled_from(std::getenv("NWIIU_NX_BOOTLOG")) ? 1 : 0;
     if (g_boot_on == 0) return;
@@ -478,7 +495,7 @@ void boot_mark(const char* stage, bool full) {
     m.used = info(InfoType_UsedMemorySize);
     m.system_resource = info(InfoType_SystemResourceSizeTotal);
     m.alias_region = info(InfoType_AliasRegionSize);
-    m.heap_in_use = static_cast<unsigned>(mallinfo().uordblks);
+    m.heap_in_use = heap_info().uordblks;  // nxrcpu: cached walk when NWIIU_RCPU_MALLINFO_S is set
     const uint64_t ms = (now - g_boot_t0) * 1000 / armGetSystemTickFreq();
     char line[320];
     const unsigned seq = ++g_boot_seq;

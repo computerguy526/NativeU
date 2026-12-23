@@ -77,6 +77,14 @@ add_library(nwiiu_runtime STATIC ${lzma}
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # nxbest: SO_CPU kernels must match the GPU path bit for bit (no fused multiply-add contraction), as on the Mac.
 set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+# nxrcpu: -DNWIIU_NX_HOT_O2=ON builds the render-thread TUs at -O2 instead of the tree's -Os (hw22 hub samples:
+# BulkView::read32 and other one-line helpers are out-of-line calls at -Os). Code size stays dominated by the
+# generated shards (still -Os). Default OFF.
+option(NWIIU_NX_HOT_O2 "build the render-thread TUs (nx_main, nx_sdl_gpu, nx_sdl_render, so_cpu) at -O2" OFF)
+if(NWIIU_NX_HOT_O2)
+    set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math;-O2")
+    message(STATUS "nxrcpu: render-thread TUs at -O2")
+endif()
 target_include_directories(nwiiu_runtime PRIVATE ${NU}/nWiiURuntime/third_party/lzma920)
 target_include_directories(nwiiu_runtime BEFORE PRIVATE ${DEKO3D_INCLUDE})
 # Same translator stamp as the Mac build (nWiiURuntime/CMakeLists.txt), so the USER's harvested shader cache
@@ -143,6 +151,10 @@ if(NWIIU_NX_SDL3_INCLUDE)
     target_include_directories(nwiiu_sdl_nx PUBLIC ${NWIIU_NX_SDL3_INCLUDE})
     target_include_directories(nwiiu_sdl_nx BEFORE PRIVATE ${DEKO3D_INCLUDE})
     target_link_libraries(nwiiu_sdl_nx PUBLIC nwiiu_runtime)
+    if(NWIIU_NX_HOT_O2)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/sdl_nx/nx_sdl_gpu.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/sdl_nx/nx_sdl_render.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    endif()
 endif()
 
 add_library(nwiiu_recomp STATIC ${NU}/nWiiURecomp/src/runner_cli.cpp)
@@ -200,4 +212,7 @@ if(NWIIU_NX_GENERATED)
     target_link_libraries(${NX_TITLE_NRO}_interp PRIVATE nwiiu_sdl_nx)
     set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTY COMPILE_DEFINITIONS
         "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"" "NWIIU_NX_RPX_NAME=\"${NWIIU_NX_RPX}\"")
+    if(NWIIU_NX_HOT_O2)  # nxrcpu: WiiURenderer (header-only) is compiled here
+        set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTY COMPILE_OPTIONS "-O2")
+    endif()
 endif()
