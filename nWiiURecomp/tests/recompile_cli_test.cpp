@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] [--pinned-args] [--fault-access] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--pinned-args] [--fault-access] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -294,6 +294,31 @@ int main() {
                               std::string::npos &&
                           lean_out.find("pinned-args") == std::string::npos,
                       "--pinned-args reported: " + pin_out);
+        // nxpc2 --lean-pc2: reported only when on (implies --lean-pc); the
+        // registry names it for the NX boot log; off = the lean-pc bytes.
+        const auto [pc2_code, pc2_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--fast-guard",
+             "--lean-pc", "--lean-pc2"},
+            temp.path() / "pc2");
+        const auto [pc1_code, pc1_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--fast-guard",
+             "--lean-pc", "--no-lean-pc2"},
+            temp.path() / "pc1");
+        test::require(pc2_code == 0 && pc1_code == 0 &&
+                          pc2_out.find(" lean-pc=on lean-pc2=on") != std::string::npos &&
+                          pc1_out.find("lean-pc2") == std::string::npos,
+                      "--lean-pc2 reported: " + pc2_out);
+        {
+            std::ifstream reg(temp.path() / "pc2" / "registry.cpp");
+            const std::string text{std::istreambuf_iterator<char>(reg), {}};
+            std::ifstream reg1(temp.path() / "pc1" / "registry.cpp");
+            const std::string text1{std::istreambuf_iterator<char>(reg1), {}};
+            test::require(text.find("nwiiu_export_codegen() { return \"lean_pc2\"; }") != std::string::npos &&
+                              text1.find("nwiiu_export_codegen") == std::string::npos,
+                          "registry names lean_pc2 only when on");
+        }
         const auto [pin_bad_code, pin_bad_out] = run(
             fixture_profile, {"--chain-blocks", "--pinned-args"},
             temp.path() / "pinned-bad");

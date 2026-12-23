@@ -21,6 +21,8 @@
 
 #include <array>
 #include "nx/features_line.h"
+// nxpc2: defined by the export's registry.cpp when a codegen option is on (weak: older exports).
+extern "C" const char* nwiiu_export_codegen() __attribute__((weak));
 #include "nx/bench.h"
 #include "nx/gpu_busy.h"
 #include "runtime/exec_counters.h"
@@ -517,8 +519,10 @@ void run_title(void*) {
 #ifndef NWIIU_NX_CODEGEN_TAG
 #define NWIIU_NX_CODEGEN_TAG ""
 #endif
-            const std::string f = nwii::nx::features::line([](const char* k) { return static_cast<const char*>(std::getenv(k)); },
-                                                           NWIIU_NX_CODEGEN_TAG);
+            std::string f = nwii::nx::features::line([](const char* k) { return static_cast<const char*>(std::getenv(k)); },
+                                                     NWIIU_NX_CODEGEN_TAG);
+            // nxpc2: codegen options of the export (registry.cpp), e.g. "codegen=lean_pc2".
+            if (nwiiu_export_codegen != nullptr) f += std::string(" codegen=") + nwiiu_export_codegen();
             for (size_t at = 0; at < f.size(); at += 180) nx::boot_markf("%s%s", at ? "features+ " : "", f.substr(at, 180).c_str());
         }
         nx::boot_markf("title: creating renderer (%s: deko3d device/queue/swapchain/memblocks)", gpu ? "gpu" : "scan");

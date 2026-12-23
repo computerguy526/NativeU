@@ -113,6 +113,11 @@ constexpr bool kPinned = true;
 #else
 constexpr bool kPinned = false;
 #endif
+#if NWIIU_CHAIN_PC2
+constexpr bool kPc2 = true;  // nxpc2 --lean-pc2 (on the fast flavour)
+#else
+constexpr bool kPc2 = false;
+#endif
 #if NWIIU_CHAIN_BATCH
 constexpr bool kBatch = true;
 #else
@@ -250,6 +255,7 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
     options.fast_guard = fast;
     options.indirect_chain = fast;
     options.lean_pc = fast;  // nxguest --lean-pc rides on the fast flavour
+    options.lean_pc2 = fast && kPc2;
     options.bail_miss = fast && !kPinned;  // and --bail-miss (fault scenario: interpreter takes the access)
     options.pinned_args = kPinned && chain_blocks && batch && lean;
     options.blocks_per_shard = 2;
@@ -303,6 +309,7 @@ std::string generate_fault_fixture() {
     nwiiu::recomp::NativeBlockOptions batched;
     batched.batch_accounting = true;
     batched.lean_pc = kFast;  // fast flavour: pc stores only where observed
+    batched.lean_pc2 = kPc2;
     std::string text =
            nwiiu::recomp::generate_native_block("batch_fault_plain",
                                                 kFaultText, words, {}) +
@@ -316,6 +323,7 @@ std::string generate_fault_fixture() {
         pinned.pinned_args = true;
         pinned.fast_guard = kFast;  // nxcode: the NX flavour under the pinned one
         pinned.lean_pc = kFast;
+        pinned.lean_pc2 = kPc2;
         text += "\n" + nwiiu::recomp::generate_native_block(
                            "batch_fault_pinned", kFaultText, words, {}, pinned);
         // stmw / lmw are written out per register in pinned form.
@@ -361,6 +369,39 @@ void test_generator_output() {
     test::require(read_file(NWIIU_CHAIN_FIXTURE_PATH) == chained,
                   "chain fixture matches the generator output "
                   "(NWIIU_REGEN_FIXTURE=1 to refresh)");
+    if (kPc2) {
+        // nxpc2 --lean-pc2: no instruction stores cpu.pc (addi / lwz are
+        // inline forms; cmpwi, bc and the six b / bl / blr run over the pc view); every
+        // block keeps its exit pc in nwii_next, its tails test that, and
+        // cpu.pc is written once where it leaves chained code. Fault arms:
+        // pc from the fault (always), block start for host exceptions.
+        test::require(count_of(chained, "\n    cpu.pc = 0x") == 0,
+                      "no per-instruction pc store");
+        test::require(count_of(chained, "nopc::Ctx nwii_v{cpu, 0x") == 8,
+                      "8 helper-form instructions run over the pc view");
+        test::require(count_of(chained, "    uint32_t nwii_next = 0;\n") == 10 &&
+                          count_of(chained, "    cpu.pc = nwii_next;\n") >= 10,
+                      "one exit variable per block, stored on the exits");
+        test::require(count_of(chained, "        cpu.pc = fault.pc;\n") == 10 &&
+                          chained.find("if (fault.pc != 0)") == std::string::npos,
+                      "the GuestFault arm takes the pc from the fault");
+        test::require(count_of(chained, "nwii_next == 0x02000030 && ") == 2 &&
+                          count_of(chained, "nwii_next == 0x02000000 && ") == 1 &&
+                          count_of(chained, "nwii_next == 0x02000040 && ") == 2 &&
+                          chained.find("cpu.pc == 0x") == std::string::npos,
+                      "tails test the exit variable, not cpu.pc");
+        test::require(kPinned ? count_of(chained, "pin::ppc::nopc::") > 0 &&
+                                    chained.find("nwii::runtime::ppc::") == std::string::npos
+                              : chained.find("pin::") == std::string::npos,
+                      "pinned bodies use the pinned pc view");
+        const std::string without = generate_shards(true, kBatch, kLean, kFast);
+        test::require(without == chained, "deterministic");
+#if NWIIU_CHAIN_BATCH
+        test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) == generate_fault_fixture(),
+                      "fault fixture matches the generator output");
+#endif
+        return;
+    }
 #if NWIIU_CHAIN_PINNED
     {
         // Ten blocks: a pinned-convention body and a standard entry each.
