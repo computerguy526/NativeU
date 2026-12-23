@@ -73,6 +73,7 @@ struct Window {
     std::unique_ptr<Slab> slab;
     std::vector<CodeMemPiece> pieces;
     Result last_rc{};
+    uint64_t granule{kGranule};  // nxwindow: commit granule (codemem: NWIIU_NX_WINDOW_GRANULE_KB; physical: 2 MiB)
 };
 Window g_window;
 
@@ -200,10 +201,11 @@ void* reserve_codemem(uint64_t bytes) {
     const char* slab_mb = std::getenv("NWIIU_NX_WINDOW_SLAB_MB");
     const uint64_t slab = slab_mb != nullptr && std::atoi(slab_mb) > 0 ? uint64_t(std::atoi(slab_mb)) << 20 : kDefaultSlab;
     g_window.codemem = true;
-    g_window.slab = std::make_unique<Slab>(heap_aligned_alloc, kGranule, slab);
+    g_window.granule = parse_window_granule(std::getenv("NWIIU_NX_WINDOW_GRANULE_KB"));
+    g_window.slab = std::make_unique<Slab>(heap_aligned_alloc, g_window.granule, slab);
     boot_markf("window: codemem: handle via %s, reserved %p +%lu MiB, test svcMapProcessCodeMemory 2 MiB", how,
                found, bytes >> 20);
-    if (!map_codemem(base, kGranule)) {
+    if (!map_codemem(base, g_window.granule)) {
         boot_markf("window: codemem: svcMapProcessCodeMemory/SetProcessMemoryPermission refused rc=0x%x -> no window",
                    g_window.last_rc);
         log("nxmem: code-memory test commit refused rc=0x%x: no window", g_window.last_rc);
@@ -212,6 +214,7 @@ void* reserve_codemem(uint64_t bytes) {
         virtmemUnlock();
         g_window.reservation = nullptr;
         g_window.codemem = false;
+        g_window.granule = kGranule;
         g_window.slab.reset();
         return nullptr;
     }
@@ -242,16 +245,17 @@ void* reserve_window(uint64_t size, WindowMode mode) {
     if (g_window.codemem) {
         g_window.base = reinterpret_cast<uintptr_t>(window);
         g_window.size = bytes;
-        g_window.map = std::make_unique<GranuleMap>(bytes, kGranule);
+        g_window.map = std::make_unique<GranuleMap>(bytes, g_window.granule);
         g_window.map->mark({0, 1});
         g_window.mode = mode;
     }
     g_window.on_touch = cfg.commit_on_touch;
     install_commit_hooks();
-    boot_markf("window: guest window ON (%s, commit %s) %p +%lu MiB", g_window.codemem ? "code memory" : "physical",
-               g_window.on_touch ? "touch" : "map", window, bytes >> 20);
-    log("nxmem: guest window %p +%lu MiB backend=%s commit=%s", window, bytes >> 20,
-        g_window.codemem ? "codemem" : "physical", g_window.on_touch ? "touch" : "map");
+    boot_markf("window: guest window ON (%s, commit %s, granule %lu KiB) %p +%lu MiB",
+               g_window.codemem ? "code memory" : "physical", g_window.on_touch ? "touch" : "map",
+               g_window.granule >> 10, window, bytes >> 20);
+    log("nxmem: guest window %p +%lu MiB backend=%s commit=%s granule=%luK", window, bytes >> 20,
+        g_window.codemem ? "codemem" : "physical", g_window.on_touch ? "touch" : "map", g_window.granule >> 10);
     return window;
 }
 
@@ -304,6 +308,7 @@ void release_window() {
         for (const auto& s : g_window.slab->slabs()) std::free(s.base);
         g_window.slab.reset();
         g_window.codemem = false;
+        g_window.granule = kGranule;
     } else {
         for (uint64_t g = 0; g < g_window.map->granule_count(); ++g) {
             if (g_window.map->committed(g)) {
@@ -566,6 +571,7 @@ WindowStats window_stats() {
     stats.commit_failures = g_window.commit_failures.load(std::memory_order_relaxed);
     stats.codemem = g_window.codemem;
     stats.on_touch = g_window.on_touch;
+    stats.granule = g_window.map ? g_window.map->granule_bytes() : 0;
     mutexLock(&g_window.lock);
     stats.pieces = g_window.pieces.size();
     stats.backing_reserved = g_window.slab ? g_window.slab->reserved_bytes() : 0;
@@ -578,7 +584,8 @@ bool window_commit(const void* address, uint64_t size) {
     if (g_window.base == 0 || at < g_window.base || at >= g_window.base + g_window.size) return false;
     // nxmem: lock-free answer when every granule is backed already (policy touch asks on every slow validate).
     if (size != 0 && at + size <= g_window.base + g_window.size) {
-        const uint64_t first = (at - g_window.base) / kGranule, last = (at - g_window.base + size - 1) / kGranule;
+        const uint64_t g_bytes = g_window.map->granule_bytes();
+        const uint64_t first = (at - g_window.base) / g_bytes, last = (at - g_window.base + size - 1) / g_bytes;
         bool all = true;
         for (uint64_t g = first; g <= last && all; ++g) all = g_window.map->committed(g);
         if (all) return true;

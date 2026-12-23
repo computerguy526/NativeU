@@ -48,6 +48,7 @@ struct WindowStats {
     uint64_t pieces{};
     uint64_t backing_reserved{};
     bool on_touch{};
+    uint64_t granule{};  // nxwindow: commit granule bytes
 };
 
 // Policy for the next window reservation (NWIIU_NX_WINDOW=none|lazy|eager, read by mmap()).
