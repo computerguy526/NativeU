@@ -163,6 +163,30 @@ void late_count_not_double() {
     test::require(trig == 1, "late count is not a second press");
     std::puts("late count ok");
 }
+
+void late_count_after_release_not_double() {
+    // nxreview: the main-thread sample shows the press one read before the pad thread's count arrives, and the tap is
+    // already released at that next read (a tap shorter than a 5 fps frame): still one press, not two. And a late
+    // count of 2 (the edge already seen + one more full tap between the reads) is exactly one more press.
+    for (int extra = 0; extra <= 1; ++extra) {
+        FrameLatch l;
+        uint8_t none[32]{}, late[32]{};
+        late[__builtin_ctz(A)] = static_cast<uint8_t>(1 + extra);
+        int trig = 0;
+        uint32_t prev = 0;
+        auto step = [&](uint32_t held, const uint8_t* c, uint32_t frame) {
+            const uint32_t out = l.apply(held, c, frame, 1);
+            if ((out & ~prev) & A) ++trig;
+            prev = out;
+        };
+        step(A, none, 1);  // held edge, count not yet taken
+        step(0, late, 2);  // late count, button already up
+        for (uint32_t f = 3; f < 12; ++f) step(0, none, f);
+        test::require(trig == 1 + extra, extra == 0 ? "late count after release is not a second press"
+                                                    : "late count 2 = the seen edge + one more press");
+    }
+    std::puts("late count after release ok");
+}
 }  // namespace
 
 int main() {
@@ -172,6 +196,7 @@ int main() {
     two_buttons_and_min_frames();
     off_and_fallback();
     late_count_not_double();
+    late_count_after_release_not_double();
     std::puts("pad_frame_latch_test OK");
     return 0;
 }

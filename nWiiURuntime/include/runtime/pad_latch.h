@@ -151,8 +151,9 @@ struct FrameLatch {
             if (counts == nullptr) {
                 add = edge ? 1u : 0u;
             } else if (n > 0) {
-                // a count for a press whose held edge already went by on the previous read is not a new press
-                add = (!edge && h && (unc & m)) ? 0u : n;
+                // the first count of a press whose held edge already went by on the previous read is that press
+                // (held or already released now: nxreview); any further count is a further press
+                add = (!edge && (unc & m)) ? n - 1u : n;
                 unc &= ~m;
             } else if (edge) {
                 add = 1;
