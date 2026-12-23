@@ -1187,3 +1187,8 @@ add_executable(dd_fast_test tests/dd_fast_test.cpp)
 target_link_libraries(dd_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(dd_fast_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME dd_fast_test COMMAND dd_fast_test)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(UNIX AND Python3_Interpreter_FOUND)
+    add_test(NAME nx_dksh_input_test COMMAND "${Python3_EXECUTABLE}" -I -B
+             ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dksh_input_test.py $<TARGET_FILE:nx_dksh_build>)
+endif()

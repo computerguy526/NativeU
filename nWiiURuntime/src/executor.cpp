@@ -1596,6 +1596,7 @@ ExecutionSlice Executor::run_slice(
                                       "guest requested exit", cpu));
         }
         if (cpu.instruction_count >= absolute_instruction_endpoint) {
+            ++execcount::local().exits[execcount::kSliceEnd];
             return {SliceCategory::quantum, std::nullopt};
         }
         // NWIIU_DISPATCH_RING=1 keeps the last 6000 dispatches
@@ -1914,7 +1915,7 @@ ExecutionSlice Executor::run_slice(
         }
         if (native != nullptr) {
             ++counts.fallbacks;
-            ++execcount::local().exits[slice_left == 0 ? execcount::kSliceEnd : execcount::kNoFit];
+            ++execcount::local().exits[execcount::kNoFit];
         }
 
         const ImportTarget* import_target = nullptr;
