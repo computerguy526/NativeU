@@ -28,6 +28,7 @@
 #define NX_DK_COUNT_MACROS
 #include "nx/dk_count.h"
 #include "nx/bind_shadow.h"
+#include "nx/uniform_hash.h"
 #include <switch.h>
 #include <sys/stat.h>
 
@@ -326,6 +327,7 @@ struct SDL_GPUCommandBuffer {
     uint32_t draws{0};
     nwii::nx::shadow::BindShadow shadow;     // nxdraw: per pass
     nwii::nx::shadow::ByteShadow uni_shadow; // nxdraw: per command buffer
+    nwii::nx::uhash::HashShadow uni_hash;    // nxrender: per command buffer (sparse pushes; R2c all pushes)
     std::atomic<std::thread::id> owner{};    // nxdraw: draw-path thread (NWIIU_NX_NOLOCK)
     DkFence fence{};  // nxspeed2: signalled when this submit has executed (async submit)
 };
@@ -421,6 +423,42 @@ void full_barrier(SDL_GPUCommandBuffer* cb) {
                     DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors);
 }
 
+// Room for `size` bytes (aligned) in the command buffer's uniform ring; nullptr when the host pool is exhausted.
+uint8_t* uniform_alloc(SDL_GPUCommandBuffer* cb, uint32_t size, DkGpuAddr& gpu) {
+    for (;;) {
+        if (cb->uniform_index < cb->uniform_mem.size() && cb->uniform_cursor + size <= kUniformChunk) break;
+        if (cb->uniform_index < cb->uniform_mem.size()) {
+            ++cb->uniform_index;
+            cb->uniform_cursor = 0;
+            continue;
+        }
+        NX_LOCK;  // shared host allocator (only on ring growth)
+        Alloc a = cb->device->host.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
+        if (!a) return nullptr;
+        cb->uniform_mem.push_back(a);
+
+    }
+    const Alloc& chunk = cb->uniform_mem[cb->uniform_index];
+    uint8_t* cpu = chunk.cpu() + cb->uniform_cursor;
+    gpu = chunk.gpu() + cb->uniform_cursor;
+    cb->uniform_cursor += size;
+    return cpu;
+}
+
+void uniform_bind(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, DkGpuAddr addr, uint32_t size) {
+    auto& u = cb->ubo[stage][slot];
+    u.set = true;
+    u.addr = addr;
+    u.size = size;
+    nwii::nx::dkcount::uniform_push(size);
+    // nxpic (nx/uniform_bind.h): a push inside an open pass of its stage reaches the next draw/dispatch.
+    const auto pass = cb->in_pass ? nwii::nx::ubo::Pass::render
+                                  : cb->in_compute ? nwii::nx::ubo::Pass::compute : nwii::nx::ubo::Pass::none;
+    if (nwii::nx::ubo::bind_on_push(pass, stage))
+        dkCmdBufBindUniformBuffer(cb->cmd, stage == 0 ? DkStage_Vertex : stage == 1 ? DkStage_Fragment : DkStage_Compute,
+                                  slot, u.addr, u.size);
+}
+
 bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* data, uint32_t length) {
     if (slot >= 4) return false;
     if (g_uniform_trim && stage < 2 && length > 16) {  // nxdraw: graphics stages only (see trimmed_length)
@@ -440,37 +478,57 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
         c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
         return true;
     }
-    for (;;) {
-        if (cb->uniform_index < cb->uniform_mem.size() && cb->uniform_cursor + size <= kUniformChunk) break;
-        if (cb->uniform_index < cb->uniform_mem.size()) {
-            ++cb->uniform_index;
-            cb->uniform_cursor = 0;
-            continue;
-        }
-        NX_LOCK;  // shared host allocator (only on ring growth)
-        Alloc a = cb->device->host.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
-        if (!a) return false;
-        cb->uniform_mem.push_back(a);
-    }
-    const Alloc& chunk = cb->uniform_mem[cb->uniform_index];
-    std::memcpy(chunk.cpu() + cb->uniform_cursor, data, length);
+    DkGpuAddr gpu{};
+    uint8_t* cpu = uniform_alloc(cb, size, gpu);
+    if (cpu == nullptr) return false;
+    std::memcpy(cpu, data, length);
     const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip);
-    if (zero_to > length) std::memset(chunk.cpu() + cb->uniform_cursor + length, 0, zero_to - length);
+    if (zero_to > length) std::memset(cpu + length, 0, zero_to - length);
     if (g_uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length);
-    auto& u = cb->ubo[stage][slot];
-    u.set = true;
-    u.addr = chunk.gpu() + cb->uniform_cursor;
-    u.size = size;
-    cb->uniform_cursor += size;
-    nwii::nx::dkcount::uniform_push(size);
-    // nxpic (nx/uniform_bind.h): a push inside an open pass of its stage reaches the next draw/dispatch.
-    const auto pass = cb->in_pass ? nwii::nx::ubo::Pass::render
-                                  : cb->in_compute ? nwii::nx::ubo::Pass::compute : nwii::nx::ubo::Pass::none;
-    if (nwii::nx::ubo::bind_on_push(pass, stage))
-        dkCmdBufBindUniformBuffer(cb->cmd, stage == 0 ? DkStage_Vertex : stage == 1 ? DkStage_Fragment : DkStage_Compute,
-                                  slot, u.addr, u.size);
+    cb->uni_hash.forget(uint32_t(stage), slot);
+    uniform_bind(cb, stage, slot, gpu, size);
     return true;
 }
+
+}  // namespace
+
+// nxrender R2b NWIIU_NX_UNIFORM_SPARSE (runtime/wiiu_gpu.h push_uniform): head + hole + tail, the hole never read
+// from the CPU side; zero_hole writes it as zeros (exact), else it keeps what the ring slot held.
+bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* head,
+                                uint32_t head_bytes, uint32_t hole_bytes, const void* tail, uint32_t tail_bytes,
+                                bool zero_hole) {
+    DrawLock nx_lock_(cb);
+    if (slot >= 4 || stage < 0 || stage > 1) return false;
+    const auto l = nwii::nx::uhash::sparse_layout(head_bytes, hole_bytes, tail, tail_bytes, zero_hole, g_uniform_trim);
+    const uint32_t size = align_up32(std::max<uint32_t>(l.length, 16), DK_UNIFORM_BUF_ALIGNMENT);
+    if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
+    auto& c = nwii::nx::dkcount::counters();
+    if (g_uniform_trim)
+        c.uniform_trim_saved.fetch_add(align_up32(head_bytes + hole_bytes + tail_bytes, DK_UNIFORM_BUF_ALIGNMENT) - size,
+                                       std::memory_order_relaxed);
+    const uint64_t h = nwii::nx::uhash::sparse_hash(head, head_bytes, l.length > head_bytes ? hole_bytes : 0,
+                                                    tail, l.tail_len);
+    if (g_uniform_skip && cb->ubo[stage][slot].set && cb->uni_hash.same(uint32_t(stage), slot, h, l.length)) {
+        c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
+        c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
+        return true;
+    }
+    DkGpuAddr gpu{};
+    uint8_t* cpu = uniform_alloc(cb, size, gpu);
+    if (cpu == nullptr) return false;
+    std::memcpy(cpu, head, head_bytes);
+    if (l.zero_to > l.zero_from) std::memset(cpu + l.zero_from, 0, l.zero_to - l.zero_from);
+    if (l.tail_len != 0) std::memcpy(cpu + l.tail_at, tail, l.tail_len);
+    const uint32_t end = l.tail_len != 0 ? l.tail_at + l.tail_len : head_bytes;
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(std::max(end, l.length), size, g_uniform_skip);
+    if (zero_to > end && end >= l.length) std::memset(cpu + end, 0, zero_to - end);
+    cb->uni_shadow.forget(uint32_t(stage), slot);
+    cb->uni_hash.record(uint32_t(stage), slot, h, l.length);
+    uniform_bind(cb, stage, slot, gpu, size);
+    return true;
+}
+
+namespace {
 
 void bind_uniforms(SDL_GPUCommandBuffer* cb) {
     for (int s = 0; s < 2; ++s)
@@ -1148,6 +1206,7 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     cb->stencil_ref = 0;
     cb->shadow.reset();
     cb->uni_shadow.reset();
+    cb->uni_hash.reset();
     cb->owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
     for (auto& s : cb->ubo)
         for (auto& u : s) u = {};

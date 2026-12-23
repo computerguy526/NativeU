@@ -7268,6 +7268,23 @@ private:
                 }
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
+            if (gpu_->uniform_sparse()) {
+                // nxrender R2b (Switch): the zero past each fetch block's bound bytes is not staged / pushed.
+                auto hole_of = [](unidirect::Hole h, size_t image_words) {
+                    return size_t{h.at} + h.words <= image_words ? h : unidirect::Hole{};
+                };
+                gpu_->set_uniform_holes(
+                    hole_of(unidirect::fetch_hole(state.uniforms.vertex().size(),
+                                                  translated.vertex_uniform_blocks.size(),
+                                                  translated.vertex_fetch_blocks,
+                                                  state.vertex_uniform_blocks),
+                            vertex_uniforms.size()),
+                    hole_of(unidirect::fetch_hole(state.uniforms.pixel().size(),
+                                                  translated.fragment_uniform_blocks.size(),
+                                                  translated.fragment_fetch_blocks,
+                                                  state.pixel_uniform_blocks),
+                            pixel_uniforms.size()));
+            }
             gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);

@@ -56,10 +56,32 @@
 #include <tuple>
 #include <vector>
 
+#if defined(__SWITCH__)
+// nxrender R2b: Switch SDL_GPU shim (platform/switch nx_sdl_gpu.cpp) push of an
+// image whose zero hole is not stored: head bytes, hole bytes, tail bytes.
+// zero_hole = write zeros into the hole, else leave it unwritten.
+bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot,
+                                const void* head, uint32_t head_bytes, uint32_t hole_bytes,
+                                const void* tail, uint32_t tail_bytes, bool zero_hole);
+#endif
+
 namespace nwii::runtime {
 
 class WiiUGpu {
 public:
+    // nxrender R2b NWIIU_NX_UNIFORM_SPARSE (Switch only): the renderer names
+    // the zero hole of the next draw's stage images (unidirect::fetch_hole);
+    // consumed by that draw (stream path) and cleared by every draw().
+    bool uniform_sparse() const { return uni_sparse_ != unidirect::Sparse::Off; }
+    void set_uniform_holes(unidirect::Hole vertex, unidirect::Hole fragment) {
+        pending_hole_vs_ = vertex;
+        pending_hole_fs_ = fragment;
+    }
+    uint64_t uniform_sparse_saved_bytes() {
+        const uint64_t v = uni_sparse_saved_;
+        uni_sparse_saved_ = 0;
+        return v;
+    }
     // nucp S1 NWIIU_UNIFORM_DIRECT counters (render thread).
     struct UniformDirectStats { uint64_t dedup{}, skipped{}; };
     UniformDirectStats uniform_direct_stats() {
@@ -1055,9 +1077,11 @@ public:
             stream_draw(key, translated, target, streams, indices,
                         vertex_uniforms, fragment_uniforms, vertex_sampled,
                         sampled, extras, raster);
+            pending_hole_vs_ = pending_hole_fs_ = {};
             timing_note(t0, false);
             return;
         }
+        pending_hole_vs_ = pending_hole_fs_ = {};  // only the stream path stores compact images
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
             draw_immediate(key, translated, target, streams, indices,
@@ -1294,9 +1318,9 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(indices.data()),
             indices.size_bytes()});
-        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_);
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
@@ -1577,16 +1601,12 @@ public:
                     SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
                 }
                 if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
-                    SDL_PushGPUFragmentUniformData(
-                        command, 0, uni_bytes(rec.fragment_uniform),
-                        uni_size(rec.fragment_uniform));
+                    push_uniform(command, 1, rec.fragment_uniform);
                 }
                 for (uint32_t i = 0; i < rec.sub_count; ++i) {
                     const auto& sub = subs_[rec.sub_first + i];
                     if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
-                        SDL_PushGPUVertexUniformData(command, 0,
-                                                     uni_bytes(sub.uniform),
-                                                     uni_size(sub.uniform));
+                        push_uniform(command, 0, sub.uniform);
                     }
                     if (counting) visibility::select(sub.query);
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
@@ -2502,7 +2522,9 @@ private:
     };
     struct UniformSlot {
         uint32_t first{};  // into uniform_words_
-        uint32_t bytes{};
+        uint32_t bytes{};  // full image bytes
+        uint32_t hole_at{};     // nxrender R2b: words stored before the hole
+        uint32_t hole_words{};  // 0 = stored whole
     };
 
     using Clock = std::chrono::steady_clock;
@@ -2754,7 +2776,14 @@ private:
 
     // nucp S1 NWIIU_UNIFORM_DIRECT: a stage image byte-equal to the one staged
     // just before for that stage reuses its slot (the push is then skipped).
-    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d) {
+    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d,
+                                  unidirect::Hole hole = {}) {
+        if (uni_sparse_ != unidirect::Sparse::Off && hole.words != 0 &&
+            size_t{hole.at} + hole.words <= words.size()) {
+            // a compact slot is never a dedupe candidate (pick compares full images)
+            d.reset();
+            return stage_uniform_sparse(words, hole);
+        }
         if (!uniform_direct_) return stage_uniform(words);
         return d.pick(words, uniform_words_, uniforms_,
                       [this](std::span<const uint32_t> w) { return stage_uniform(w); });
@@ -2765,6 +2794,42 @@ private:
         uniforms_.push_back({first,
                              static_cast<uint32_t>(words.size_bytes())});
         return static_cast<uint32_t>(uniforms_.size() - 1);
+    }
+    // nxrender R2b: the image without its zero hole (head + tail stored).
+    uint32_t stage_uniform_sparse(std::span<const uint32_t> words, unidirect::Hole hole) {
+        const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
+        unidirect::append_compact(uniform_words_, words, hole);
+        uniforms_.push_back({first, static_cast<uint32_t>(words.size_bytes()), hole.at, hole.words});
+        uni_sparse_saved_ += uint64_t{hole.words} * 4;
+        return static_cast<uint32_t>(uniforms_.size() - 1);
+    }
+    // stage 0 = vertex, 1 = fragment. A compact slot goes to the Switch shim
+    // as head + hole + tail; anywhere else it is expanded first.
+    void push_uniform(SDL_GPUCommandBuffer* command, int stage, uint32_t slot) {
+        const auto& u = uniforms_[slot];
+        if (u.hole_words == 0) {
+            if (stage == 0)
+                SDL_PushGPUVertexUniformData(command, 0, uni_bytes(slot), uni_size(slot));
+            else
+                SDL_PushGPUFragmentUniformData(command, 0, uni_bytes(slot), uni_size(slot));
+            return;
+        }
+        const uint32_t* base = uniform_words_.data() + u.first;
+        const uint32_t tail_words = u.bytes / 4 - u.hole_at - u.hole_words;
+#if defined(__SWITCH__)
+        if (nx_gpu_push_uniform_sparse(command, stage, 0, base, u.hole_at * 4, u.hole_words * 4,
+                                       base + u.hole_at, tail_words * 4,
+                                       uni_sparse_ == unidirect::Sparse::Zero))
+            return;
+#endif
+        unidirect::expand_compact(uni_expand_, {base, size_t{u.hole_at} + tail_words},
+                                  {u.hole_at, u.hole_words});
+        if (stage == 0)
+            SDL_PushGPUVertexUniformData(command, 0, uni_expand_.data(),
+                                         static_cast<uint32_t>(uni_expand_.size() * 4));
+        else
+            SDL_PushGPUFragmentUniformData(command, 0, uni_expand_.data(),
+                                           static_cast<uint32_t>(uni_expand_.size() * 4));
     }
     const void* uni_bytes(uint32_t slot) const {
         return uniform_words_.data() + uniforms_[slot].first;
@@ -2932,6 +2997,15 @@ private:
                          unidirect::Mode::Off};
     unidirect::StageDedupe uni_dedupe_vs_, uni_dedupe_fs_;
     unidirect::PushShadow uni_push_;
+    // nxrender R2b: Switch only (the Metal / Vulkan push needs the whole image).
+#if defined(__SWITCH__)
+    unidirect::Sparse uni_sparse_{unidirect::parse_sparse(std::getenv("NWIIU_NX_UNIFORM_SPARSE"))};
+#else
+    unidirect::Sparse uni_sparse_{unidirect::Sparse::Off};
+#endif
+    unidirect::Hole pending_hole_vs_{}, pending_hole_fs_{};
+    uint64_t uni_sparse_saved_{};
+    std::vector<uint32_t> uni_expand_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;
