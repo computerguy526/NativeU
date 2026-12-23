@@ -661,6 +661,12 @@ std::optional<std::string> refusal(const Header& header, const Identity& mine) {
                " (a serialized struct changed since; load it with the build that wrote it, or "
                "take the spot again. NWIIU_STATE_FORCE=1 tries anyway)";
     }
+    // v1 (no guest layout key). Its payload has the v2 wire layout (checked 12-23: the schema walk on
+    // the v1 writer's source f7b9ec52 gives kWireSchema), so a build that still reads v2 payloads loads
+    // it; the game binary cannot be checked (load_file warns).
+    if (header.version == 1 && header.build_id != mine.build_id && !mine.schema.empty() &&
+        (schema_reads("", mine.schema) || env("NWIIU_STATE_FORCE") != nullptr))
+        return std::nullopt;
     if (header.build_id != mine.build_id)
         return "state was saved by build " + header.build_id + ", this build is " +
                mine.build_id + " (format v" + std::to_string(header.version) +
@@ -909,6 +915,8 @@ void load_file(Machine& machine, const std::filesystem::path& path) {
         std::tie(header, payload) = decode(read_all(path));
     }
     if (auto why = refusal(header, identity(machine))) throw state::StateError(*why);
+    if (header.version == 1 && header.build_id != build_id())
+        std::fprintf(stderr, "STATE v1 state from another build: the game binary is not checked (v1 has no layout key)\n");
     if (header.build_id != build_id())
         std::fprintf(stderr, "STATE cross-build load: saved by %s, running %s (guest layout %s)\n",
                      header.build_id.c_str(), build_id().c_str(), header.layout.c_str());
