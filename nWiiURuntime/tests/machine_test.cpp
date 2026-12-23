@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -1677,6 +1679,113 @@ void test_lz11_loop_hook_in_place_streams() {
 }
 
 
+// pmload 2026-12-23: the Color Splash single-file .lz loader rows (configs/color-splash.toml 0233B7E4 / 0233BA8C)
+// name the loop's registers before the loop sets its own (src=r7, dst=r3; the 8-byte LZ13/LZ11 wrapper skipped).
+// Differential check against the data the stream was made from: a synthetic 9 KB buffer (literals, short, 0x11+
+// and 0x111+ references) encoded here, decoded in place (stream at the end of the output buffer, as the loader
+// lays it out) and from a separate buffer, through both row specs. The guest stand-in writes nothing useful, so a
+// pass means the native decoder produced every byte and left the registers the exit block expects.
+namespace pmlz {
+std::vector<uint8_t> sample() {
+    std::vector<uint8_t> v;
+    uint32_t x = 0x12345678u;
+    auto rnd = [&x] { x = x * 1664525u + 1013904223u; return static_cast<uint8_t>(x >> 24); };
+    for (int i = 0; i < 700; ++i) v.push_back(rnd());                       // incompressible
+    for (int i = 0; i < 1500; ++i) v.push_back("PaperMario"[i % 10]);       // 0x111+ references
+    for (int i = 0; i < 2000; ++i) v.push_back(static_cast<uint8_t>((i % 7) == 0 ? rnd() : v[v.size() - 37]));
+    for (int i = 0; i < 600; ++i) v.push_back((i % 100) == 99 ? rnd() : v[v.size() - 200]);  // 0x11+ references
+    // every section after the first compresses, so the writer never overtakes an in-place reader
+    for (int i = 0; i < 4500; ++i) v.push_back((i % 16) == 0 ? rnd() : static_cast<uint8_t>(v[v.size() - 300] ^ 1));
+    return v;
+}
+// Greedy LZ11 encoder (window 4096, lengths up to 0x10110) with the 8-byte 0x13 / 0x11 wrapper.
+std::vector<uint8_t> encode(const std::vector<uint8_t>& in) {
+    std::vector<uint8_t> out{0x13, uint8_t(in.size()), uint8_t(in.size() >> 8), uint8_t(in.size() >> 16),
+                             0x11, uint8_t(in.size()), uint8_t(in.size() >> 8), uint8_t(in.size() >> 16)};
+    size_t pos = 0;
+    while (pos < in.size()) {
+        const size_t flag_at = out.size();
+        out.push_back(0);
+        for (int bit = 0; bit < 8 && pos < in.size(); ++bit) {
+            size_t best = 0, best_d = 0;
+            for (size_t d = 1; d <= 4096 && d <= pos; ++d) {
+                size_t n = 0;
+                while (pos + n < in.size() && n < 0x10110 && in[pos + n] == in[pos + n - d]) ++n;
+                if (n > best) { best = n; best_d = d; }
+            }
+            if (best < 3) { out.push_back(in[pos++]); continue; }
+            out[flag_at] |= static_cast<uint8_t>(0x80u >> bit);
+            const uint32_t d = static_cast<uint32_t>(best_d - 1);
+            if (best <= 16) {
+                out.push_back(static_cast<uint8_t>(((best - 1) << 4) | (d >> 8)));
+                out.push_back(static_cast<uint8_t>(d));
+            } else if (best <= 0x110) {
+                const uint32_t l = static_cast<uint32_t>(best - 0x11);
+                out.push_back(static_cast<uint8_t>(l >> 4));
+                out.push_back(static_cast<uint8_t>(((l & 0xF) << 4) | (d >> 8)));
+                out.push_back(static_cast<uint8_t>(d));
+            } else {
+                const uint32_t l = static_cast<uint32_t>(best - 0x111);
+                out.push_back(static_cast<uint8_t>(0x10 | (l >> 12)));
+                out.push_back(static_cast<uint8_t>(l >> 4));
+                out.push_back(static_cast<uint8_t>(((l & 0xF) << 4) | (d >> 8)));
+                out.push_back(static_cast<uint8_t>(d));
+            }
+            pos += best;
+        }
+    }
+    return out;
+}
+}  // namespace pmlz
+
+void test_lz11_loop_hook_color_splash_file_rows() {
+    setenv("NWIIU_HLE_LZ11", "1", 1);
+    setenv("NWIIU_HLE_LZ11_ASYNC_MIN", "1000000", 1);  // synchronous here; async is covered above
+    const auto data = pmlz::sample();
+    const auto stream = pmlz::encode(data);
+    const uint32_t n = static_cast<uint32_t>(data.size());
+    test::require(stream.size() < data.size() && stream.size() > 1000, "pm rows: synthetic stream compresses");
+    struct Row { const char* spec; uint32_t cur; };
+    const Row rows[] = {{"Lz11Loop(src=r7,skip=8,cur=r26,dst=r3,len=r31,exit=02000200)", 26},
+                        {"Lz11Loop(src=r7,skip=8,cur=r7,dst=r3,len=r31,exit=02000200)", 7}};
+    for (const auto& row : rows) {
+        for (const bool in_place : {true, false}) {
+            nwii::runtime::reset_lz11_hook_stats();
+            auto image = make_image();
+            constexpr uint32_t kBuf = 0x10300000, kSep = 0x10400000;
+            image.memory.map(kBuf, 0x4000, {true, true, false});
+            image.memory.map(kSep, 0x4000, {true, true, false});
+            // in place: the stream ends 16 bytes past the output (the loader's buffer is len + slack)
+            const uint32_t src = in_place ? kBuf + n + 16 - static_cast<uint32_t>(stream.size()) : kSep;
+            image.memory.write_bytes(src, std::span<const uint8_t>(stream.data(), stream.size()), 0);
+            map_code(image, kLzHook, {0x38A0005Au, 0x98A30000u, branch_to(kLzHook + 8, kReturnA)});  // stand-in: one 'Z'
+            const std::map<uint32_t, std::string> hooks{{kLzHook, row.spec}};
+            Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+            CPUContext cpu;
+            cpu.pc = kLzHook;
+            cpu.lr = kReturnB;
+            cpu.gpr[1] = 0x4FFF0000;
+            cpu.gpr[7] = src;
+            cpu.gpr[3] = kBuf;
+            cpu.gpr[31] = n;
+            machine.executor().run(cpu, 40);
+            std::vector<uint8_t> got(n);
+            image.memory.read_bytes(kBuf, std::span<uint8_t>(got.data(), n), 0);
+            const auto stats = nwii::runtime::lz11_hook_stats();
+            std::printf("pm rows: %s in_place=%d n=%u stream=%zu native=%llu declined=%llu\n", row.spec, in_place ? 1 : 0,
+                        n, stream.size(), static_cast<unsigned long long>(stats.native),
+                        static_cast<unsigned long long>(stats.declined));
+            test::require(got == data && stats.native == 1 && stats.declined == 0 && cpu.gpr[3] == kBuf + n &&
+                              cpu.gpr[row.cur] == src + static_cast<uint32_t>(stream.size()) && cpu.gpr[31] == 0 &&
+                              cpu.pc >= kReturnA && cpu.pc < kReturnA + 0x20,
+                          std::string("pm rows: native decode = source data, registers at the exit (") + row.spec +
+                              (in_place ? ", in place)" : ", separate)"));
+        }
+    }
+    unsetenv("NWIIU_HLE_LZ11");
+    unsetenv("NWIIU_HLE_LZ11_ASYNC_MIN");
+}
+
 void test_lz11_loop_hook_async_chunked() {
     // Large decodes go to a worker; the guest thread yields at the hook until
     // the output is written in chunks (forced here: async from 1 byte, 4-byte chunks).
@@ -1814,6 +1923,7 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_verify(false);
     test_lz11_loop_hook_verify(true);
     test_lz11_loop_hook_in_place_streams();
+    test_lz11_loop_hook_color_splash_file_rows();
     test_lz11_loop_hook_async_chunked();
     test_lz11_jobs_are_scoped_and_joined();
     test_lz11_loop_hook_bad_parameters();

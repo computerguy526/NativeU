@@ -230,10 +230,11 @@ void test_checked_in_color_splash_profile_loads() {
                   "color splash title id");
     test::require(config.target.verifies_hash(),
                   "color splash must verify the executable before applying the loop hook");
-    // Opt-in hooks: the inlined LZ11 loop of the resource loader
-    // (NWIIU_HLE_LZ11) and the task-manager worker rows (nxtaskwait,
-    // NWIIU_REWRITES=taskmgr_wait). Parameter lists survive the TOML intact.
-    test::require(config.hle_hooks.size() == 3 &&
+    // Opt-in hooks: the inlined LZ11 loops of the resource loaders
+    // (NWIIU_HLE_LZ11; pmload added the single-file .lz loader's two copies) and
+    // the task-manager worker rows (nxtaskwait, NWIIU_REWRITES=taskmgr_wait).
+    // Parameter lists survive the TOML intact.
+    test::require(config.hle_hooks.size() == 5 &&
                       config.hle_hooks.at(0x025E210Cu) ==
                           "TaskWait(rewrite=taskmgr_wait,idle=[[[r31]+14]]&b[[r31]+77],"
                           "key=[r31]+3C,timeout_us=50000,expect=819F0000)" &&
@@ -246,6 +247,13 @@ void test_checked_in_color_splash_profile_loads() {
                           "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,"
                           "exit=0233CB44)",
                   "color splash names the LZ11 loop hook with its parameters");
+    // pmload 2026-12-23: the single-file .lz loader's two inlined copies of the loop.
+    test::require(config.hle_hooks.count(0x0233B7E4u) == 1 && config.hle_hooks.count(0x0233BA8Cu) == 1 &&
+                      config.hle_hooks.at(0x0233B7E4u) ==
+                          "Lz11Loop(src=r7,skip=8,cur=r26,dst=r3,len=r31,exit=0233B7A0)" &&
+                      config.hle_hooks.at(0x0233BA8Cu) ==
+                          "Lz11Loop(src=r7,skip=8,cur=r7,dst=r3,len=r31,exit=0233B7A0)",
+                  "color splash names the single-file .lz loader hooks");
     // The standard generate command builds the chained, batch-accounted
     // flavour the color-splash-fast profile uses (cscombo 2026-12-05).
     test::require(config.generator_chain_blocks &&
