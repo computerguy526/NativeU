@@ -1391,7 +1391,9 @@ std::string generate_native(
     if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
     if (collect) output << "#include \"runtime/native_edges.h\"\n";
     const bool hot_block = options != nullptr && options->hot_blocks.contains(start_address);
-    if (hot_block) output << "#include \"runtime/hot_layout.h\"\n";
+    const bool warm_block = options != nullptr && !hot_block &&
+                            options->warm_blocks.contains(start_address);
+    if (hot_block || warm_block) output << "#include \"runtime/hot_layout.h\"\n";
     if (paired) output << "#include \"runtime/ppc_pairs.h\"\n";
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
@@ -1426,7 +1428,8 @@ std::string generate_native(
         output << "#endif\n";
     }
     output << "\n"
-              "extern \"C\" " << (hot_block ? "NWII_HOT_BLOCK " : "") << "void "
+              "extern \"C\" "
+           << (hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "") << "void "
            << name
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"

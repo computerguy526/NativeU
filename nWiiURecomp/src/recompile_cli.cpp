@@ -28,8 +28,12 @@ namespace {
 // token of the line; blank lines and '#' comments are skipped. An
 // NWIIU_EXEC_PROFILE file ("PC COUNT" lines) is accepted as it is.
 // --hot-order: "PC [anything]" lines (hex PC first), kept in file order.
+// tiers != nullptr (--hot-tiers): the third column of each line (decimal
+// 0..255, wiiu_hot_order.py "PC ppm tier") goes to *tiers; a line without it
+// is an error.
 std::vector<uint32_t> read_ordered_addresses(const std::filesystem::path& path,
-                                             const std::string& option) {
+                                             const std::string& option,
+                                             std::vector<uint8_t>* tiers = nullptr) {
     std::ifstream input(path);
     if (!input) {
         throw std::runtime_error("cannot read " + option + " file: " + path.string());
@@ -56,6 +60,24 @@ std::vector<uint32_t> read_ordered_addresses(const std::filesystem::path& path,
                                      std::to_string(number) + ": not a hex address: " + token);
         }
         addresses.push_back(static_cast<uint32_t>(value));
+        if (tiers != nullptr) {
+            std::istringstream fields(line);
+            std::string pc, share, tier;
+            fields >> pc >> share >> tier;
+            unsigned long parsed = 256;
+            size_t tier_used = 0;
+            try {
+                parsed = std::stoul(tier, &tier_used, 10);
+            } catch (const std::exception&) {
+                tier_used = 0;
+            }
+            if (tier.empty() || tier_used != tier.size() || parsed > 255) {
+                throw std::runtime_error(option + " " + path.string() + ":" +
+                                         std::to_string(number) +
+                                         ": --hot-tiers needs \"PC share tier\" lines");
+            }
+            tiers->push_back(static_cast<uint8_t>(parsed));
+        }
     }
     return addresses;
 }
@@ -247,6 +269,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> bail_miss;
     std::optional<bool> hot_layout;
     std::string_view hot_order_path;
+    bool hot_tiers = false;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -289,6 +312,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             hot_layout = true;
         } else if (arguments[index] == "--no-hot-layout") {
             hot_layout = false;
+        } else if (arguments[index] == "--hot-tiers") {
+            hot_tiers = true;
         } else if (arguments[index] == "--hot-order") {
             if (++index == arguments.size() || arguments[index].empty() ||
                 !hot_order_path.empty()) {
@@ -335,7 +360,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                  "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
-                 "[--[no-]hot-layout] [--hot-order <pcs.txt>] "
+                 "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
@@ -366,9 +391,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             hot_layout.value_or(config.generator_hot_layout);
         if (!hot_order_path.empty()) {
             project_options.hot_order = read_ordered_addresses(
-                std::filesystem::path(hot_order_path), "--hot-order");
+                std::filesystem::path(hot_order_path), "--hot-order",
+                hot_tiers ? &project_options.hot_order_tiers : nullptr);
             if (project_options.hot_order.empty())
                 throw std::runtime_error("--hot-order requires a nonempty PC list");
+        } else if (hot_tiers) {
+            throw std::runtime_error("--hot-tiers needs --hot-order");
         }
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
@@ -438,7 +466,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                      : "");
         if (!hot_order_path.empty())
             text << " hot-order=" << summary.hot_blocks << '/'
-                 << project_options.hot_order.size();
+                 << project_options.hot_order.size()
+                 << (hot_tiers ? " hot-tiers=on" : "");
         if (!edge_path.empty())
             text << " edge-sources=" << summary.instrumented_entries << '/'
                  << project_options.edge_sources.size();
