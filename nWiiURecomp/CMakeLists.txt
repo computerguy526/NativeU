@@ -221,4 +221,17 @@ add_test(NAME integer_regions_disabled_test COMMAND integer_regions_test disable
 set_tests_properties(integer_regions_disabled_test PROPERTIES ENVIRONMENT "NWIIU_INTEGER_REGIONS=0")
 add_test(NAME integer_regions_threaded_test COMMAND integer_regions_test disabled)
 set_tests_properties(integer_regions_threaded_test PROPERTIES ENVIRONMENT "NWIIU_HOST_THREADS=1")
+# nxpsq0 --psq-gqr0: the blocks are generated at build time by the current emitter in every flavour
+# (option on and off) and run against the interpreter (synthetic program, no golden file).
+add_executable(psq_gqr0_fixture tests/psq_gqr0_fixture.cpp)
+target_link_libraries(psq_gqr0_fixture PRIVATE nwiiu_recomp)
+set(psq_gqr0_source "${CMAKE_CURRENT_BINARY_DIR}/psq_gqr0_generated.cpp")
+add_custom_command(OUTPUT "${psq_gqr0_source}"
+    COMMAND psq_gqr0_fixture "${psq_gqr0_source}"
+    DEPENDS psq_gqr0_fixture
+    VERBATIM)
+add_executable(psq_gqr0_test tests/psq_gqr0_test.cpp "${psq_gqr0_source}")
+target_link_libraries(psq_gqr0_test PRIVATE nwiiu_recomp)
+target_include_directories(psq_gqr0_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME psq_gqr0_test COMMAND psq_gqr0_test)
 include(tests/trace.cmake)

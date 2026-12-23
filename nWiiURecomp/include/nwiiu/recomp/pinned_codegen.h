@@ -23,12 +23,15 @@ inline std::string symbol(std::string_view plain) {
 // emitted in fallback form. lmw / stmw (every function prologue and epilogue)
 // would be in the first group; pinned form writes them out per register
 // instead (multiword below).
-inline bool pin_safe(uint32_t word) {
+// nxpsq0 --psq-gqr0 (`psq_gqr0`): a psq_* naming GQR0 is emitted as the
+// inline GQR0 form (forced inline over the views; its helper arm hands only
+// the real context to the real helper), so it no longer forces fallback.
+inline bool pin_safe(uint32_t word, bool psq_gqr0 = false) {
     const uint32_t opcode = word >> 26;
     const uint32_t xo = (word >> 1) & 0x3FF;
     switch (opcode) {
     case 56: case 57: case 60: case 61:  // psq_l, psq_lu, psq_st, psq_stu
-        return false;
+        return psq_gqr0 && ((word >> 12) & 7) == 0;  // the I (GQR index) field
     case 4: {
         const uint32_t xo6 = (word >> 1) & 0x3F;
         return !(xo6 == 6 || xo6 == 7 || xo6 == 38 || xo6 == 39);  // psq_*x
@@ -41,9 +44,9 @@ inline bool pin_safe(uint32_t word) {
     }
 }
 
-inline bool pin_safe(std::span<const uint32_t> words) {
+inline bool pin_safe(std::span<const uint32_t> words, bool psq_gqr0 = false) {
     for (const uint32_t word : words)
-        if (!pin_safe(word)) return false;
+        if (!pin_safe(word, psq_gqr0)) return false;
     return true;
 }
 

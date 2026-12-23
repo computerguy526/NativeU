@@ -789,6 +789,7 @@ ProjectSummary generate_native_project(
     block_options.indirect_chain = options.fast_guard && options.indirect_chain;
     block_options.lean_pc = options.lean_pc;
     block_options.bail_miss = options.bail_miss;
+    block_options.psq_gqr0 = options.psq_gqr0;
     // --hot-order: only recompiled block starts count (set below, once the
     // translated set is known, the files are written; the mark needs the set
     // before translation, so take every listed PC that starts a block).
@@ -1046,9 +1047,19 @@ ProjectSummary generate_native_project(
         source += "}\n";
         files.emplace_back(shard_name(shard), std::move(source));
     }
-    files.emplace_back("registry.cpp", registry_source(translated, shard_count,
-                                                       patch_coverage,
-                                                       blocks_per_shard));
+    {
+        std::string registry = registry_source(translated, shard_count,
+                                               patch_coverage, blocks_per_shard);
+        // nxpsq0: codegen options a boot log should prove (the NX features
+        // line prints nwiiu_codegen_words, a weak reference there). Only
+        // emitted when such an option is on: off = unchanged output.
+        std::string words;
+        if (options.psq_gqr0) words += " psq_gqr0";
+        if (!words.empty())
+            registry += "\nextern \"C\" const char nwiiu_codegen_words[] = \"" +
+                        words.substr(1) + "\";\n";
+        files.emplace_back("registry.cpp", std::move(registry));
+    }
     files.emplace_back("main.cpp", runner_source(config));
     files.emplace_back("module.cpp", module_source(config));
     // --hot-order: the listed order, reduced to blocks that were translated

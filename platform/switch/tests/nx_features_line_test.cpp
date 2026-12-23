@@ -24,6 +24,9 @@ int main() {
     req(nwii::nx::features::line(get).find(" splash bench=BPEA |") != std::string::npos, "EXIT_SWAP=0 does not force splash off");
     env["NWIIU_EXIT_SWAP"] = "4600";
     req(nwii::nx::features::line(get).find("splash(off:scripted)") != std::string::npos, "EXIT_SWAP>0 forces splash off");
+    req(nwii::nx::features::codegen_suffix(nullptr).empty() && nwii::nx::features::codegen_suffix("").empty(),
+        "no codegen words: nothing appended");
+    req(nwii::nx::features::codegen_suffix("psq_gqr0") == " | codegen: psq_gqr0", "codegen words appended");
     if (!fails) std::printf("nx_features_line_test: ok\n");
     return fails ? 1 : 0;
 }

@@ -562,15 +562,66 @@ std::string bail_miss_line(uint32_t word, const std::string& pc, size_t done) {
     return bail_test(type, ea, write, pc, done);
 }
 
+// nxpsq0 --psq-gqr0: psq_l / psq_lu / psq_st / psq_stu naming GQR0 (99.8 %
+// of the psq sites in the Yoshi export).
+bool psq_gqr0_site(const PpcInstruction& instruction) {
+    const uint32_t op = instruction.opcode();
+    return (op == 56 || op == 57 || op == 60 || op == 61) && instruction.ps_i() == 0;
+}
+
+// The inline GQR0 form (ppc_semantics_inl.h psq_l_gqr0 / psq_st_gqr0): a fast
+// arm with plain float lanes, else the generic helper at the same address
+// (psq_*_miss). The effective address is computed once, before either arm,
+// from the same rA value the helper would read; the update forms write rA
+// after the access, as psq_lu / psq_stu do. `lean` (--lean-pc): the caller
+// emitted no pc store, so only the helper arm stores the literal pc (the fast
+// arm cannot fault and reads no pc); otherwise the fast arm advances the pc
+// like the helper. `pc` is the pc expression the fast arm's accessors get.
+std::string psq_gqr0_text(const PpcInstruction& instruction, const std::string& pc_literal,
+                          bool batch, bool lean) {
+    const uint32_t op = instruction.opcode();
+    const bool load = op == 56 || op == 57;
+    const bool update = op == 57 || op == 61;
+    const std::string w = instruction.ps_w() ? "true" : "false";
+    const std::string reg = std::to_string(instruction.rt());
+    const std::string ra = std::to_string(instruction.ra());
+    std::ostringstream text;
+    text << "    {\n"
+         << "        const uint32_t nwii_ea = "
+         << (instruction.ra() == 0 ? std::string("0u") : "cpu.gpr[" + ra + "]")
+         << " + static_cast<uint32_t>(" << instruction.ps_displacement() << ");\n"
+         << "        if (!nwii::runtime::ppc::" << (load ? "psq_l_gqr0<" : "psq_st_gqr0<") << w
+         << ">(cpu, memory, " << reg << ", nwii_ea, " << (batch ? pc_literal : std::string("cpu.pc"))
+         << ")) [[unlikely]] {\n";
+    if (lean) text << "            cpu.pc = " << pc_literal << ";\n";
+    text << "            nwii::runtime::ppc::" << (load ? "psq_l_miss<" : "psq_st_miss<") << w
+         << ">(cpu, memory, " << reg << ", nwii_ea);\n";
+    if (lean) {
+        text << "        }\n";
+    } else {
+        text << "        } else {\n"
+                "            cpu.pc += 4;\n"
+                "        }\n";
+    }
+    if (update) text << "        cpu.gpr[" << ra << "] = nwii_ea;\n";
+    text << "    }\n";
+    return text.str();
+}
+
+// `psq_gqr0`: 0 = off, 1 = --psq-gqr0, 2 = --psq-gqr0 with --lean-pc.
 void emit_instruction(std::ostringstream& output, bool paired,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
                       const std::map<uint32_t, uint32_t>& branch_overrides,
-                      bool batch_accounting = false, bool pair_span = false) {
+                      bool batch_accounting = false, bool pair_span = false,
+                      int psq_gqr0 = 0) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
-    if (batch_accounting) {
+    const bool psq_inline = psq_gqr0 != 0 && !pair_span && psq_gqr0_site(instruction);
+    if (psq_inline && batch_accounting && psq_gqr0 == 2) {
+        // --lean-pc: the pc literal is stored in the helper arm only.
+    } else if (batch_accounting) {
         // --batch-accounting (cschain F3): the block adds its instruction
         // count once at its end, and the pc becomes a literal here, so every
         // helper (memory slow paths, faults, branch targets) sees the exact
@@ -599,6 +650,11 @@ void emit_instruction(std::ostringstream& output, bool paired,
         output << "    nwii::runtime::ppc::pair_span<" << opcode << ">(cpu, memory, "
                << instruction.rt() << ", " << instruction.ra() << ", "
                << instruction.ps_displacement() << ");\n";
+        return;
+    }
+    if (psq_inline) {
+        output << psq_gqr0_text(instruction, hex32(address), batch_accounting,
+                                batch_accounting && psq_gqr0 == 2);
         return;
     }
     switch (opcode) {
@@ -1384,7 +1440,10 @@ std::string generate_native(
         terminator.opcode() == 19 &&
         (terminator.extended_opcode() == 16 || terminator.extended_opcode() == 528);
     const bool fast = options != nullptr && options->fast_guard;
-    const bool paired = use_paired_loads(instructions);
+    // nxpsq0 --psq-gqr0: the inline GQR0 form replaces paired::load_pair (same
+    // lanes; no try/catch, and the block can take the pinned form).
+    const bool psq_gqr0 = options != nullptr && options->psq_gqr0;
+    const bool paired = !psq_gqr0 && use_paired_loads(instructions);
     const auto regions = selected_native_regions(instructions);
     std::ostringstream output;
     emit_region_includes(output, regions);
@@ -1400,7 +1459,7 @@ std::string generate_native(
             "and excludes trace fusion, edge training, --bail-miss and NWIIU_CHAIN_LEAVES");
     const bool pin_form = pin_abi && !paired && regions.empty() &&
                           spans.empty() && copy_edge.empty() &&
-                          pinned::pin_safe(instructions);
+                          pinned::pin_safe(instructions, psq_gqr0);
     if (pin_abi) output << "#include \"runtime/pinned_args.h\"\n";
     if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
     if (collect) output << "#include \"runtime/native_edges.h\"\n";
@@ -1496,11 +1555,16 @@ std::string generate_native(
                 return;
             }
             std::ostringstream one;
+            const bool span = std::binary_search(spans.begin(), spans.end(), index);
+            const bool psq_site = psq_gqr0 && !span &&
+                                  psq_gqr0_site(PpcInstruction{instructions[index]});
             emit_instruction(one, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
-                             branch_overrides, batch,
-                             std::binary_search(spans.begin(), spans.end(), index));
-            std::string text = lean_pc ? lean_pc_text(one.str(), hex32(address)) : one.str();
+                             branch_overrides, batch, span,
+                             psq_gqr0 ? (lean_pc ? 2 : 1) : 0);
+            // A psq site is already in its --lean-pc form (pc in the helper arm).
+            std::string text = lean_pc && !psq_site ? lean_pc_text(one.str(), hex32(address))
+                                                    : one.str();
             if (bail) {
                 const auto line = bail_miss_line(instructions[index], hex32(address), index);
                 if (!line.empty()) text.insert(text.find('\n') + 1, line);
