@@ -19,6 +19,7 @@
 #include <thread>
 
 #include <array>
+#include "nx/features_line.h"
 #include "nx/bench.h"
 #include "runtime/exec_counters.h"
 #include "nx/nx_platform.h"
@@ -507,6 +508,10 @@ void run_title(void*) {
         const bool gpu = render_mode == nullptr || std::strcmp(render_mode, "scan") != 0;
         std::unique_ptr<NxRenderer> scan_display;
         std::unique_ptr<runtime::WiiURenderer> gpu_display;
+        {   // boot_markf holds 200 chars: print the line in <=180-char pieces
+            const std::string f = nwii::nx::features::line([](const char* k) { return static_cast<const char*>(std::getenv(k)); });
+            for (size_t at = 0; at < f.size(); at += 180) nx::boot_markf("%s%s", at ? "features+ " : "", f.substr(at, 180).c_str());
+        }
         nx::boot_markf("title: creating renderer (%s: deko3d device/queue/swapchain/memblocks)", gpu ? "gpu" : "scan");
         if (gpu) {
             gpu_display = std::make_unique<runtime::WiiURenderer>(image, machine.cafe_runtime());
