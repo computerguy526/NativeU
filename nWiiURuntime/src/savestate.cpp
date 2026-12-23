@@ -550,6 +550,9 @@ void restore(Machine& machine, std::vector<uint8_t> payload) {
     ar.section("nwustate");
     machine.state_io(ar);
     if (!ar.at_end()) throw state::StateError("save state has trailing data");
+    // nxtaskwait: workers parked by a TaskWait row re-check after a load (the
+    // host-side registry of parked threads is not part of the state).
+    machine.coreinit().task_wait_release_all();
 }
 
 std::filesystem::path state_dir() {

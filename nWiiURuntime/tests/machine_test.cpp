@@ -1433,6 +1433,142 @@ void test_cheat_reg_hook() {
         "register must be r0..r31", "a malformed CheatReg row fails at generation time");
 }
 
+// ---- TaskWait / TaskSignal (NWIIU_REWRITES=taskmgr_wait, runtime/task_wait.h) ----
+// A polling worker (count a round in r3, OSYieldThread, loop) and a main
+// thread that spins in r4. The worker's queue word is [r30], its shutdown flag
+// [r30+4], the queue mutex r29. With the row on, the idle worker parks on its
+// first round, an unlock of the mutex by main after a push wakes it, a flag
+// set without the mutex is delivered by the TaskSignal row, and a release
+// (shutdown / save-state load) makes it re-check without losing its park.
+constexpr uint32_t kTwHook = 0x02001A00;
+constexpr uint32_t kTwMain = 0x02001B00;
+constexpr uint32_t kTwProduce = 0x02001C00;
+constexpr uint32_t kTwSignal = 0x02001D00;
+constexpr uint32_t kTwData = 0x10500000;
+constexpr uint32_t kTwMutex = 0x10500100;
+constexpr uint32_t kTwYield = 0xC0002040;
+constexpr const char* kTwWaitSpec = "TaskWait(rewrite=taskmgr_wait,idle=[r30]&[r30+4],key=r29)";
+constexpr const char* kTwSignalSpec = "TaskSignal(rewrite=taskmgr_wait,key=r29,expect=38840001)";
+
+ExecutionImage make_task_wait_image() {
+    auto image = make_image();
+    image.imports.emplace(kLock, nwii::runtime::ImportTarget{"coreinit", "OSLockMutex"});
+    image.imports.emplace(kUnlock, nwii::runtime::ImportTarget{"coreinit", "OSUnlockMutex"});
+    image.imports.emplace(kTwYield, nwii::runtime::ImportTarget{"coreinit", "OSYieldThread"});
+    image.memory.map(kTwData, 0x1000, {true, true, false});
+    // worker: r3++, OSYieldThread (through ctr), loop
+    map_code(image, kTwHook, {0x38630001u, 0x3D80C000u, 0x618C2040u, 0x7D8903A6u, 0x4E800421u,
+                              branch_to(kTwHook + 0x14, kTwHook)});
+    // main: r4++ forever
+    map_code(image, kTwMain, {0x38840001u, branch_to(kTwMain + 4, kTwMain)});
+    // producer (entered with the mutex held): [r30] = 1, OSUnlockMutex(r29), back to main
+    map_code(image, kTwProduce, {0x38A00001u, 0x90BE0000u, 0x3D80C000u, 0x618C2004u, 0x7D8903A6u,
+                                 0x7FA3EB78u, 0x4E800421u, branch_to(kTwProduce + 0x1C, kTwMain)});
+    // shutdown request: [r30+4] = 1 without the mutex, then the TaskSignal row at +0xC
+    map_code(image, kTwSignal, {0x38A00001u, 0x90BE0004u, branch_to(kTwSignal + 8, kTwSignal + 0xC),
+                                0x38840001u, branch_to(kTwSignal + 0x10, kTwMain)});
+    return image;
+}
+
+void test_task_wait_rewrite() {
+    namespace tw = nwii::runtime::taskwait;
+    const std::map<uint32_t, std::string> hooks{{kTwHook, kTwWaitSpec}, {kTwSignal + 0xC, kTwSignalSpec}};
+    {
+        unsetenv("NWIIU_REWRITES");
+        auto image = make_task_wait_image();
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        test::require(!machine.executor().is_patched(kTwHook), "TaskWait off unless NWIIU_REWRITES names it");
+        machine.coreinit().init_mutex(kTwMutex, 0);
+        machine.main_context().pc = kTwMain;
+        CPUContext worker;
+        worker.pc = kTwHook;
+        worker.gpr[30] = kTwData;
+        worker.gpr[29] = kTwMutex;
+        const uint32_t w = machine.add_thread(worker, 16);
+        machine.run(4000, 50);
+        test::require(machine.context(w).gpr[3] > 50, "rewrite off: the worker polls (baseline)");
+    }
+    setenv("NWIIU_REWRITES", "other,taskmgr_wait", 1);
+    auto image = make_task_wait_image();
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    test::require(machine.executor().is_patched(kTwHook) && machine.executor().is_patched(kTwSignal + 0xC),
+                  "TaskWait + TaskSignal installed with NWIIU_REWRITES=...,taskmgr_wait");
+    machine.coreinit().init_mutex(kTwMutex, 0);
+    auto& main = machine.main_context();
+    main.pc = kTwMain;
+    main.gpr[30] = kTwData;
+    main.gpr[29] = kTwMutex;
+    CPUContext worker;
+    worker.pc = kTwHook;
+    worker.gpr[30] = kTwData;
+    worker.gpr[29] = kTwMutex;
+    const uint32_t w = machine.add_thread(worker, 16);
+    const auto& stats = machine.coreinit().task_wait_stats();
+
+    machine.run(4000, 50);
+    test::require(machine.context(w).gpr[3] == 0 && machine.is_waiting_on(w, tw::kWaitObject) &&
+                      stats.parks >= 1 && main.gpr[4] > 1000,
+                  "idle worker parks on its first round; main gets the core");
+
+    main.pc = kLock;  // lock, push, unlock (another thread), back to main
+    main.lr = kTwProduce;
+    main.gpr[3] = kTwMutex;
+    machine.run(4000, 50);
+    const uint32_t after_push = machine.context(w).gpr[3];
+    test::require(after_push > 0 && stats.unlock_wakes >= 1,
+                  "a push under the mutex wakes the worker (no lost wakeup), its guest code runs");
+
+    image.memory.write32(kTwData, 0, 0);  // queue drained
+    machine.run(4000, 50);
+    const uint32_t drained = machine.context(w).gpr[3];
+    machine.run(4000, 50);
+    test::require(machine.context(w).gpr[3] == drained && machine.is_waiting_on(w, tw::kWaitObject),
+                  "an empty queue parks the worker again");
+
+    const uint64_t rechecks = stats.rechecks;
+    machine.coreinit().task_wait_release_all();
+    machine.run(4000, 50);
+    test::require(machine.context(w).gpr[3] == drained && stats.rechecks > rechecks &&
+                      machine.is_waiting_on(w, tw::kWaitObject),
+                  "release_all: the worker re-checks and parks again when still idle");
+
+    main.pc = kTwSignal;  // shutdown flag without the mutex + TaskSignal
+    const uint64_t main_before = main.gpr[4];
+    machine.run(4000, 50);
+    test::require(stats.signals >= 1 && machine.context(w).gpr[3] > drained && main.gpr[4] > main_before,
+                  "TaskSignal delivers a flag set without the mutex; the signalled block still runs");
+
+    // The trampoline re-checks under the gate: work queued there = no park.
+    image.memory.write32(kTwData + 4, 0, 0);
+    machine.run(4000, 50);
+    test::require(machine.is_waiting_on(w, tw::kWaitObject), "flag cleared: parked again");
+    unsetenv("NWIIU_REWRITES");
+
+    setenv("NWIIU_REWRITES", "all", 1);
+    {
+        auto other = make_task_wait_image();
+        const std::map<uint32_t, std::string> wrong{
+            {kTwHook, "TaskWait(rewrite=taskmgr_wait,idle=[r30],key=r29,expect=38630002)"}};
+        Machine m2(other, {}, std::nullopt, std::nullopt, wrong);
+        test::require(!m2.executor().is_patched(kTwHook),
+                      "TaskWait: another instruction at the address (other version) installs nothing");
+    }
+    setenv("NWIIU_TASK_WAIT", "0", 1);
+    {
+        auto other = make_task_wait_image();
+        Machine m3(other, {}, std::nullopt, std::nullopt, hooks);
+        test::require(!m3.executor().is_patched(kTwHook), "NWIIU_TASK_WAIT=0 forces every row off");
+    }
+    unsetenv("NWIIU_TASK_WAIT");
+    unsetenv("NWIIU_REWRITES");
+    test::require(nwii::runtime::native_hook_addresses(kTwHook, kTwWaitSpec) == std::vector<uint32_t>{kTwHook},
+                  "TaskWait covers its own address whatever NWIIU_REWRITES says");
+    test::require_throws([] { nwii::runtime::native_hook_addresses(kTwHook, "TaskWait(rewrite=x,idle=[r40],key=r1)"); },
+                         "register must be r0..r31", "a malformed TaskWait row fails at generation time");
+    test::require_throws([] { nwii::runtime::native_hook_addresses(kTwHook, "TaskWait(rewrite=x,key=r1)"); },
+                         "missing parameter idle", "TaskWait needs idle=");
+}
+
 // The generator asks which addresses a profile entry can patch to place its
 // is_patched tests. The answer must not depend on the runtime gate: a module
 // generated with NWIIU_HLE_LZ11 unset still has to honour =verify later.
@@ -1673,6 +1809,7 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_off_installs_nothing();
     test_native_hook_addresses_gate_independent();
     test_cheat_reg_hook();
+    test_task_wait_rewrite();
     test_uncovered_profile_hook_refused();
     test_lz11_loop_hook_verify(false);
     test_lz11_loop_hook_verify(true);

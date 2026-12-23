@@ -120,6 +120,15 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
             executor_.register_patch(at, thunk);
         }
     }
+    // nxtaskwait: TaskWait / TaskSignal rows hand idle workers and signals to
+    // a per-row HLE trampoline (Cafe waits need the scheduler and its gate).
+    for (const TaskRow& row : native_hooks_.task_rows()) {
+        if (!image_.imports.emplace(row.trampoline, ImportTarget{"nwiiu", row.signal ? "TaskSignal" : "TaskWait"}).second)
+            throw std::runtime_error("TaskWait trampoline address collision");
+        executor_.register_hle(row.trampoline, [this, row](CPUContext& cpu, GuestMemory&) {
+            return row.signal ? coreinit_.task_signal(cpu, row) : coreinit_.task_wait_park(cpu, row);
+        });
+    }
 
     CPUContext main;
     initialize_cpu(image_, main);
