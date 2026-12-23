@@ -16,6 +16,7 @@
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
 #include "runtime/mem_budget.h"
+#include <mutex>
 #include <thread>
 
 #include <array>
@@ -169,6 +170,23 @@ bool g_boost_hooked = false;
 std::atomic<bool> g_boost_suspend{false};
 
 uint64_t boost_now_ms() { return armTicksToNs(armGetSystemTick()) / 1'000'000ull; }
+// best5: the load boost runs on its own 50 ms timer thread. The main loop sits inside machine.run() through a
+// no-present guest stall (hw21: A->title 25 s, select->hub 18 s unboosted), so it cannot switch the boost there.
+std::mutex g_boost_mx;                     // g_lboost + appletSetCpuBoostMode between the timer and the applet hook
+std::atomic<uint64_t> g_boost_draws{0};    // GPU draws seen by the main loop (boot rule); the timer never locks the GPU
+std::atomic<bool> g_boost_timer_stop{false};
+Thread g_boost_timer;
+bool g_boost_timer_on = false;
+void load_boost_step(uint64_t draws_total);
+void boost_timer_main(void*) {
+    while (!g_boost_timer_stop.load()) {
+        {
+            std::lock_guard<std::mutex> lk(g_boost_mx);
+            load_boost_step(g_boost_draws.load(std::memory_order_relaxed));
+        }
+        svcSleepThread(50'000'000ll);
+    }
+}
 
 void load_boost_step(uint64_t draws_total) {
     if (!g_lboost.enabled && g_lboost.on == false) return;
@@ -192,6 +210,7 @@ void load_boost_step(uint64_t draws_total) {
                          g_lboost.enabled ? "" : " (giving up: call keeps failing)");
 }
 void load_boost_applet_hook(AppletHookType type, void*) {
+    std::lock_guard<std::mutex> lk(g_boost_mx);
     // Focus lost (HOME), exit asked, or operation-mode change: Normal at once; the loop resumes on focus.
     if (type == AppletHookType_OnFocusState) {
         const bool focused = appletGetFocusState() == AppletFocusState_InFocus;
@@ -204,6 +223,9 @@ void load_boost_applet_hook(AppletHookType type, void*) {
 }
 // Ordered shutdown + atexit: always Normal, no more boosts.
 void load_boost_stop() {
+    g_boost_timer_stop.store(true);
+    if (g_boost_timer_on) { threadWaitForExit(&g_boost_timer); threadClose(&g_boost_timer); g_boost_timer_on = false; }
+    std::lock_guard<std::mutex> lk(g_boost_mx);
     g_boost_suspend.store(true);
     g_lboost.suspend();
     if (g_lboost.on) {
@@ -217,6 +239,8 @@ void load_boost_stop() {
 }
 
 void clocks_step(uint64_t draws_total) {
+    g_boost_draws.store(draws_total, std::memory_order_relaxed);
+    if (g_boost_timer_on) { if (!g_boost_hold) g_cpu_clock.reapply(); return; }  // the timer owns the boost
     if (g_lboost.enabled || g_lboost.on) { load_boost_step(draws_total); if (!g_boost_hold) g_cpu_clock.reapply(); return; }
     const int b = g_boost.step(draws_total);
     if (b > 0) {
@@ -1026,6 +1050,13 @@ int main(int, char**) {
                            hosversionAtLeast(7, 0, 0) ? 1 : 0);
         }
         clocks_step(0);
+        if (g_lboost.enabled) {
+            // prio 0x2A (above the guest's 0x2C, like the watchdog), any core
+            const Result trc = threadCreate(&g_boost_timer, boost_timer_main, nullptr, nullptr, 0x10000, 0x2A, -2);
+            g_boost_timer_on = R_SUCCEEDED(trc) && R_SUCCEEDED(threadStart(&g_boost_timer));
+            nx::boot_markf("LOAD-BOOST timer thread %s rc=0x%x (50 ms; runs through no-present stalls)",
+                           g_boost_timer_on ? "on" : "FAILED (swap-loop fallback)", trc);
+        }
         std::atexit(clocks_stop);
     }
     gpu_boost_start();  // nxbest3: NWIIU_NX_GPU_BOOST

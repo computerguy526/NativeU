@@ -87,6 +87,15 @@ int main() {
         f.tick(t += 100, false, p); CHECK(!f.boosted);  // 133 ms: under the gap
         f.tick(t += 200, false, p); CHECK(f.boosted && f.b.gap_boosts == 1);  // 333 ms without a present: stall
         f.tick(t += 5000, false, p); CHECK(f.boosted);  // long guest-bound load
+        // the device steps this from a 50 ms timer thread (no presents needed to evaluate): a stall is seen
+        // within one tick of crossing the gap
+        {
+            Fake q; q.b.enabled = true; q.b.gap_mode = true; uint64_t qt = 0, qp = 0;
+            for (int i = 0; i < 8; ++i) q.tick(qt += 33, false, ++qp);
+            const uint64_t last = qt;
+            while (!q.boosted && qt < last + 1000) q.tick(qt += 50, false, qp);
+            CHECK(q.boosted && qt - last <= q.b.gap_ms + 50);
+        }
         f.tick(t += 33, false, ++p); CHECK(f.boosted);  // first present after the stall: not yet normal
         f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p);
         CHECK(f.boosted);                               // 3 normal presents
