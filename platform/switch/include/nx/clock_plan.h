@@ -12,8 +12,8 @@
 //                           exit / applet focus loss. Supersedes NWIIU_NX_BOOST_LOAD when both are set.
 //   NWIIU_NX_LOAD_BOOST=2    (best5) =1 plus present-gap mode: also on while the game shows no new frame for
 //                           the stall threshold - a guest-bound load stall after the files were read, when the GPU
-//                           idles anyway - and until kBoostCadence presents in a row come at a normal cadence (each
-//                           under the threshold). Threshold = max(NWIIU_NX_LOAD_BOOST_GAP_MS (default 1000),
+//                           idles anyway - and off again at the FIRST present (best5c: no cadence hold; HW 12-23 hub
+//                           3 fps: FastLoad lowers the GPU clock, frames slowed, the hold kept it on). Threshold = max(NWIIU_NX_LOAD_BOOST_GAP_MS (default 1000),
 //                           kBoostGapMedianX x the median of the last kBoostGapWindow present intervals), so a slow
 //                           but steady scene (HW 12-23: the title at ~3.5 fps, 250-300 ms frames, went 4 -> 2 fps when a
 //                           250 ms gap kept FastLoad on and the GPU at minimum) never boosts. Same caps / cooldown.
@@ -122,10 +122,10 @@ struct LoadBoost {
         last_presents = presents;
         last_present_ms = now_ms;
     }
-    // A stall: no present for gap_ms, or not yet kBoostCadence normal presents since the last stall.
+    // A stall: no present for the stall threshold. (cadence is kept for the log/tests only; it no longer holds the boost.)
     bool gap_stall(uint64_t now_ms) const {
         if (!gap_mode || !seen_present) return false;
-        return now_ms - last_present_ms >= stall_threshold() || cadence < kBoostCadence;
+        return now_ms - last_present_ms >= stall_threshold();  // any present ends it
     }
     // want_load: a LOAD-BLOCK episode is open. draws_total: GPU draws so far (boot ends at kBoostDrawsOff).
     int step(uint64_t now_ms, bool want_load, uint64_t draws_total) {
