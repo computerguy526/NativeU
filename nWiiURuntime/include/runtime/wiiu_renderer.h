@@ -10492,6 +10492,7 @@ private:
         }
         ++swap_count_;
         guest_swaps_pub_.store(swap_count_, std::memory_order_relaxed);  // best5: readable from other threads
+        loadblock::guest_swap_count().store(swap_count_, std::memory_order_relaxed);  // best5d: load boost
         event_pump_.presented();
         spike_step();  // yoshismooth NWIIU_SPIKE_LOG
         swap_base_draw_ = state.draw_count;

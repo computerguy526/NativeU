@@ -126,6 +126,11 @@ struct Show {
 
 // ---- no-present stall -> spinner; black-hold after it ----
 enum class Act { pass, hold_last };
+// best5d: the stall spinner ticks only while the CPU boost is off. Under FastLoad the GPU runs at its minimum clock;
+// a spinner frame waits for the whole shared queue (dkQueueWaitIdle) while holding the present mutex, which froze
+// the spinner AND blocked the game's next present (HW 12-23, loading screen). The held frame stays on screen.
+inline bool spinner_may_tick(bool cpu_boost_on) { return !cpu_boost_on; }
+
 struct Stall {
     uint64_t last_present{0}, stall_start{0}, hold_until{0};
     bool stalled{false}, hold_black{false}, began{false};
