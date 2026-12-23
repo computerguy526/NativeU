@@ -84,6 +84,15 @@ void audio_pump(SDL_AudioStream* s) {
     }
 }
 SDL_AudioStream* g_audio_stream = nullptr;  // the pump's stream (static in SDL_OpenAudioDeviceStream)
+// nxaudio: the pump is a libnx Thread, not a std::thread. With std::thread(...).detach() the process hit
+// std::terminate (no active exception) ~15 ms after the pump started (Ryujinx, every NWIIU_NX_AUDIO=1 run since nxbest3;
+// the title never reached the first guest run). A libnx thread with an explicit stack, priority and core is also what
+// the devkitPro audout examples and SDL's Switch backend use.
+constexpr size_t kPumpStack = 64 * 1024;
+constexpr int kPumpPrio = 0x2B;
+Thread g_pump_thread{};
+bool g_pump_thread_open = false;
+void audio_pump_entry(void* arg) { audio_pump(static_cast<SDL_AudioStream*>(arg)); }
 }  // namespace
 
 bool nx_sdl_audio_line(char* out, unsigned n) {
@@ -269,17 +278,39 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpe
     nwii::nx::log("nxbest3: audout init rc=0x%x rate=%u channels=%u format=%d", rc, audoutGetSampleRate(),
                   audoutGetChannelCount(), static_cast<int>(audoutGetPcmFormat()));
     if (R_FAILED(rc)) return &stream;
-    g_audio_stream = &stream;
-    stream.live = true;
     stream.running = true;
     stream.pump_done = false;
-    std::thread(audio_pump, &stream).detach();
+    rc = threadCreate(&g_pump_thread, audio_pump_entry, &stream, nullptr, kPumpStack, kPumpPrio, -2);
+    if (R_SUCCEEDED(rc)) {
+        g_pump_thread_open = true;
+        rc = threadStart(&g_pump_thread);
+    }
+    if (R_FAILED(rc)) {
+        nwii::nx::log("nxaudio: audout pump thread failed rc=0x%x: audio stays off", rc);
+        if (g_pump_thread_open) threadClose(&g_pump_thread);
+        g_pump_thread_open = false;
+        stream.running = false;
+        stream.pump_done = true;
+        audoutStopAudioOut();
+        audoutExit();
+        return &stream;
+    }
+    g_audio_stream = &stream;
+    stream.live = true;
     return &stream;
 }
 void SDL_DestroyAudioStream(SDL_AudioStream* s) {
     if (s == nullptr) return;
     s->running = false;  // the pump ends at its next release (<= 100 ms); wait for it, bounded
     for (int i = 0; i < 60 && !s->pump_done.load(std::memory_order_acquire); ++i) svcSleepThread(50'000'000ll);
+    if (g_pump_thread_open && s->pump_done.load(std::memory_order_acquire)) {
+        threadWaitForExit(&g_pump_thread);
+        threadClose(&g_pump_thread);
+        g_pump_thread_open = false;
+        audoutStopAudioOut();
+        audoutExit();
+        s->live = false;
+    }
 }
 bool SDL_ResumeAudioStreamDevice(SDL_AudioStream*) { return true; }
 bool SDL_PutAudioStreamData(SDL_AudioStream* s, const void* data, int bytes) {
