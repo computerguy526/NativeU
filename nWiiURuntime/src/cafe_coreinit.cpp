@@ -156,6 +156,11 @@ YieldPark* yield_park() {
 }
 }  // namespace
 
+YieldPark::Stats yield_park_global_stats() {
+    const YieldPark* park = yield_park();
+    return park != nullptr ? park->stats() : YieldPark::Stats{};
+}
+
 CafeCoreinit::CafeCoreinit(
     ExecutionImage& image,
     std::optional<std::filesystem::path> shared_font)
@@ -4535,8 +4540,10 @@ runtime.register_handler(
                       cpu.pc);
             }
             cpu.pc = cpu.lr;
+            // multicore2: also with parallel guest cores (NWIIU_GUEST_CORES=2|3): every HLE handler runs under the
+            // one HLE gate, so the policy's tables stay single-writer, and the host scheduler honours timed sleeps
+            // and wake_thread from any core. Without it a poll thread spins its whole quantum on the main core.
             if (auto* park = yield_park(); park != nullptr &&
-                machine_->host_thread_count() == 0 &&
                 park->on_yield(machine_->current_thread_address(), cpu.lr,
                                cpu.instruction_count)) {
                 machine_->sleep_current_on(YieldPark::kWaitObject,

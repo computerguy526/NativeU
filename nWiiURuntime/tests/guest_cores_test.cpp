@@ -4,7 +4,12 @@
 // give the exact same counts in each mode; the parallel modes must also have used more than one host thread.
 #undef NDEBUG
 #include "runtime/cafe_abi.h"
+#include "runtime/counted_copy.h"
+#include "runtime/gate_cost.h"
 #include "runtime/guest_cores.h"
+#include "runtime/guest_cores_policy.h"
+#include "runtime/ppc_integer_region.h"
+#include "runtime/yield_park.h"
 #include "runtime/machine.h"
 #include "runtime/ppc_semantics.h"
 #include "test_support.h"
@@ -109,7 +114,8 @@ constexpr uint32_t kLock = kImports + 0x00, kUnlock = kImports + 0x04, kDone = k
 constexpr uint32_t kSend = kImports + 0x0C, kRecv = kImports + 0x10, kWait = kImports + 0x14,
                    kSignal = kImports + 0x18, kQInit = kImports + 0x1C, kMpInitTask = kImports + 0x20,
                    kMpInitQ = kImports + 0x24, kMpEnque = kImports + 0x28, kMpStart = kImports + 0x2C,
-                   kMpRun = kImports + 0x30, kMpWait = kImports + 0x34, kMark = kImports + 0x38;
+                   kMpRun = kImports + 0x30, kMpWait = kImports + 0x34, kMark = kImports + 0x38,
+                   kYield = kImports + 0x3C;
 constexpr uint32_t kData = 0x10000000;
 constexpr uint32_t kMutex = kData + 0x000, kCounter = kData + 0x100, kQueue = kData + 0x200,
                    kQueueBuf = kData + 0x300, kMsgOut = kData + 0x400, kMsgIn = kData + 0x480,
@@ -173,6 +179,7 @@ ExecutionImage make_image() {
     image.imports.emplace(kMpRun, ImportTarget{"coreinit", "MPRunTasksFromTaskQ"});
     image.imports.emplace(kMpWait, ImportTarget{"coreinit", "MPWaitTaskQ"});
     image.imports.emplace(kMark, ImportTarget{"test", "Mark"});
+    image.imports.emplace(kYield, ImportTarget{"coreinit", "OSYieldThread"});
     image.memory.map(0x4FFF0000, 0x10000, {true, true, false});  // callback frames below the main stack
     return image;
 }
@@ -469,19 +476,227 @@ void test_mp_task_queue() {
     if (g_mode == 1) test::require(task_hosts.size() == 1, "mp: cooperative mode runs tasks on one host thread");
     else test::require(task_hosts.size() >= 2, "mp: parallel mode runs task bodies on several host threads");
 }
+
+// ---- multicore2: serial fast paths with parallel cores ----
+void test_fast_path_policy() {
+    test::require(gc::serial_fast_paths_ok(nullptr, nullptr, nullptr), "fast paths: on by default");
+    test::require(!gc::serial_fast_paths_ok("0", nullptr, nullptr), "fast paths: NWIIU_GUEST_CORES_FAST=0 turns them off");
+    test::require(gc::serial_fast_paths_ok("1", "0", ""), "fast paths: watch words 0 / empty do not count");
+    test::require(!gc::serial_fast_paths_ok(nullptr, "1", nullptr), "fast paths: off with NWIIU_SO_GUEST_SYNC");
+    test::require(!gc::serial_fast_paths_ok(nullptr, nullptr, "1"), "fast paths: off with NWIIU_SO_AUDIT");
+    test::require(gc::shard_host_threads_word(3, true) == 0 && gc::shard_host_threads_word(2, true) == 0,
+                  "shard word 0 = fast paths on");
+    test::require(gc::shard_host_threads_word(3, false) == 3 && gc::shard_host_threads_word(0, false) == 0,
+                  "shard word = host threads when the fast paths must stay off");
+}
+
+// Machine exports the shard word before any shard code runs; the shard headers then keep their fast paths.
+void test_fast_path_export() {
+    auto image = make_image();
+    Machine machine(image);
+    const char* word = std::getenv("NWIIU_HOST_THREADS");
+    test::require(word != nullptr && std::strcmp(word, "0") == 0, "Machine exports NWIIU_HOST_THREADS=0 in every mode");
+    test::require(machine.host_thread_count() == (g_mode == 1 ? 0u : g_mode), "scheduler threads follow the mode");
+    test::require(nwii::runtime::ppc::integer_region::enabled(), "integer regions stay on");
+}
+
+// Integer-region stores/loads and counted copies from three host threads on their own pages, while a fourth
+// thread maps new (partly shared) pages next door and touches fresh ones. A probe of an already touched, fully
+// mapped page must never fail, and every byte must land exactly once.
+void test_fast_paths_parallel_stress() {
+    using nwii::runtime::GmemMode;
+    namespace ir = nwii::runtime::ppc::integer_region;
+    GuestMemory memory(GmemMode::fast);
+    constexpr uint32_t kBase = 0x30000000, kPer = 0x10000;  // 64 KiB per worker
+    memory.map(kBase, 3 * kPer, {true, true, false});
+    for (uint32_t a = kBase; a < kBase + 3 * kPer; a += 0x1000) memory.write32(a, 0, 0);  // touch: fast bits
+    std::atomic<bool> go{false}, stop{false};
+    std::atomic<uint64_t> probe_miss{0}, bad{0}, copies{0};
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < 3; ++t) {
+        threads.emplace_back([&, t] {
+            CPUContext cpu;
+            const uint32_t words = kBase + t * kPer;       // 0x1000 bytes of words
+            const uint32_t src = words + 0x4000, dst = words + 0x8000;
+            while (!go.load(std::memory_order_acquire)) {}
+            for (uint32_t round = 0; round < 400; ++round) {
+                for (uint32_t i = 0; i < 0x400; ++i) {
+                    const uint32_t value = round * 0x10000u + i + t;
+                    cpu.gpr[3] = words;
+                    cpu.gpr[4] = value;
+                    auto* w = ir::probe<false, true>(cpu, memory, cpu.gpr[3], static_cast<int32_t>(i * 4), 4);
+                    if (w == nullptr) { ++probe_miss; continue; }
+                    ir::transfer<36>(cpu, 4, w);
+                    const auto* r = ir::probe<true, false>(cpu, memory, cpu.gpr[3], static_cast<int32_t>(i * 4), 4);
+                    if (r == nullptr) { ++probe_miss; continue; }
+                    ir::transfer<32>(cpu, 5, r);
+                    if (cpu.gpr[5] != value) ++bad;
+                }
+                // counted copy: 256 bytes src -> dst after the first scalar iteration (lbzu/stbu/bdnz shape)
+                for (uint32_t i = 0; i < 257; ++i) memory.write8(src + i, static_cast<uint8_t>(round + i + t), 0);
+                cpu.gpr[6] = src;      // rS: last byte read (the scalar iteration copied src[0])
+                cpu.gpr[7] = dst;      // rD
+                memory.write8(dst, memory.read8(src, 0), 0);
+                cpu.ctr = 256;
+                cpu.instruction_count = 0;
+                cpu.native_instruction_endpoint = 1u << 20;
+                cpu.pc = 0x1000;
+                if (nwii::runtime::counted_copy(cpu, memory, 5, 6, 7)) {
+                    ++copies;
+                    for (uint32_t i = 0; i < 257; ++i)
+                        if (memory.read8(dst + i, 0) != static_cast<uint8_t>(round + i + t)) ++bad;
+                    if (cpu.ctr != 0 || cpu.gpr[6] != src + 256 || cpu.gpr[7] != dst + 256) ++bad;
+                } else {
+                    ++probe_miss;
+                }
+            }
+        });
+    }
+    std::thread mapper([&] {
+        while (!go.load(std::memory_order_acquire)) {}
+        uint32_t next = kBase + 3 * kPer;
+        while (!stop.load(std::memory_order_acquire) && next < kBase + 3 * kPer + 0x200000) {
+            // two half-page maps share an edge page (partial-page path + merge), then a full page; touch both
+            memory.map(next, 0x800, {true, true, false});
+            memory.map(next + 0x800, 0x800, {true, true, false});
+            memory.map(next + 0x1000, 0x1000, {true, true, false});
+            memory.write32(next + 0x1000, next, 0);
+            if (memory.read32(next + 0x1000, 0) != next) ++bad;
+            next += 0x2000;
+        }
+    });
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads) th.join();
+    stop.store(true, std::memory_order_release);
+    mapper.join();
+    std::printf("fast paths stress: probe misses %llu, bad %llu, counted copies %llu\n",
+                static_cast<unsigned long long>(probe_miss.load()), static_cast<unsigned long long>(bad.load()),
+                static_cast<unsigned long long>(copies.load()));
+    test::require(bad.load() == 0, "fast paths stress: every region / copy byte exact");
+    test::require(probe_miss.load() == 0, "fast paths stress: a touched full page never loses its fast bits");
+    test::require(copies.load() == 3 * 400, "fast paths stress: every counted copy took the bulk path");
+}
+
+// ---- multicore2: YIELD_PARK with parallel cores ----
+// Core 1 (main) polls a flag under a mutex and yields (Yoshi's 14753FA8 shape); core 0 does K locked increments
+// with a delay loop between them, then raises the flag under the mutex; core 2 is idle. The poller must park
+// (policy on in every mode) and still see the flag; the counter is exact.
+void test_yield_park() {
+    constexpr uint32_t kIters = 300;
+    const auto before = nwii::runtime::yield_park_global_stats();
+    Rig rig;
+    std::array<Asm, 3> progs{Asm{kProg}, Asm{kProg + 0x100}, Asm{kProg + 0x200}};
+    std::array<std::array<uint32_t, 32>, 3> regs{};
+    {
+        auto& a = progs[1];  // poller
+        const uint32_t loop = a.here();
+        a.op(mr(3, 30));
+        a.bl(kLock);
+        a.op(lwz(26, 0, 24));
+        a.op(mr(3, 30));
+        a.bl(kUnlock);
+        a.op(addi(25, 25, 1));
+        a.op(11u << 26 | 26u << 16);  // cmpwi cr0, r26, 0
+        const uint32_t to_done = a.here();
+        a.op(0);  // patched: bne done
+        a.bl(kYield);
+        a.b(loop);
+        const uint32_t done = a.here();
+        a.op(stw(25, 0, 23));
+        a.b(kDone);
+        a.words[(to_done - a.base) / 4] = 16u << 26 | 4u << 21 | 2u << 16 | ((done - to_done) & 0xFFFC);
+        regs[1][23] = kCounter + 4;
+        regs[1][24] = kFlag;
+        regs[1][25] = 0;
+        regs[1][30] = kMutex;
+    }
+    {
+        auto& a = progs[0];  // producer
+        const uint32_t loop = a.here();
+        a.op(mr(3, 30));
+        a.bl(kLock);
+        a.op(lwz(5, 0, 29));
+        a.op(addi(5, 5, 1));
+        a.op(stw(5, 0, 29));
+        a.op(mr(3, 30));
+        a.bl(kUnlock);
+        a.op(addi(20, 0, 2000));  // delay loop
+        const uint32_t delay = a.here();
+        a.op(addic_dot(20, 20, -1));
+        a.bne(delay);
+        a.op(addic_dot(31, 31, -1));
+        a.bne(loop);
+        a.op(mr(3, 30));
+        a.bl(kLock);
+        a.op(addi(5, 0, 1));
+        a.op(stw(5, 0, 24));
+        a.op(mr(3, 30));
+        a.bl(kUnlock);
+        a.b(kDone);
+        regs[0][24] = kFlag;
+        regs[0][29] = kCounter;
+        regs[0][30] = kMutex;
+        regs[0][31] = kIters;
+    }
+    progs[2].b(kDone);
+    rig.start(progs, regs);
+    rig.machine->coreinit().init_mutex(kMutex, 0);
+    rig.image.memory.write32(kCounter, 0, 0);
+    rig.image.memory.write32(kCounter + 4, 0, 0);
+    rig.image.memory.write32(kFlag, 0, 0);
+    rig.run("yield park");
+    const auto after = nwii::runtime::yield_park_global_stats();
+    const uint32_t polls = rig.image.memory.read32(kCounter + 4, 0);
+    std::printf("yield park: polls %u, parks %llu, early wakes %llu, yields %llu\n", polls,
+                static_cast<unsigned long long>(after.parks - before.parks),
+                static_cast<unsigned long long>(after.early_wakes - before.early_wakes),
+                static_cast<unsigned long long>(after.yields - before.yields));
+    test::require(rig.image.memory.read32(kCounter, 0) == kIters, "yield park: producer increments exact");
+    test::require(polls > 0, "yield park: the poller saw the flag");
+    test::require(after.parks > before.parks, "yield park: the poll thread parked");
+    check_hosts(rig, "yield park");
+}
+
+// ---- multicore2: GATE-COST accounting (parallel modes count real gate traffic) ----
+void test_gate_cost() {
+    namespace gcost = nwii::runtime::gatecost;
+    test::require(gcost::on(), "gate cost: NWIIU_GATE_COST=1 read");
+    gcost::take_line(1);  // reset
+    gcost::t_slot = 3;
+    gcost::note_acquired(2'000'000, true);
+    gcost::note_released();
+    const std::string line = gcost::take_line(2);
+    test::require(line.find("o0=wait:1.000,") != std::string::npos, "gate cost: wait per frame in ms (" + line + ")");
+    test::require(line.find("acq:0.5,cont:0.5") != std::string::npos, "gate cost: acquisitions counted (" + line + ")");
+    test::require(gcost::take_line(1).find("o0=wait:0.000,hold:0.000,acq:0.0,cont:0.0") != std::string::npos,
+                  "gate cost: totals reset after a line");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     g_mode = argc >= 2 ? static_cast<uint32_t>(std::atoi(argv[1])) : 1;
     setenv("NWIIU_GUEST_CORES", std::to_string(g_mode).c_str(), 1);
     unsetenv("NWIIU_HOST_THREADS");
+    // multicore2: policies read once per process, before any Machine exists
+    setenv("NWIIU_YIELD_PARK", "200", 1);
+    setenv("NWIIU_COPY_LOOPS", "1", 1);
+    setenv("NWIIU_GATE_COST", "1", 1);
+    unsetenv("NWIIU_SO_GUEST_SYNC");
+    unsetenv("NWIIU_SO_AUDIT");
+    unsetenv("NWIIU_GUEST_CORES_FAST");
+    unsetenv("NWIIU_INTEGER_REGIONS");
     test_parse();
+    test_fast_path_policy();
+    test_fast_path_export();
+    test_fast_paths_parallel_stress();
+    test_gate_cost();
     test_core_map();
     test_reservation_stress();
     test_mutex_counter();
     test_message_queue();
     test_event_ping_pong();
     test_mp_task_queue();
+    test_yield_park();
     std::printf("guest_cores_test mode %u: ok\n", g_mode);
     return 0;
 }

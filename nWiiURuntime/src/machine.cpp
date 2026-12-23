@@ -1,6 +1,7 @@
 #include "runtime/savestate.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/guest_cores_policy.h"
 #include "runtime/guest_cores.h"
 #include "runtime/cafe_turn_budget.h"
 #include "runtime/cafe_cores.h"
@@ -69,9 +70,18 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     host_thread_count_ = guestcores::host_threads_from(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"),
                                                        NWII_CACHED_GETENV("NWIIU_HOST_THREADS"));
     if (guestcores::from_guest_cores_word(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"))) {
-        // The serial-only fast paths in the shard headers (integer regions, counted copies) read the legacy word
-        // on their first use, which is after this point: give them the same answer (overrides a profile's =0).
-        setenv("NWIIU_HOST_THREADS", std::to_string(host_thread_count_).c_str(), 1);
+        // The serial fast paths in the shard headers (integer regions, counted copies) read the legacy word on
+        // their first use, which is after this point. multicore2: with parallel cores they stay on (word 0) unless
+        // a page watch can be installed or NWIIU_GUEST_CORES_FAST=0 (guest_cores_policy.h); overrides a profile's =0.
+        const bool fast = guestcores::serial_fast_paths_ok(std::getenv("NWIIU_GUEST_CORES_FAST"),
+                                                           std::getenv("NWIIU_SO_GUEST_SYNC"),
+                                                           std::getenv("NWIIU_SO_AUDIT"));
+        const unsigned word = guestcores::shard_host_threads_word(host_thread_count_, fast);
+        setenv("NWIIU_HOST_THREADS", std::to_string(word).c_str(), 1);
+        if (host_thread_count_ != 0) {
+            std::fprintf(stderr, "GUEST-CORES %u host threads, shard fast paths %s\n", host_thread_count_,
+                         word == 0 ? "on" : "off");
+        }
     }
     // NWIIU_STARVE_GUARD_MS=<ms> (default off): see select_ready. Read per
     // Machine (not cached) so tests can construct machines with and without.
