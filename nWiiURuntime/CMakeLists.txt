@@ -1409,6 +1409,10 @@ add_test(NAME gx2_gate_3_f2_test COMMAND gx2_gate_test 3 handoff)
 set_tests_properties(guest_cores_3_f2_test park_wait_3_f2_test gx2_gate_3_f2_test PROPERTIES TIMEOUT 120
     ENVIRONMENT "NWIIU_GATE_HANDOFF=1;NWIIU_GX2_GATE=draw;NWIIU_GX2_SEG=check;NWIIU_GX2_REC=check")
 set_tests_properties(gx2_gate_coop_test gx2_gate_2_test gx2_gate_3_test gx2_gate_3_handoff_test PROPERTIES TIMEOUT 120)
+# revB: the pacer sleep (Machine::sleep_host_until) inside GX2 handlers with the GX2 lock held, both gate kinds.
+add_test(NAME gx2_gate_3_sleep_test COMMAND gx2_gate_test 3 plain sleep)
+add_test(NAME gx2_gate_3_handoff_sleep_test COMMAND gx2_gate_test 3 handoff sleep)
+set_tests_properties(gx2_gate_3_sleep_test gx2_gate_3_handoff_sleep_test PROPERTIES TIMEOUT 120)
 add_test(NAME guest_cores_3_handoff_test COMMAND guest_cores_test 3)
 add_test(NAME park_wait_3_handoff_test COMMAND park_wait_test 3)
 set_tests_properties(guest_cores_3_handoff_test park_wait_3_handoff_test PROPERTIES TIMEOUT 120

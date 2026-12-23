@@ -791,7 +791,11 @@ bool Machine::host_threads_parked() const {
 void Machine::sleep_host_until(int64_t deadline_ns) {
     const auto deadline = std::chrono::steady_clock::time_point(
         std::chrono::nanoseconds(deadline_ns));
-    if (host_ == nullptr || current_ == nullptr) {
+    // revB: a handler that holds the GX2 lock (NWIIU_GX2_GATE: an own-kind call took ONLY the GX2 lock, a gated
+    // gx2 call took big gate + GX2 lock) sleeps with what it holds: releasing the big gate here would unlock a gate
+    // the own-kind call never took, and the relock would take big after GX2 (reverse lock order -> deadlock with
+    // any big-then-GX2 taker, e.g. on_guest_copy).
+    if (host_ == nullptr || current_ == nullptr || t_gx2_depth != 0) {
         std::this_thread::sleep_until(deadline);
         return;
     }
