@@ -4226,6 +4226,8 @@ runtime.register_handler(
             // csrender F2: the frame's draws are finished before the flip
             // is paced, so no draw of this frame is in flight when the guest
             // starts the next one and the present stays on the vblank grid.
+            // nx30: pin the title's frame mode (NWIIU_NX_TARGET_FPS) before pacing this flip.
+            if (frame_target_state_ != 1) frame_target_on_swap(swap_memory);
             const timeline::Tag tag{state_.swap_count + 1,
                                     timeline::enabled() && render_live_ ? live_ticket_() : 0};
             if (timeline::enabled()) timeline::log("issue", tag, timeline::cpu(),
@@ -5652,8 +5654,7 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2SetSwapInterval", [this](CPUContext& cpu, GuestMemory&) {
-            if (pacer_ && state_.swap_interval != cpu.gpr[3]) pacer_->reset_phase();
-            state_.swap_interval = cpu.gpr[3];
+            set_guest_swap_interval(cpu.gpr[3]);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -6807,7 +6808,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2GetSwapInterval",
         [this](CPUContext& cpu, GuestMemory&) {
-            cpu.gpr[3] = state_.swap_interval;
+            // nx30: the game reads back what it set, not the target-fps floor.
+            cpu.gpr[3] = guest_swap_interval_;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -7078,6 +7080,80 @@ runtime.register_handler(
 } // namespace nwii::runtime
 
 namespace nwii::runtime {
+
+uint32_t Gx2Runtime::set_guest_swap_interval(uint32_t interval) {
+    guest_swap_interval_ = interval;
+    const uint32_t eff = frametarget::effective_interval(interval, frame_target_floor_, frame_pinned_);
+    if (pacer_ && state_.swap_interval != eff) pacer_->reset_phase();
+    state_.swap_interval = eff;
+    return eff;
+}
+
+// nx30: NWIIU_NX_TARGET_FPS=30|20 + the title's NWIIU_FRAME_PIN_<fps> row (runtime/frame_target.h).
+void Gx2Runtime::frame_target_on_swap(GuestMemory& memory) {
+    if (frame_target_state_ == 0) {
+        frame_target_state_ = 1;
+        frame_target_fps_ = frametarget::parse_target_fps(std::getenv("NWIIU_NX_TARGET_FPS"));
+        if (frame_target_fps_ == 0) return;
+        const std::string key = "NWIIU_FRAME_PIN_" + std::to_string(frame_target_fps_);
+        const char* row = std::getenv(key.c_str());
+        if (row == nullptr || *row == '\0') {
+            std::fprintf(stderr, "FRAMETARGET %u fps ignored: no %s row for this title (a swap-interval floor "
+                                 "alone would be slow motion)\n", frame_target_fps_, key.c_str());
+            return;
+        }
+        try {
+            frame_pin_ = frametarget::parse_pin(row);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FRAMETARGET %u fps ignored: %s\n", frame_target_fps_, e.what());
+            return;
+        }
+        frame_target_floor_ = frametarget::interval_floor(frame_target_fps_);
+        frame_pace_t0_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "FRAMETARGET on: %u fps, %zu pinned words, interval floor %u\n", frame_target_fps_,
+                     frame_pin_.size(), frame_target_floor_);
+        frame_target_state_ = 2;
+    }
+    const auto out = frametarget::apply(
+        frame_pin_,
+        [&memory](uint32_t a, uint32_t& v) {
+            try {
+                v = memory.read32(a, 0);
+                return true;
+            } catch (const GuestFault&) {
+                return false;
+            }
+        },
+        [&memory](uint32_t a, uint32_t v) {
+            try {
+                memory.write32(a, v, 0);
+            } catch (const GuestFault&) {
+            }
+        },
+        frame_pin_stats_);
+    const bool pinned = out == frametarget::Outcome::pinned;
+    if (pinned != frame_pinned_) {
+        frame_pinned_ = pinned;
+        set_guest_swap_interval(guest_swap_interval_);
+    }
+    frame_pace_.on_swap(state_.swap_interval);
+    const uint64_t n = frame_pin_stats_.swaps;
+    if (n == 1 || n - frame_pace_last_log_ >= 300) {
+        frame_pace_last_log_ = n;
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double wall = static_cast<double>(now - frame_pace_t0_ns_) * 1e-9;
+        std::fprintf(stderr,
+                     "FRAMETARGET swap=%llu pinned=%llu switched=%llu writes=%llu foreign=%llu interval=%u/%u "
+                     "game_s=%.1f wall_s=%.1f pace=%.3f\n",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(frame_pin_stats_.pinned),
+                     static_cast<unsigned long long>(frame_pin_stats_.switched),
+                     static_cast<unsigned long long>(frame_pin_stats_.writes),
+                     static_cast<unsigned long long>(frame_pin_stats_.foreign), state_.swap_interval,
+                     guest_swap_interval_, frame_pace_.game_s, wall, frame_pace_.pace(wall));
+    }
+}
 
 // NWIIU_SWAP_PACE=1 enables wall-clock vblank pacing (default off);
 // NWIIU_SWAP_PACE=0 (or unset) leaves swaps uncapped for benchmarking.

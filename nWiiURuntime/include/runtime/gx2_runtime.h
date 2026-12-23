@@ -9,6 +9,7 @@
 #include "runtime/gx2_visibility.h"
 #include "runtime/gx2_aperture_fast.h"
 #include "runtime/swap_pacer.h"
+#include "runtime/frame_target.h"
 #include "runtime/display_list_arena.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_sampler_value.h"
@@ -707,6 +708,19 @@ private:
     void pace_stats(uint64_t flips);
     std::unique_ptr<SwapPacer> pacer_;
     bool pacer_resolved_{};
+    // nx30: NWIIU_NX_TARGET_FPS + NWIIU_FRAME_PIN_<fps> (runtime/frame_target.h). Off = one branch per swap.
+    void frame_target_on_swap(GuestMemory& memory);
+    uint32_t set_guest_swap_interval(uint32_t interval);
+    int frame_target_state_{};  // 0 unresolved, 1 off, 2 on
+    uint32_t frame_target_fps_{};
+    uint32_t frame_target_floor_{1};
+    bool frame_pinned_{};
+    uint32_t guest_swap_interval_{1};
+    std::vector<frametarget::Word> frame_pin_;
+    frametarget::Stats frame_pin_stats_{};
+    frametarget::Pace frame_pace_{};
+    int64_t frame_pace_t0_ns_{};
+    uint64_t frame_pace_last_log_{};
     int64_t pace_stat_wall_{};
     uint64_t pace_stat_flips_{};
     uint64_t pace_stat_vsyncs_{};
