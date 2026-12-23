@@ -235,6 +235,11 @@ base = "nativeu-fast, nativeu-threaded, yoshi"
 # Needs a runner generated with the chained flavour ([generator] above) for NATIVE_CHAIN=2 / BLOCK_CHAIN.
 [env_profile.yoshi-nx]
 base = "nativeu-fast, nativeu-threaded, yoshi"
+# nx30 (12-23): the game's own 30-fps frame mode everywhere (world map mode, levels too) at full game speed:
+# NWIIU_NX_TARGET_FPS=30 (default off) pins setFrameMode's words (0x02BD98FC) to mode 1 at every swap and floors the
+# swap interval at 2. Words: mode, fps x2, step 60/fps, 1/fps (0x102C2074-84); requestFrameMode's ints + 1/fps
+# (0x1026FC20-28). Row = definition only.
+NWIIU_FRAME_PIN_30 = "102C2074:0>1;102C2078:42700000>41F00000;102C207C:42700000>41F00000;102C2080:3F800000>40000000;102C2084:3C888889>3D088889;1026FC20:3C>1E;1026FC24:3C>1E;1026FC28:3C888889>3D088889"
 NWIIU_SHADER_OPTIMIZE = "0"
 NWIIU_MSL_SCALAR_REGS = "0"
 NWIIU_METAL_PARALLEL_STAGES = "0"
