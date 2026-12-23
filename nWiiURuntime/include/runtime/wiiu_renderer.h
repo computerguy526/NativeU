@@ -41,6 +41,7 @@
 #include "runtime/so_guest.h"
 #include "runtime/memory_watch.h"
 #include "runtime/uniform_direct.h"
+#include "runtime/draw_memo.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
@@ -324,6 +325,12 @@ public:
                 // only makes the guest wait for one slot (back pressure).
                 live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(
                     rthread::parse_ring_slots(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_RING")));
+                // nxrender R1b: a full ring wakes the guest at half-empty (default off).
+                live_ring_->set_refill(rthread::parse_refill(
+                    NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_REFILL"), live_ring_->capacity()));
+                if (live_ring_->refill() > 1)
+                    std::fprintf(stderr, "RENDER-THREAD ring=%zu refill=%zu\n", live_ring_->capacity(),
+                                 live_ring_->refill());
                 gx2_.set_async_render(
                     [this](int timeout_us) { live_service(timeout_us); },
                     [this] { live_ring_->interrupt(); });
@@ -3580,9 +3587,17 @@ private:
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, out.size_bytes())) {
                     std::memcpy(out.data(), bytes, out.size_bytes());
+                    uni_up_words_[0] += out.size();
+                    return;
+                }
+                // nxrender NWIIU_UNIFORM_BULK: plain live memory = one bulk copy of the guest bytes
+                if (uniform_bulk_ && mem_.plain_live()) {
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data()), out.size_bytes()), 0);
+                    uni_up_words_[1] += out.size();
                     return;
                 }
             }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += out.size();
             for (size_t i = 0; i < out.size(); ++i)
                 out[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         };
@@ -3626,9 +3641,16 @@ private:
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, words.size_bytes())) {
                     std::memcpy(words.data(), bytes, words.size_bytes());
+                    uni_up_words_[0] += words.size();
+                    return;
+                }
+                if (uniform_bulk_ && mem_.plain_live()) {  // nxrender NWIIU_UNIFORM_BULK
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(words.data()), words.size_bytes()), 0);
+                    uni_up_words_[1] += words.size();
                     return;
                 }
             }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += words.size();
             for (size_t i = 0; i < words.size(); ++i)
                 words[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         });
@@ -5166,6 +5188,7 @@ private:
             [&](uint32_t mode, uint32_t begin, uint32_t end) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_range(begin, end);
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_range(begin, end);
@@ -5175,6 +5198,7 @@ private:
             [&](uint32_t mode) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_all();
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_all();
@@ -5310,6 +5334,29 @@ private:
         if (!shader_async::enabled()) {
             return inline_translate(state, inlinewhy::Reason::async_off);
         }
+        // nxrender R4 NWIIU_SHADER_DRAW_MEMO: repeats inside one swap skip the fingerprints and map lookups.
+        drawmemo::ShaderKey memo_key;
+        if (shader_draw_memo_on_) {
+            memo_key = {state.vertex_shader_address, state.pixel_shader_address, state.fetch_shader_address,
+                        mem_.read32(state.vertex_shader_address + 0xD4, 0),
+                        mem_.read32(state.vertex_shader_address + 0xD0, 0),
+                        mem_.read32(state.pixel_shader_address + 0xA8, 0),
+                        mem_.read32(state.pixel_shader_address + 0xA4, 0),
+                        mem_.read32(state.fetch_shader_address + 0x0C, 0),
+                        mem_.read32(state.fetch_shader_address + 0x08, 0),
+                        ps_cube_mask(state)};
+            if (const auto* hit = shader_draw_memo_.find(memo_key, swap_count_, shader_memo_gen_)) {
+                current_shader_hash_ = hit->content;
+                return hit->value;
+            }
+            const auto* found = cached_shader_or_null_full(state, kAsyncMemoCap);
+            if (found != nullptr && found != uncached_shader_.get())
+                shader_draw_memo_.store(memo_key, swap_count_, shader_memo_gen_, found, current_shader_hash_);
+            return found;
+        }
+        return cached_shader_or_null_full(state, kAsyncMemoCap);
+    }
+    const LatteTranslation* cached_shader_or_null_full(const Gx2State& state, size_t kAsyncMemoCap) {
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
         const auto key = std::tuple{
@@ -7262,6 +7309,25 @@ private:
                 }
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
+            // nxrender R3 NWIIU_RESIDENT_INDEX: a reused PREP-DRAW record's indices stay resident on the GPU.
+            if (prep_skip && gpu_->resident_index()) gpu_->set_index_owner(prep_rec->indices);
+            if (gpu_->uniform_sparse()) {
+                // nxrender R2b (Switch): the zero past each fetch block's bound bytes is not staged / pushed.
+                auto hole_of = [](unidirect::Hole h, size_t image_words) {
+                    return size_t{h.at} + h.words <= image_words ? h : unidirect::Hole{};
+                };
+                gpu_->set_uniform_holes(
+                    hole_of(unidirect::fetch_hole(state.uniforms.vertex().size(),
+                                                  translated.vertex_uniform_blocks.size(),
+                                                  translated.vertex_fetch_blocks,
+                                                  state.vertex_uniform_blocks),
+                            vertex_uniforms.size()),
+                    hole_of(unidirect::fetch_hole(state.uniforms.pixel().size(),
+                                                  translated.fragment_uniform_blocks.size(),
+                                                  translated.fragment_fetch_blocks,
+                                                  state.pixel_uniform_blocks),
+                            pixel_uniforms.size()));
+            }
             gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
@@ -13275,6 +13341,11 @@ private:
     }
 
     void live_stats() {
+        // nxrender: where uniform block words came from (captured span / bulk live / per-word live / per-word overlay)
+        std::fprintf(stderr, "UNI-UPLOAD swap=%llu kw/f span=%.1f bulk=%.1f word_live=%.1f word_overlay=%.1f\n",
+                     static_cast<unsigned long long>(swap_count_), uni_up_words_[0] / 300e3,
+                     uni_up_words_[1] / 300e3, uni_up_words_[2] / 300e3, uni_up_words_[3] / 300e3);
+        uni_up_words_ = {};
         const auto ring = live_ring_->stats();
         std::string fences;
         for (int kind = 0; kind < rthread::kFenceKinds; ++kind) {
@@ -13747,6 +13818,12 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, SharedTranslation>
         shader_translations_;
     uint64_t current_shader_hash_{};
+    std::array<uint64_t, 4> uni_up_words_{};  // nxrender UNI-UPLOAD counters (render thread)
+    const bool uniform_bulk_{drawmemo::parse_on(std::getenv("NWIIU_UNIFORM_BULK"))};  // nxrender
+    // nxrender R4 NWIIU_SHADER_DRAW_MEMO (draw_memo.h)
+    const bool shader_draw_memo_on_{drawmemo::parse_on(std::getenv("NWIIU_SHADER_DRAW_MEMO"))};
+    drawmemo::ShaderDrawMemo<const LatteTranslation*> shader_draw_memo_;
+    uint64_t shader_memo_gen_{};
     // pmrender2 B gates (default off, gate off = legacy path bit for bit).
     static bool prep_gate(const char* name) {
         const char* v = std::getenv(name);
