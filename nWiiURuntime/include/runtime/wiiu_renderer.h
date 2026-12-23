@@ -10730,6 +10730,8 @@ private:
         }
         if (load_view.show) {
             draw_load_card(load_view);
+        } else {
+            loadblock::card_in_frame_flag().store(false, std::memory_order_relaxed);  // a plain game picture
         }
         if (!draw_progress_overlay()) {
             fail("SDL GX2 present");
@@ -10961,6 +10963,7 @@ private:
     }
 
     void draw_load_card(const loadscreen::View& view) {
+        loadblock::card_in_frame_flag().store(true, std::memory_order_relaxed);
         static const char* title = [] {
             const char* t = NWII_CACHED_GETENV("NWIIU_LOAD_TITLE");
             return t != nullptr && t[0] != '\0' ? t : "LOADING";
@@ -14332,6 +14335,7 @@ private:
     }
 
     void begin_progress_frame() {
+        loadblock::card_in_frame_flag().store(true, std::memory_order_relaxed);  // prewarm / boot card frame
         int w = 0, h = 0;
         if ((shared_renderer_ && !SDL_GetRenderOutputSize(renderer_, &w, &h)) ||
             !begin_window_frame(w, h)) {
