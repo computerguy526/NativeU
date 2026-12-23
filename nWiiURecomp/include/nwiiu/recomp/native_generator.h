@@ -37,6 +37,7 @@ struct NativeBlockOptions {
     bool fast_guard{false};
     bool indirect_chain{false};
     bool lean_pc{false};  // nxguest --lean-pc (project_generator.h)
+    bool lean_pc2{false};  // nxpc2 --lean-pc2 (project_generator.h)
     bool bail_miss{false};  // nxguest --bail-miss (project_generator.h)
     bool psq_gqr0{false};   // nxpsq0 --psq-gqr0 (project_generator.h)
     // Recompiler option --hot-order (hotcold): block starts a profile saw

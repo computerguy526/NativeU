@@ -30,6 +30,7 @@ namespace nwiiu::analyzer {
 //     fast_guard       = true      # default for --fast-guard (needs chain_blocks)
 //     indirect_chain   = true      # default for --indirect-chain (needs fast_guard)
 //     lean_pc          = true      # default for --lean-pc (needs batch accounting)
+//     lean_pc2         = true      # default for --lean-pc2 (pc only at exits; implies lean_pc)
 //     bail_miss        = true      # default for --bail-miss (needs batch accounting)
 //     psq_gqr0         = true      # default for --psq-gqr0 (GQR0 psq_* inline)
 //     hot_layout       = true      # default for --hot-layout (NWII_HOT_LAYOUT shards)
@@ -70,6 +71,7 @@ struct GameConfig {
     bool generator_fast_guard{false};      // nxguest --fast-guard
     bool generator_indirect_chain{false};  // nxguest --indirect-chain
     bool generator_lean_pc{false};         // nxguest --lean-pc
+    bool generator_lean_pc2{false};        // nxpc2 --lean-pc2
     bool generator_bail_miss{false};       // nxguest --bail-miss
     bool generator_psq_gqr0{false};        // nxpsq0 --psq-gqr0
     bool generator_hot_layout{false};  // hotcold --hot-layout
