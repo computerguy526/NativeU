@@ -1410,16 +1410,174 @@ public:
     size_t size() const { return map_.size(); }
     const ShaderMemoStats& stats() const { return stats_; }
 
+    // nxL1 (nxgen kind "shader", write_gen.h; off when map is null = default).
+    // Today every draw reads 14 guest words per program for the fingerprint
+    // and every swap re-hashes every program in use, word by word through the
+    // render thread's snapshot overlay. With the kind on, an entry also keeps
+    // the write generation of its program bytes and a copy of the descriptor
+    // bytes it hashed (registers, size, data pointer). A later draw reuses the
+    // stored hash without reading one program word when
+    //   - the descriptor bytes are the stored ones (compared, never assumed:
+    //     a descriptor is a CPU-side struct the GPU does not read, so a title
+    //     owes no flush for it), and
+    //   - the program range's generation is the stored one and is known for
+    //     the bytes this command reads (generation <= the command's capture
+    //     epoch, as for spans). The GPU reads programs from RAM, so the nxgen
+    //     contract covers them (GX2Invalidate / DCFlush / host bulk writers).
+    // Generations are read before the bytes they label. `fast` reuses;
+    // `verify` re-hashes every possible reuse and counts a mismatch (the
+    // fresh hash is returned). Fetch shaders (kind 2) stay on the old path:
+    // their programs are written by the GX2InitFetchShaderEx HLE with scalar
+    // host writes that bump nothing, and they are a few dozen words.
+    void set_gen(const wgen::Map* map, bool fast, bool verify, wgen::KindCounters* counters) {
+        gen_map_ = counters != nullptr && (fast || verify) ? map : nullptr;
+        gen_fast_ = fast;
+        gen_verify_ = verify;
+        gen_counters_ = counters;
+    }
+    // Render thread, per command (~0u = bytes are read now: sync mode).
+    void set_gen_epoch(uint32_t epoch) { gen_epoch_ = epoch; }
+    // Descriptor bytes an entry covers: registers, size word, data word.
+    static constexpr uint32_t descriptor_bytes(const ShaderLayout& l) {
+        return std::max({l.regs_bytes, l.size_offset + 4, l.data_offset + 4});
+    }
+
 private:
+    static constexpr uint32_t kDescBytes = 0xD8;  // the largest descriptor (VS)
     struct Entry {
         uint64_t fingerprint{};
         uint64_t hash{};
         uint64_t swap{};
         ByteRange ranges[2]{};
+        // nxL1: label of `hash`, valid while gen_known
+        bool gen_known{};
+        uint32_t gen_prog{};
+        uint32_t desc_bytes{};
+        std::array<uint8_t, kDescBytes> desc{};  // raw (big-endian) descriptor bytes
     };
+    // The descriptor's first `bytes` bytes, raw, the way the hash reads them.
+    template <class Mem>
+    static bool descriptor_equal(const Mem& mem, uint32_t descriptor, uint32_t bytes,
+                                 const uint8_t* stored) {
+        if (const auto* object = shader_span(mem, descriptor, bytes))
+            return std::memcmp(object, stored, bytes) == 0;
+        for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
+            const uint32_t v = (uint32_t{stored[i]} << 24) | (uint32_t{stored[i + 1]} << 16) |
+                               (uint32_t{stored[i + 2]} << 8) | uint32_t{stored[i + 3]};
+            if (mem.read32(descriptor + i, 0) != v) return false;
+        }
+        return true;
+    }
+    template <class Mem>
+    static void descriptor_copy(const Mem& mem, uint32_t descriptor, uint32_t bytes, uint8_t* out) {
+        if (const auto* object = shader_span(mem, descriptor, bytes)) {
+            std::memcpy(out, object, bytes);
+            return;
+        }
+        for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
+            const uint32_t v = mem.read32(descriptor + i, 0);
+            out[i] = static_cast<uint8_t>(v >> 24);
+            out[i + 1] = static_cast<uint8_t>(v >> 16);
+            out[i + 2] = static_cast<uint8_t>(v >> 8);
+            out[i + 3] = static_cast<uint8_t>(v);
+        }
+    }
     template <class Mem>
     uint64_t component(const Mem& mem, uint32_t descriptor,
                        const ShaderLayout& l, uint32_t kind, uint64_t swap) {
+        const uint32_t desc_bytes = descriptor_bytes(l);
+        if (gen_map_ == nullptr || kind == 2 || desc_bytes > kDescBytes || (desc_bytes & 3) != 0 ||
+            !gen_map_->usable())
+            return component_plain(mem, descriptor, l, kind, swap);
+        const auto key = std::pair{descriptor, kind};
+        auto it = map_.find(key);
+        bool can_reuse = false, moved = false;
+        uint32_t reuse_bytes = 0;
+        if (it != map_.end() && it->second.gen_known && it->second.desc_bytes == desc_bytes) {
+            const Entry& e = it->second;
+            const uint32_t prog_bytes = e.ranges[1].end - e.ranges[1].begin;
+            // generation first, bytes after
+            const uint32_t gen_prog = gen_map_->range_gen(e.ranges[1].begin, prog_bytes);
+            // a notified write since the label: hash again now, whatever the swap
+            moved = gen_prog != e.gen_prog;
+            can_reuse = !moved && gen_prog <= gen_epoch_ &&
+                        descriptor_equal(mem, descriptor, desc_bytes, e.desc.data());
+            reuse_bytes = prog_bytes;
+        }
+        if (can_reuse && gen_fast_ && !gen_verify_) {
+            wgen::KindCounters::inc(gen_counters_->reuse[wgen::kShader]);
+            wgen::KindCounters::inc(gen_counters_->reuse_bytes[wgen::kShader], reuse_bytes);
+            ++stats_.hits;
+            return it->second.hash;
+        }
+        const uint64_t stored = can_reuse ? it->second.hash : 0;
+        // The program range of the bytes about to be hashed, and its generation.
+        const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+        const ByteRange program{data, data + std::min<uint32_t>(size, 0x10000)};
+        const uint32_t gen_prog = gen_map_->range_gen(program.begin, program.end - program.begin);
+        const uint64_t rehashes = stats_.rehashes;
+        // The descriptor as it is before the hash reads it (compared with the
+        // copy taken after: a live descriptor written in between is not labelled).
+        std::array<uint8_t, kDescBytes> before;
+        descriptor_copy(mem, descriptor, desc_bytes, before.data());
+        // verify compares with a true re-hash (no per-swap memo)
+        const uint64_t hash = moved || (can_reuse && gen_verify_)
+                                  ? rehash(mem, descriptor, l, key, swap)
+                                  : component_plain(mem, descriptor, l, kind, swap);
+        if (can_reuse) {
+            wgen::KindCounters::inc(gen_counters_->checked[wgen::kShader]);
+            if (hash != stored) {
+                wgen::KindCounters::inc(gen_counters_->bad[wgen::kShader]);
+                if (wgen::mismatch_log_slot())
+                    std::fprintf(stderr,
+                                 "nxgen-mismatch kind=shader addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                                 program.begin, program.end - program.begin, gen_prog,
+                                 wgen::address_class(program.begin),
+                                 static_cast<unsigned long long>(swap));
+            } else if (gen_fast_) {
+                wgen::KindCounters::inc(gen_counters_->reuse[wgen::kShader]);
+                wgen::KindCounters::inc(gen_counters_->reuse_bytes[wgen::kShader], reuse_bytes);
+            }
+        } else {
+            wgen::KindCounters::inc(gen_counters_->fresh[wgen::kShader]);
+            wgen::KindCounters::inc(gen_counters_->fresh_bytes[wgen::kShader],
+                                    program.end - program.begin);
+        }
+        // Label the entry only when its hash was taken in this call (a
+        // fingerprint hit returns an older hash: its old label, if any, stays)
+        // and the hashed program bytes are the ones at gen_prog: known for
+        // this command, the range that was hashed, nothing bumped meanwhile.
+        if (stats_.rehashes == rehashes) return hash;
+        Entry& e = map_[key];
+        e.gen_known = false;
+        if (gen_prog <= gen_epoch_ && e.ranges[1] == program) {
+            descriptor_copy(mem, descriptor, desc_bytes, e.desc.data());
+            e.desc_bytes = desc_bytes;
+            // The copy must be the descriptor that was hashed: unchanged
+            // around the hash, and naming the program range the entry hashed.
+            if (copy_matches(e, l) && std::memcmp(before.data(), e.desc.data(), desc_bytes) == 0 &&
+                gen_map_->range_gen(program.begin, program.end - program.begin) == gen_prog) {
+                e.gen_prog = gen_prog;
+                e.gen_known = true;
+            }
+        }
+        return hash;
+    }
+    static uint32_t be32(const uint8_t* p) {
+        return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | uint32_t{p[3]};
+    }
+    // The descriptor copy names the program range the entry hashed.
+    static bool copy_matches(const Entry& e, const ShaderLayout& l) {
+        const uint32_t size = be32(e.desc.data() + l.size_offset);
+        const uint32_t data = be32(e.desc.data() + l.data_offset);
+        return e.ranges[1] == ByteRange{data, data + std::min<uint32_t>(size, 0x10000)};
+    }
+    // The pre-nxL1 lookup: fingerprint per draw, one full hash per program
+    // per recheck window.
+    template <class Mem>
+    uint64_t component_plain(const Mem& mem, uint32_t descriptor,
+                             const ShaderLayout& l, uint32_t kind, uint64_t swap) {
         const uint64_t fp = shader_fingerprint(mem, descriptor, l);
         const auto key = std::pair{descriptor, kind};
         const auto it = map_.find(key);
@@ -1428,6 +1586,16 @@ private:
             ++stats_.hits;
             return it->second.hash;
         }
+        return rehash(mem, descriptor, l, key, swap, fp);
+    }
+    template <class Mem>
+    uint64_t rehash(const Mem& mem, uint32_t descriptor, const ShaderLayout& l,
+                    std::pair<uint32_t, uint32_t> key, uint64_t swap) {
+        return rehash(mem, descriptor, l, key, swap, shader_fingerprint(mem, descriptor, l));
+    }
+    template <class Mem>
+    uint64_t rehash(const Mem& mem, uint32_t descriptor, const ShaderLayout& l,
+                    std::pair<uint32_t, uint32_t> key, uint64_t swap, uint64_t fp) {
         Entry e;
         e.fingerprint = fp;
         e.hash = shader_component_hash(mem, descriptor, l);
@@ -1444,6 +1612,10 @@ private:
     std::map<std::pair<uint32_t, uint32_t>, Entry> map_;
     ShaderMemoStats stats_;
     uint64_t recheck_{1};
+    const wgen::Map* gen_map_{};
+    bool gen_fast_{}, gen_verify_{};
+    wgen::KindCounters* gen_counters_{};
+    uint32_t gen_epoch_{~0u};
 };
 
 // NWIIU_TRANSLATION_CAP: in-memory translation memo size. Unset, invalid or
