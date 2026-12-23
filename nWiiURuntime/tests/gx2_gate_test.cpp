@@ -88,12 +88,30 @@ void test_census() {
     test::require(line.find("main_sleeps=5.0 main_sleep_ms=2.000") != std::string::npos, "census sleeps: " + line);
     test::require(line.find("main_cont=2.0") != std::string::npos, "census contended count: " + line);
     test::require(line.find("holders=00001234:OSLockMutex:100%") != std::string::npos, "census holder: " + line);
+    // fable-L4 census v2: hold time per (thread, import), scheduler holds per slot, hold total.
+    test::require(line.find(" hold_top=00001234:OSLockMutex:") != std::string::npos, "census hold_top: " + line);
+    test::require(line.find(" sched=c0:0.000/0.0,c1:0.000/0.0,c2:0.000/0.0,o0:0.000/0.0") != std::string::npos,
+                  "census: an import hold is not a scheduler hold: " + line);
+    test::require(line.find(" hold_ms=") != std::string::npos && line.find("gx2gated=") == std::string::npos,
+                  "census hold total, no gx2gated without gated gx2 imports: " + line);
     gc::t_import_pc = 0;
     gc::note_acquired(0, false);
     gc::note_released();
     gc::note_contended_start();
-    test::require(gc::take_census_line(1, nullptr, nullptr).find("holders=00001234:sched:100%") != std::string::npos,
+    gc::note_gx2_gated(0, true);
+    gc::note_gx2_gated(0, true);
+    gc::note_gx2_gated(1, false);
+    gc::note_gx2_gated(2, false);
+    const std::string sched_line = gc::take_census_line(1, nullptr, nullptr);
+    test::require(sched_line.find("holders=00001234:sched:100%") != std::string::npos,
                   "census: scheduler holder (pc 0)");
+    test::require(sched_line.find(" hold_top=00001234:sched:") != std::string::npos &&
+                      sched_line.find(",o0:0.000/0.0") == std::string::npos && sched_line.find("/1.0") != std::string::npos,
+                  "census v2: scheduler hold counted in sched= and hold_top: " + sched_line);
+    test::require(sched_line.find(" gx2gated=o0:own0.0+2.0,draw1.0+0.0,other1.0+0.0") != std::string::npos,
+                  "census v2: gated gx2 imports, immediate + recording: " + sched_line);
+    test::require(gc::take_census_line(1, nullptr, nullptr).find(" hold_top=- hold_ms=0.000") != std::string::npos,
+                  "census v2: the line resets its tables");
     gc::t_main = false;
     gc::t_thread = 0;
 }

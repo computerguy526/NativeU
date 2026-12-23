@@ -100,6 +100,9 @@ std::atomic<uint32_t> g_holder_thread{0}, g_holder_pc{0};
 std::mutex g_holder_mu;
 std::array<HolderCount, kHolderSlots> g_holders{};
 std::atomic<ExtraHook> g_extra{nullptr};
+// fable-L4 census v2: written by the gate holder on release and read by the census line (printed under the gate).
+HoldTable g_hold_table;
+thread_local uint32_t t_acquired_thread = 0, t_acquired_pc = 0;
 }  // namespace
 void set_extra_hook(ExtraHook hook) { g_extra.store(hook, std::memory_order_release); }
 ExtraHook extra_hook() { return g_extra.load(std::memory_order_acquire); }
@@ -131,13 +134,13 @@ std::string take_census_line(uint64_t frames, const char* (*name)(void* ctx, uin
                   t.main_sleeps.exchange(0) / f, t.main_sleep_ns.exchange(0) / 1e6 / f, t.all_sleeps.exchange(0) / f,
                   t.all_sleep_ns.exchange(0) / 1e6 / f, t.main_contended.exchange(0) / f);
     std::string out = buf;
-    HolderCount top[5]{};
+    HolderCount top[kHolderTop]{};
     uint64_t total = 0;
     size_t n = 0;
     {
         std::lock_guard<std::mutex> g(g_holder_mu);
         for (const auto& e : g_holders) total += e.n;
-        n = top_holders(g_holders, top, 5);
+        n = top_holders(g_holders, top, kHolderTop);
         g_holders = {};
     }
     out += " holders=";
@@ -152,7 +155,53 @@ std::string take_census_line(uint64_t frames, const char* (*name)(void* ctx, uin
         out += buf;
     }
     if (n == 0) out += "-";
+    // fable-L4 census v2: scheduler holds per slot, hold time per (thread, import), gated gx2 imports.
+    static constexpr const char* kSlotName[kSlots] = {"c0", "c1", "c2", "o0"};
+    out += " sched=";
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        std::snprintf(buf, sizeof buf, "%s%s:%.3f/%.1f", s ? "," : "", kSlotName[s],
+                      t.sched_hold_ns[s].exchange(0) / 1e6 / f, t.sched_acq[s].exchange(0) / f);
+        out += buf;
+    }
+    HoldEntry hold[kHolderTop]{};
+    const size_t held = g_hold_table.top(hold, kHolderTop);
+    const uint64_t hold_total = g_hold_table.total_ns();
+    g_hold_table.clear();
+    out += " hold_top=";
+    for (size_t i = 0; i < held; ++i) {
+        const char* sym = hold[i].pc == 0 ? "sched" : (name != nullptr ? name(ctx, hold[i].pc) : nullptr);
+        if (sym != nullptr)
+            std::snprintf(buf, sizeof buf, "%s%08X:%s:%.3f/%.1f", i ? "," : "", hold[i].thread, sym,
+                          hold[i].ns / 1e6 / f, hold[i].n / f);
+        else
+            std::snprintf(buf, sizeof buf, "%s%08X:%08X:%.3f/%.1f", i ? "," : "", hold[i].thread, hold[i].pc,
+                          hold[i].ns / 1e6 / f, hold[i].n / f);
+        out += buf;
+    }
+    if (held == 0) out += "-";
+    std::snprintf(buf, sizeof buf, " hold_ms=%.3f", hold_total / 1e6 / f);
+    out += buf;
+    std::string gx2;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        uint64_t imm[3], rec[3], any = 0;
+        for (uint32_t k = 0; k < 3; ++k) {
+            imm[k] = t.gx2_gated[s][k].exchange(0);
+            rec[k] = t.gx2_gated_rec[s][k].exchange(0);
+            any += imm[k] + rec[k];
+        }
+        if (any == 0) continue;
+        std::snprintf(buf, sizeof buf, "%s%s:own%.1f+%.1f,draw%.1f+%.1f,other%.1f+%.1f", gx2.empty() ? "" : ";",
+                      kSlotName[s], imm[0] / f, rec[0] / f, imm[1] / f, rec[1] / f, imm[2] / f, rec[2] / f);
+        gx2 += buf;
+    }
+    if (!gx2.empty()) out += " gx2gated=" + gx2;
     return out;
+}
+void note_gx2_gated(uint32_t kind_index, bool recording) {
+    auto& t = totals();
+    const uint32_t s = t_slot < kSlots ? t_slot : 3;
+    (recording ? t.gx2_gated_rec : t.gx2_gated)[s][kind_index < 3 ? kind_index : 2].fetch_add(
+        1, std::memory_order_relaxed);
 }
 Totals& totals() {
     static Totals t;
@@ -180,13 +229,25 @@ void note_acquired(uint64_t wait_ns, bool contended) {
     if (census_on()) {
         g_holder_thread.store(t_thread, std::memory_order_relaxed);
         g_holder_pc.store(t_import_pc, std::memory_order_relaxed);
+        // leave() clears t_import_pc before the gate is released: keep what this hold is for.
+        t_acquired_thread = t_thread;
+        t_acquired_pc = t_import_pc;
     }
 }
 void note_released() {
     if (t_acquired_ns == 0) return;
     const uint32_t s = t_slot < kSlots ? t_slot : 3;
-    totals().hold_ns[s].fetch_add(now_ns() - t_acquired_ns, std::memory_order_relaxed);
+    const uint64_t held = now_ns() - t_acquired_ns;
+    totals().hold_ns[s].fetch_add(held, std::memory_order_relaxed);
     t_acquired_ns = 0;
+    if (census_on()) {
+        // Still inside the gate (the callers release after this), so the plain table needs no lock of its own.
+        g_hold_table.add(t_acquired_thread, t_acquired_pc, held);
+        if (t_acquired_pc == 0) {
+            totals().sched_hold_ns[s].fetch_add(held, std::memory_order_relaxed);
+            totals().sched_acq[s].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 }
 void note_leaf() {
     totals().leaf[t_slot < kSlots ? t_slot : 3].fetch_add(1, std::memory_order_relaxed);
@@ -373,6 +434,8 @@ struct Machine::HostThreads final : HleGate {
         } else {
             big.lock();
         }
+        // fable-L4 census v2: gx2 imports under the big gate, split by "this core records a display list".
+        if (kind != gx2gate::kNone && took != 2 && gatecost::census_on()) note_gx2_gated_census(kind);
         if (t_depth < kDepth) t_took[t_depth] = took;
         ++t_depth;
     }
@@ -382,6 +445,12 @@ struct Machine::HostThreads final : HleGate {
         const uint8_t took = t_depth < kDepth ? t_took[t_depth] : 1;
         if (took != 1) gx2_unlock();
         if (took != 2) big.unlock();
+    }
+    void note_gx2_gated_census(uint8_t kind) {
+        bool recording = false;
+        if (Machine::current_ != nullptr && Machine::current_core_ < 3)
+            recording = machine.cafe_runtime_.gx2().state().display_lists[Machine::current_core_].active;
+        gatecost::note_gx2_gated(kind == gx2gate::kOwn ? 0u : kind == gx2gate::kOwnDraw ? 1u : 2u, recording);
     }
     // First guest thread with an own-kind call owns the GX2 fast path; others are logged once and gated.
     bool owner_ok() {
@@ -1033,6 +1102,10 @@ void Machine::host_worker(uint32_t worker) {
                                       hs->handoffs.exchange(0) / f,
                                       static_cast<unsigned long long>(hs->lost.load()));
                         line += buf;
+                        // fable-L4: barging seen by the woken head waiter, and what the wake spin caught.
+                        std::snprintf(buf, sizeof buf, " ho_rewait=%.1f ho_wake_spun=%.1f",
+                                      hs->rewaits.exchange(0) / f, hs->wake_spun.exchange(0) / f);
+                        line += buf;
                     }
                     if (g_gx2_active.load(std::memory_order_relaxed)) {
                         auto& gs = gx2_lock_object().stats();
@@ -1119,9 +1192,10 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             if (want_gx2 || gate_handoff_enabled() || gatecost::census_on()) {
                 const auto c = gatehandoff::config_from_env();
                 std::fprintf(stderr,
-                             "nxgate: handoff=%s spin_us=%u starve_us=%u safety_ms=%u gx2_gate=%s%s census=%s\n",
+                             "nxgate: handoff=%s spin_us=%u starve_us=%u safety_ms=%u wake_spin_us=%u gx2_gate=%s%s "
+                             "census=%s\n",
                              gate_handoff_enabled() ? "on" : "off", c.spin_ns / 1000, c.starve_ns / 1000,
-                             c.safety_ms,
+                             c.safety_ms, c.wake_spin_ns / 1000,
                              !(want_gx2 && cache) ? "off"
                              : g_gx2_draw.load() ? "draw"
                              : gx2gate::word_level() >= 2 ? "own (draw tier refused: no live render thread)"
