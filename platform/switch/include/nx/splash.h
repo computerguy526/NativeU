@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 namespace nwii::nx::splash {
@@ -171,6 +172,18 @@ inline void draw_spinner(uint8_t* rgba, uint32_t w, uint32_t h, uint32_t frame) 
 // dst = splash*alpha + game*(255-alpha); alpha 0..255 (both w x h RGBA8)
 inline void blend(uint8_t* dst, const uint8_t* game, const uint8_t* splash, size_t px, int alpha) {
     for (size_t i = 0; i < px * 4; ++i) dst[i] = uint8_t((splash[i] * alpha + game[i] * (255 - alpha)) / 255);
+}
+
+// Scripted rig runs never see the splash (their frame dumps stay bit-identical): NWIIU_EXIT_SWAP>0, a pad script, or
+// the fake-HID flow. NWIIU_BENCH alone is passive logging (HW play envs keep it) and does NOT block the splash.
+template <class Get>
+inline bool scripted_run(Get get) {
+    const char* e = get("NWIIU_EXIT_SWAP");
+    if (e && std::strtoll(e, nullptr, 10) > 0) return true;
+    const char* p = get("NWIIU_PAD_SCRIPT");
+    if (p && *p) return true;
+    const char* f = get("NWIIU_NX_FAKE_HID");
+    return f && *f;
 }
 
 }  // namespace nwii::nx::splash
