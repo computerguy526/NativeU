@@ -18,12 +18,12 @@ int main() {
     req(l.find(" uni_hash") != std::string::npos && l.find("uni_hash") > l.find("| off:"), "=0 counts as off");
     env["NWIIU_BENCH"] = "BPEA";
     l = nwii::nx::features::line(get);
-    req(l.find("splash(off:bench)") != std::string::npos, "splash under bench shown as forced off");
+    req(l.find(" splash bench=BPEA |") != std::string::npos, "bench alone keeps the splash on (passive logging)");
     req(l.find("bench=BPEA") != std::string::npos, "bench value shown");
-    env.erase("NWIIU_BENCH"); env["NWIIU_EXIT_SWAP"] = "0";
-    req(nwii::nx::features::line(get).find("splash |") != std::string::npos, "EXIT_SWAP=0 does not force splash off");
+    env["NWIIU_EXIT_SWAP"] = "0";
+    req(nwii::nx::features::line(get).find(" splash bench=BPEA |") != std::string::npos, "EXIT_SWAP=0 does not force splash off");
     env["NWIIU_EXIT_SWAP"] = "4600";
-    req(nwii::nx::features::line(get).find("splash(off:bench)") != std::string::npos, "EXIT_SWAP>0 forces splash off");
+    req(nwii::nx::features::line(get).find("splash(off:scripted)") != std::string::npos, "EXIT_SWAP>0 forces splash off");
     if (!fails) std::printf("nx_features_line_test: ok\n");
     return fails ? 1 : 0;
 }

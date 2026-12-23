@@ -4,6 +4,8 @@
 #include <cstring>
 #include <string>
 
+#include "nx/splash.h"
+
 namespace nwii::nx::features {
 
 struct Word { const char* label; const char* env; };
@@ -34,19 +36,17 @@ inline constexpr Word kWords[] = {
 };
 
 // "features: bpe leaf_import ring=1024 ... | off: uni_hash ..." ; a word is on when set and not "0"/"".
-// Splash is forced off by the shim under NWIIU_BENCH / NWIIU_EXIT_SWAP>0: shown as splash(off:bench).
+// Splash is forced off by the shim in scripted runs (splash::scripted_run): shown as splash(off:scripted).
 template <class Get>
 std::string line(Get get) {
     std::string on = "features:", off;
-    const char* bench = get("NWIIU_BENCH");
-    const char* exit_swap = get("NWIIU_EXIT_SWAP");
-    const bool rig = (bench && *bench) || (exit_swap && *exit_swap && std::strcmp(exit_swap, "0") != 0);
+    const bool rig = splash::scripted_run(get);
     for (const Word& w : kWords) {
         const char* v = get(w.env);
         const bool set = v && *v && std::strcmp(v, "0") != 0;
         if (!set) { off += ' '; off += w.label; continue; }
         on += ' '; on += w.label;
-        if (std::strcmp(w.label, "splash") == 0 && rig) { on += "(off:bench)"; continue; }
+        if (std::strcmp(w.label, "splash") == 0 && rig) { on += "(off:scripted)"; continue; }
         if (std::strcmp(v, "1") != 0) { on += '='; on += v; }
     }
     return on + " | off:" + off;

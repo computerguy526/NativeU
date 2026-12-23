@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 
 using namespace nwii::nx::splash;
@@ -27,7 +28,26 @@ static std::vector<uint8_t> gradient() {
     return v;
 }
 
+static void test_scripted_guard() {
+    std::map<std::string, std::string> env;
+    auto get = [&](const char* k) -> const char* { auto it = env.find(k); return it == env.end() ? nullptr : it->second.c_str(); };
+    CHECK(!scripted_run(get));
+    env["NWIIU_BENCH"] = "BPEA";             // HW play env: passive bench logging keeps the splash
+    CHECK(!scripted_run(get));
+    env["NWIIU_EXIT_SWAP"] = "0";
+    CHECK(!scripted_run(get));
+    env["NWIIU_EXIT_SWAP"] = "4600";
+    CHECK(scripted_run(get));
+    env.erase("NWIIU_EXIT_SWAP"); env["NWIIU_PAD_SCRIPT"] = "x.txt";
+    CHECK(scripted_run(get));
+    env.erase("NWIIU_PAD_SCRIPT"); env["NWIIU_NX_FAKE_HID"] = "swap:A:200:60:4";
+    CHECK(scripted_run(get));
+    env["NWIIU_NX_FAKE_HID"] = "";
+    CHECK(!scripted_run(get));
+}
+
 int main() {
+    test_scripted_guard();
     // black detection
     CHECK(is_black(solid(0, 0, 0).data(), kW, kH));
     CHECK(is_black(solid(8, 8, 8).data(), kW, kH));
