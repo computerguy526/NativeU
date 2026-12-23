@@ -25,6 +25,8 @@ struct Totals {
     std::array<std::atomic<uint64_t>, kSlots> leaf{};
     // nxgate: HLE calls that took only the GX2 lock (NWIIU_GX2_GATE=own), per slot.
     std::array<std::atomic<uint64_t>, kSlots> gx2own{};
+    // Never reset (take_line clears gx2own about every 2 s of wall time): tests count GX2-only acquisitions here.
+    std::atomic<uint64_t> gx2own_cum{};
     // nxgate census: sleep turns (10 us sleeps, or condvar blocks with NWIIU_GATE_HANDOFF) and time from the first
     // sleep to the acquisition, main thread and all threads.
     std::atomic<uint64_t> main_sleeps{}, main_sleep_ns{}, all_sleeps{}, all_sleep_ns{}, main_contended{};

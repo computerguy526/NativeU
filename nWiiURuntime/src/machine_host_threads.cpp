@@ -125,6 +125,7 @@ void note_slept(uint64_t sleeps, uint64_t ns) {
 }
 void note_gx2_own() {
     totals().gx2own[t_slot < kSlots ? t_slot : 3].fetch_add(1, std::memory_order_relaxed);
+    totals().gx2own_cum.fetch_add(1, std::memory_order_relaxed);
 }
 std::string take_census_line(uint64_t frames, const char* (*name)(void* ctx, uint32_t pc), void* ctx) {
     auto& t = totals();
