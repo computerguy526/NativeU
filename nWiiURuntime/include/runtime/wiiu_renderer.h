@@ -435,8 +435,9 @@ public:
                         gen_store_ = std::make_unique<wgen::Store>(
                             live_snap_->extra() + desc_bytes, gen_bytes,
                             live_snap_->extra_offset() + desc_bytes);
-                        std::fprintf(stderr, "nxgen: store %zu MiB, snapshot arena %zu MiB, min %u B\n",
-                                     gen_bytes >> 20, arena_mb, gen_cfg_.min_bytes);
+                        gen_store_->set_compare(gen_cfg_.compare_max);  // nxL1 NWIIU_NX_GEN_COMPARE
+                        std::fprintf(stderr, "nxgen: store %zu MiB, snapshot arena %zu MiB, min %u B, compare %u B\n",
+                                     gen_bytes >> 20, arena_mb, gen_cfg_.min_bytes, gen_cfg_.compare_max);
                     }
                     // VERIFY with level 2: a record-time copy of the stage 2c
                     // ranges (vertex buffers up to 8 MB) that every renderer
@@ -13180,8 +13181,9 @@ private:
             else memory.read_bytes(address, {dest, n}, 0);
         };
         bool hit = false, bad = false;
+        uint32_t content_gen = gen;  // nxL1: names the served bytes (older than gen after a compare hit)
         const uint64_t off = gen_store_->get(address, n, gen, ticket, gen_completed_, gen_cfg_.verify,
-                                             copy, &hit, &bad);
+                                             copy, &hit, &bad, &content_gen);
         if (gen_cfg_.verify && (hit || bad)) wgen::KindCounters::inc(gen_guest_.checked[kind]);
         if (bad) {
             wgen::KindCounters::inc(gen_guest_.bad[kind]);
@@ -13200,7 +13202,7 @@ private:
         }
         if (off == wgen::Store::kMiss || !gen_cfg_.fast) return false;
         command.snaps.push_back({address, n, off});
-        if (kind == wgen::kIndex) gen_index_hit_ = {address, n, gen, gen_store_->bytes_at(off)};
+        if (kind == wgen::kIndex) gen_index_hit_ = {address, n, content_gen, gen_store_->bytes_at(off)};
         return true;
     }
     uint64_t state_swap_for_log() const { return dd_swaps_; }
@@ -13263,6 +13265,9 @@ private:
                 st.misses / kF, static_cast<unsigned long long>(st.faults),
                 static_cast<unsigned long long>(st.resets), gen_scan_hits_ / kF, gen_scan_fills_ / kF);
             gen_scan_hits_ = gen_scan_fills_ = 0;
+            if (gen_cfg_.compare_max != 0 && room())  // nxL1
+                n += std::snprintf(text + n, room(), " cmp(same/f,KB/f)=%.1f,%.1f", st.same / kF,
+                                   st.same_bytes / kF / 1024.0);
         }
         std::fprintf(stderr, "%s\n", text);
     }

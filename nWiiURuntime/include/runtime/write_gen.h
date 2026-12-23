@@ -35,6 +35,10 @@
 //   NWIIU_NX_GEN_MB        retained-copy store, MiB (default 16; taken from the
 //                          snapshot arena when NWIIU_RENDER_THREAD_SNAP_MB is unset)
 //   NWIIU_NX_GEN_MIN       smallest range served by the store (default 256 B)
+//   NWIIU_NX_GEN_COMPARE=N nxL1 (default 0 = off): a retained range of at most N bytes whose
+//                          generation moved is compared with the live bytes; equal = the
+//                          block and its index scan are kept (index ranges were never
+//                          reused: every one was bumped each frame).
 //   NWIIU_NX_GEN_WHO=1     nxL1 diag: per kind, which bump source moved the ranges that
 //                          could not be reused ("who(fresh/f by source)" on the nxgen line).
 //   NWIIU_NX_GEN_INVAL     which GX2Invalidate calls bump (nxgen2, see inval_action):
@@ -141,6 +145,7 @@ struct Config {
     uint32_t kinds{};
     uint32_t store_mb{16};
     uint32_t min_bytes{256};
+    uint32_t compare_max{};  // nxL1 NWIIU_NX_GEN_COMPARE (bytes; 0 = off)
     InvalPolicy inval{InvalPolicy::all};
     bool on() const { return fast || verify; }
     bool has(Kind k) const { return on() && (kinds & bit(k)) != 0; }
@@ -189,6 +194,7 @@ inline Config config_from_env() {
                      std::getenv("NWIIU_NX_GEN_KINDS"), std::getenv("NWIIU_NX_GEN_MB"),
                      std::getenv("NWIIU_NX_GEN_MIN"));
     c.inval = parse_inval(std::getenv("NWIIU_NX_GEN_INVAL"));
+    c.compare_max = parse_u32(std::getenv("NWIIU_NX_GEN_COMPARE"), 0, 0, 1u << 20);
     return c;
 }
 
@@ -411,6 +417,7 @@ public:
         uint64_t checked{};    // verify: reuses compared byte for byte
         uint64_t bad{};        // verify: reuses whose bytes differed
         uint64_t resets{};
+        uint64_t same{}, same_bytes{};  // nxL1 compare: generation moved, bytes equal (block kept)
     };
 
     // `storage` = `bytes` of block memory at view offset `base_offset`.
@@ -443,9 +450,10 @@ public:
     // *hit = reused without copying; *bad = verify found different bytes.
     template <class Copy>
     uint64_t get(uint32_t address, uint32_t size, uint32_t gen, uint64_t ticket, uint64_t completed,
-                 bool verify, Copy&& copy, bool* hit, bool* bad) {
+                 bool verify, Copy&& copy, bool* hit, bool* bad, uint32_t* content_gen = nullptr) {
         *hit = false;
         *bad = false;
+        if (content_gen) *content_gen = gen;
         const int cls = size_class(size);
         if (cls < 0 || address == 0) {
             ++stats_.misses;
@@ -481,11 +489,41 @@ public:
             ++stats_.hits;
             stats_.hit_bytes += size;
             *hit = true;
+            if (content_gen) *content_gen = e->content_gen;
             return offset(e->block);
         }
         if (draining_) {
             ++stats_.misses;
             return kMiss;
+        }
+        if (e != nullptr && e->block != kNone && size <= compare_max_) {
+            // nxL1 NWIIU_NX_GEN_COMPARE: the generation moved, which for a small
+            // range is often a neighbour on its 4 KiB page or a rewrite with the
+            // same bytes. The live bytes (read after `gen`) decide: equal = the
+            // retained block is the range at `gen`, kept and relabelled.
+            scratch_.resize(size);
+            try {
+                copy(scratch_.data());
+            } catch (...) {
+                ++stats_.faults;
+                return kMiss;
+            }
+            if (std::memcmp(scratch_.data(), block(e->block), size) == 0) {
+                e->gen = gen;
+                e->last_ticket = ticket;
+                e->frame = frame_;
+                ++stats_.same;
+                stats_.same_bytes += size;
+                *hit = true;
+                if (content_gen) *content_gen = e->content_gen;
+                return offset(e->block);
+            }
+            retire(e->block, e->last_ticket);
+            e->block = kNone;
+            ++stats_.refills;
+            return fill_entry(e, cls, size, gen, ticket, completed, [&](uint8_t* d) {
+                std::memcpy(d, scratch_.data(), size);
+            });
         }
         if (e != nullptr && e->block != kNone) {
             retire(e->block, e->last_ticket);
@@ -537,6 +575,9 @@ public:
     size_t capacity() const { return bytes_; }
     bool draining() const { return draining_; }
     const Stats& stats() const { return stats_; }
+    // nxL1: ranges up to `bytes` are compared with their retained block when
+    // the generation moved (0 = off, the nxgen behaviour).
+    void set_compare(uint32_t bytes) { compare_max_ = bytes; }
     Stats take_stats() {
         const Stats out = stats_;
         stats_ = {};
@@ -551,6 +592,7 @@ private:
         uint64_t last_ticket{};
         uint64_t frame{};
         uint32_t gen{};
+        uint32_t content_gen{};  // generation at the block's fill: names its bytes (nxL1)
         uint8_t cls{};
     };
     struct Retired {
@@ -582,6 +624,7 @@ private:
         e->gen = gen;
         e->last_ticket = ticket;
         e->frame = frame_;
+        e->content_gen = gen;
         ++stats_.fills;
         stats_.fill_bytes += size;
         return offset(b);
@@ -680,6 +723,7 @@ private:
     size_t used_{};
     uint64_t frame_{};
     bool draining_{};
+    uint32_t compare_max_{};  // nxL1
     Stats stats_;
 };
 
