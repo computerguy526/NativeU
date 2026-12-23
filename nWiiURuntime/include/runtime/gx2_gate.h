@@ -111,6 +111,18 @@ extern thread_local uint32_t t_pc;
 // calling thread already holds it.
 void lock_for_copy();
 void unlock_for_copy();
+// nxL3 (draw tier): a handler that entered on the GX2 lock only (owner thread, own/draw kind) and finds out it
+// needs the big gate after all (GX2CallDisplayList of a list that holds gated commands) trades up: GX2 lock
+// released, big gate taken, GX2 lock taken again (lock order big -> GX2). The handler must not have touched GX2
+// state yet and must look its inputs up again afterwards. Returns true when the trade happened; false = the
+// thread already holds the big gate (or no gate is in use).
+bool escalate_to_big();
+// tests only: the trade-up refused (negative control of gx2_gate_draw_test).
+inline std::atomic<bool>& escalation_disabled_for_test() {
+    static std::atomic<bool> v{false};
+    return v;
+}
+
 struct CopyGuard {
     bool taken;
     CopyGuard();

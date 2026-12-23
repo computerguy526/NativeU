@@ -31,6 +31,7 @@ inline constexpr Word kWords[] = {
     {"granule_kb", "NWIIU_NX_WINDOW_GRANULE_KB"},
     {"dl_orphan", "NWIIU_DL_RERECORD_ORPHAN"},  // nxrerec
     {"zfill_skip", "NWIIU_NX_ZFILL_SKIP"},  // nxzfill
+    {"dl_memo", "NWIIU_NX_DL_MEMO"},  // nxL3
     {"splash", "NWIIU_SPLASH"},
     {"target_fps", "NWIIU_NX_TARGET_FPS"},
     {"audio", "NWIIU_NX_AUDIO"},
