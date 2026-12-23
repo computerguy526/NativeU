@@ -5,7 +5,11 @@
 // the way Gx2Runtime::on_guest_copy does (CopyGuard). All three handlers do a NON-atomic read-modify-write of one
 // host counter with a hold window, so a missing lock loses increments. Same counts in modes 1 / 2 / 3, word on and
 // off, handoff on and off; with the word on in parallel mode exactly one thread's calls took the GX2-only path.
-// Run as `gx2_gate_test <mode> [handoff]`.
+// Run as `gx2_gate_test <mode> [handoff|plain] [sleep]`.
+// revB `sleep`: the own setter (GX2 lock only) and the gated draw (big gate + GX2 lock) also call
+// Machine::sleep_host_until (the NWIIU_PACER_UNLOCK_HLE pacer sleep): it used to release the big gate while the GX2
+// lock stayed held (relock = GX2 -> big, the reverse of the lock order; the own setter even unlocked a gate it did
+// not hold). A watchdog fails the run instead of hanging.
 #undef NDEBUG
 #include "runtime/cafe_abi.h"
 #include "runtime/gate_cost.h"
@@ -148,6 +152,7 @@ struct Asm {
 constexpr uint32_t kThreadOfCore[3] = {abi::kDefaultThreadCore0, 0 /* main */, abi::kDefaultThreadCore2};
 
 uint32_t g_mode = 1;
+bool g_sleep = false;
 
 void spin_ns(uint64_t ns) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -192,9 +197,23 @@ Result run_once(bool word_on, uint32_t iters) {
         counter = v + 1;
     };
     auto& ex = machine->executor();
-    ex.register_hle(kOwnA, [&](CPUContext&, GuestMemory&) { rmw(); return HleAction::return_to_lr; });
+    const auto pacer_sleep = [&machine] {
+        if (!g_sleep) return;
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        machine->sleep_host_until(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now + std::chrono::microseconds(30)).count());
+    };
+    ex.register_hle(kOwnA, [&](CPUContext&, GuestMemory&) {
+        rmw();
+        pacer_sleep();
+        return HleAction::return_to_lr;
+    });
     ex.register_hle(kOwnB, [&](CPUContext&, GuestMemory&) { rmw(); return HleAction::return_to_lr; });
-    ex.register_hle(kDraw, [&](CPUContext&, GuestMemory&) { rmw(); return HleAction::return_to_lr; });
+    ex.register_hle(kDraw, [&](CPUContext&, GuestMemory&) {
+        rmw();
+        pacer_sleep();
+        return HleAction::return_to_lr;
+    });
     ex.register_hle(kCopy, [&](CPUContext&, GuestMemory&) {
         const g2::CopyGuard guard;  // as Gx2Runtime::on_guest_copy
         rmw();
@@ -232,6 +251,14 @@ Result run_once(bool word_on, uint32_t iters) {
 int main(int argc, char** argv) {
     g_mode = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 1;
     const bool handoff = argc > 2 && std::strcmp(argv[2], "handoff") == 0;
+    g_sleep = argc > 3 && std::strcmp(argv[3], "sleep") == 0;
+    if (g_sleep) {
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            std::fprintf(stderr, "FAIL: gx2_gate_test sleep: no progress in 60 s (gate / GX2 lock deadlock)\n");
+            std::_Exit(1);
+        }).detach();
+    }
     setenv("NWIIU_GUEST_CORES", std::to_string(g_mode).c_str(), 1);
     unsetenv("NWIIU_HOST_THREADS");
     unsetenv("NWIIU_YIELD_PARK");
@@ -257,6 +284,6 @@ int main(int argc, char** argv) {
         else
             test::require(r.gx2own == 0, tag + ": no GX2-only path (word off or cooperative)");
     }
-    std::printf("gx2_gate_test mode %u%s: ok\n", g_mode, handoff ? " handoff" : "");
+    std::printf("gx2_gate_test mode %u%s%s: ok\n", g_mode, handoff ? " handoff" : "", g_sleep ? " sleep" : "");
     return 0;
 }

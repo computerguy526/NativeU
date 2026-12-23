@@ -1384,6 +1384,10 @@ target_include_directories(gx2_gate_draw_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_gate_draw_test COMMAND gx2_gate_draw_test)
 set_tests_properties(gx2_gate_draw_test PROPERTIES TIMEOUT 180)
 set_tests_properties(gx2_gate_coop_test gx2_gate_2_test gx2_gate_3_test gx2_gate_3_handoff_test PROPERTIES TIMEOUT 120)
+# revB: the pacer sleep (Machine::sleep_host_until) inside GX2 handlers with the GX2 lock held, both gate kinds.
+add_test(NAME gx2_gate_3_sleep_test COMMAND gx2_gate_test 3 plain sleep)
+add_test(NAME gx2_gate_3_handoff_sleep_test COMMAND gx2_gate_test 3 handoff sleep)
+set_tests_properties(gx2_gate_3_sleep_test gx2_gate_3_handoff_sleep_test PROPERTIES TIMEOUT 120)
 add_test(NAME guest_cores_3_handoff_test COMMAND guest_cores_test 3)
 add_test(NAME park_wait_3_handoff_test COMMAND park_wait_test 3)
 set_tests_properties(guest_cores_3_handoff_test park_wait_3_handoff_test PROPERTIES TIMEOUT 120
