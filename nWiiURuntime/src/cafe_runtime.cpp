@@ -1306,6 +1306,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             }
                         }
                         pad_stats::on_vpad(held, held & ~vpad_last_buttons_);  // nxinput
+                        pad_stats::set_swap(input_swap);
                         memory.write32(cpu.gpr[4] + 4,
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,

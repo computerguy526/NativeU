@@ -15,6 +15,7 @@ struct Counters {
     std::atomic<uint64_t> vpad_trigger{0};     // ... whose trigger word (new presses) was non-zero
     std::atomic<uint32_t> vpad_held_or{0};     // OR of every hold word since the last snapshot
     std::atomic<uint64_t> kpad_reads{0};       // KPADRead / KPADReadEx calls (any channel)
+    std::atomic<uint32_t> swap{0};             // swap count at the last VPADRead (fake HID swap clock)
 };
 
 inline Counters& counters() {
@@ -36,6 +37,8 @@ inline std::atomic<FileEventHook>& file_event_hook() {
     static std::atomic<FileEventHook> hook{nullptr};
     return hook;
 }
+
+inline void set_swap(uint32_t swap) { counters().swap.store(swap, std::memory_order_relaxed); }
 
 inline void on_kpad() { counters().kpad_reads.fetch_add(1, std::memory_order_relaxed); }
 

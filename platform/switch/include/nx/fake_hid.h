@@ -11,6 +11,7 @@
 // Route segments (FakeHidRoute): ';' starts a new segment "@<file substring>|<presses>". The first segment runs from
 // the first poll; segment k takes over (its clock restarts) the first time the game opens a file whose path contains
 // its substring, after segment k-1 started (segments never skip). Same idea as the pad script's @file: markers, but below SDL.
+// Prefix "swap:" = all times are in game swaps (frames) instead of ms, like the pad script (frame-exact routes).
 //   A:0:1200:120;@WORLDMAP_000|A:3000:1500:150,UP:15000:0:700,RIGHT:17000:0:300,DOWN:18000:0:200,A:19000:1500:150
 #pragma once
 
@@ -106,11 +107,17 @@ struct FakeHidRoute {
     int segs{0}, active{0}, presses{0}, rejected{0};
     uint64_t t0{0};
     bool started{false};
+    bool swap_clock{false};  // "swap:" prefix: the clock is the game's swap count, not ms
 
     int parse(const char* v) {
         segs = active = presses = rejected = 0;
         started = false;
+        swap_clock = false;
         if (v == nullptr) return 0;
+        if (std::strncmp(v, "swap:", 5) == 0) {
+            swap_clock = true;
+            v += 5;
+        }
         while (*v != '\0' && segs < kMaxSeg) {
             const char* end = std::strchr(v, ';');
             if (end == nullptr) end = v + std::strlen(v);

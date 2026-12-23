@@ -81,6 +81,9 @@ void fake_hid_case() {
     test::require(r.on_file("vol/content/data/drawenv/map008_sample_000.txt", 12000) && r.active == 2, "level marker");
     test::require(r.buttons_at(12500) == nx::hid_bit::Right, "segment 2");
     test::require(r.parse("A:0:10:5;nomarker|B:0:10:5") == 1 && r.rejected == 1, "segment without @ rejected");
+    test::require(r.parse("swap:A:200:60:4") == 1 && r.swap_clock && r.buttons_at(0) == 0 && r.buttons_at(203) == nx::hid_bit::A &&
+                      r.buttons_at(204) == 0, "swap clock prefix");
+    test::require(r.parse("A:0:60:4") == 1 && !r.swap_clock, "ms clock by default");
     std::puts("fake hid case ok");
 }
 
