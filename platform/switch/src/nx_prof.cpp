@@ -22,7 +22,7 @@ struct Profiler {
     prof::PcHist guest{16384}, render{16384}, guest_lr{16384}, render_lr{16384};
     size_t rows{1000};
     bool lr{false};
-    bool render_lr{false};  // nxrcpu NWIIU_NX_PROF_LR=2
+    bool lr_render{false};  // nxrcpu NWIIU_NX_PROF_LR=2
     uint64_t guest_ticks{}, render_ticks{};
     uint64_t last_dump_tick{};
     uint64_t pause_failures{};
@@ -86,7 +86,7 @@ void write_window(Profiler& p, uint64_t swap) {
         prof::write_rows(f, "guest", p.guest, base, p.rows);
         prof::write_rows(f, "render", p.render, base, p.rows / 4);
         if (p.lr) prof::write_rows(f, "guest_lr", p.guest_lr, base, p.rows / 2);
-        if (p.render_lr) prof::write_rows(f, "render_lr", p.render_lr, base, p.rows / 4);
+        if (p.lr_render) prof::write_rows(f, "render_lr", p.render_lr, base, p.rows / 4);
         std::fclose(f);
     }
     log("nxbest3: prof window swap=%llu guest_samples=%llu render_samples=%llu failures=%llu (sdmc:/nxport/prof.tsv)",
@@ -109,7 +109,7 @@ void prof_main(void* arg) {
     const uint64_t step = armGetSystemTickFreq() * p.period_ns / 1'000'000'000ull;
     while (!p.stop.load(std::memory_order_relaxed)) {
         sample(guest_thread_handle(), p.guest, p.pause_failures, p.lr ? &p.guest_lr : nullptr);
-        sample(render_thread_handle(), p.render, p.pause_failures, p.render_lr ? &p.render_lr : nullptr);
+        sample(render_thread_handle(), p.render, p.pause_failures, p.lr_render ? &p.render_lr : nullptr);
         if (const uint64_t s = p.dump_swap.exchange(0)) write_window(p, s);
         next += step;  // absolute deadlines: a late sample does not shift the grid
         const uint64_t now = armGetSystemTick();
@@ -127,7 +127,7 @@ void prof_start() {
     p->every = prof::every_swaps(std::getenv("NWIIU_NX_PROF_EVERY"));
     p->rows = prof::guest_rows(std::getenv("NWIIU_NX_PROF_ROWS"));
     p->lr = prof::lr_enabled(std::getenv("NWIIU_NX_PROF_LR"));
-    p->render_lr = prof::render_lr_enabled(std::getenv("NWIIU_NX_PROF_LR"));
+    p->lr_render = prof::render_lr_enabled(std::getenv("NWIIU_NX_PROF_LR"));
     std::remove("sdmc:/nxport/prof.tsv");
     const Result rc = threadCreate(&p->thread, prof_main, p, nullptr, 0x10000, threadplan::kProfiler, 2);
     if (R_SUCCEEDED(rc) && R_SUCCEEDED(threadStart(&p->thread))) {
@@ -135,7 +135,7 @@ void prof_start() {
         g_prof = p;
         log("nxbest3: profiler on: %u Hz, window every %u swaps, prio 0x%X core 2, base=%p rows=%u lr=%d render_lr=%d",
             1'000'000'000u / p->period_ns, p->every, threadplan::kProfiler, reinterpret_cast<void*>(g_base),
-            static_cast<unsigned>(p->rows), p->lr ? 1 : 0, p->render_lr ? 1 : 0);
+            static_cast<unsigned>(p->rows), p->lr ? 1 : 0, p->lr_render ? 1 : 0);
     } else {
         log("nxbest3: profiler thread failed rc=0x%x", rc);
         delete p;
