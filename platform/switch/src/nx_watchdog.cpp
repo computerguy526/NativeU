@@ -135,8 +135,15 @@ void update_overlay(const watchdog::Detector& d, uint64_t t, uint64_t presents) 
 #ifndef NWIIU_NX_BUILD_TAG
 #define NWIIU_NX_BUILD_TAG ""
 #endif
+        // best7x: "<build tag> <entry>" (NWIIU_NX_ENTRY from the hbmenu entry's env overlay, e.g. "sync")
+        static char tag[48] = {};
+        if (tag[0] == '\0') {
+            const char* e = std::getenv("NWIIU_NX_ENTRY");
+            std::snprintf(tag, sizeof tag, "%s%s%s", NWIIU_NX_BUILD_TAG, (e && *e) ? " " : "", (e && *e) ? e : "");
+            if (tag[0] == '\0') std::snprintf(tag, sizeof tag, "?");
+        }
         char tl[overlay::kCols + 8];
-        overlay::tagged(tl, sizeof tl, NWIIU_NX_BUILD_TAG, line);
+        overlay::tagged(tl, sizeof tl, tag, line);
         overlay::store().set(0, tl);
     }
     std::snprintf(line, sizeof line, "present=%llu fps=%.1f last=%.1fs ago | loop=%s %.1fs | guest %.1f Minstr/s",
