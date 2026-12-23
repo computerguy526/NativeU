@@ -85,6 +85,18 @@ file(SHA256 ${NU}/nWiiURuntime/src/latte_shader.cpp NX_LATTE_CPP_SHA)
 file(SHA256 ${NU}/nWiiURuntime/include/runtime/latte_shader.h NX_LATTE_H_SHA)
 string(SUBSTRING "${NX_LATTE_CPP_SHA}" 0 16 NX_LATTE_CPP_SHA)
 string(SUBSTRING "${NX_LATTE_H_SHA}" 0 16 NX_LATTE_H_SHA)
+# nxbootmc: -DNWIIU_NX_TRANSLATOR_STAMP=<cpp16>-<h16> keeps a harvested cache's stamp when a latte_shader edit leaves
+# every translation output unchanged (e.g. the lazy stream-out SPIR-V pick: new entry point only). A wrong override
+# serves stale SPIR-V: only with a byte-equal translation proof.
+set(NWIIU_NX_TRANSLATOR_STAMP "" CACHE STRING "override the translator stamp (empty = hash of latte_shader.*)")
+if(NWIIU_NX_TRANSLATOR_STAMP)
+    string(REGEX MATCH "^[0-9a-f]+-[0-9a-f]+$" NX_STAMP_OK "${NWIIU_NX_TRANSLATOR_STAMP}")
+    if(NOT NX_STAMP_OK)
+        message(FATAL_ERROR "NWIIU_NX_TRANSLATOR_STAMP must look like <hex>-<hex>")
+    endif()
+    string(REGEX REPLACE "-.*" "" NX_LATTE_CPP_SHA "${NWIIU_NX_TRANSLATOR_STAMP}")
+    string(REGEX REPLACE ".*-" "" NX_LATTE_H_SHA "${NWIIU_NX_TRANSLATOR_STAMP}")
+endif()
 set_source_files_properties(${R}/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}\"")
 # nxm2b: logged at start-up (nx_main) so a stale b1 source sync (m2f1: an old latte_shader.cpp gave another stamp,

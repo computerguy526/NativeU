@@ -317,9 +317,10 @@ void run_title(void*) {
             // the render ring and Machine::run starts the guest on its own (guest-role) thread; otherwise this
             // thread runs the guest itself.
             const char* rt = std::getenv("NWIIU_RENDER_THREAD");
-            const char* ht = std::getenv("NWIIU_HOST_THREADS");
+            // multicore: NWIIU_GUEST_CORES=2|3 keeps the render thread (guest_cores.h); the guest then runs on
+            // one host worker per Cafe core (pinned core n -> core n by the guest-core hook).
             const bool live = rt != nullptr && (std::strcmp(rt, "1") == 0 || std::strcmp(rt, "on") == 0) &&
-                              (ht == nullptr || std::atoi(ht) == 0);
+                              runtime::guestcores::render_thread_allowed();
             runtime::threadrole::apply(live ? runtime::threadrole::Role::render : runtime::threadrole::Role::guest);
             nx::log("nxspeed: render thread %s", live ? "on (this thread renders, guest on its own thread)" : "off");
         }

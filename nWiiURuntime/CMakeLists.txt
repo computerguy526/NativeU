@@ -565,6 +565,16 @@ add_test(NAME cafe_core_launch_test COMMAND cafe_core_launch_test)
 set_tests_properties(cafe_core_launch_test PROPERTIES TIMEOUT 10
     ENVIRONMENT "NWIIU_HOST_THREADS=3")
 
+# multicore: NWIIU_GUEST_CORES parsing + core map, lwarx/stwcx. host-thread stress, and mutex / message queue /
+# event programs on three Cafe cores, cooperative (1) and parallel (2, 3): same counts in every mode.
+add_executable(guest_cores_test tests/guest_cores_test.cpp)
+target_link_libraries(guest_cores_test PRIVATE nwiiu_runtime)
+target_include_directories(guest_cores_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME guest_cores_coop_test COMMAND guest_cores_test 1)
+add_test(NAME guest_cores_2_test COMMAND guest_cores_test 2)
+add_test(NAME guest_cores_3_test COMMAND guest_cores_test 3)
+set_tests_properties(guest_cores_coop_test guest_cores_2_test guest_cores_3_test PROPERTIES TIMEOUT 60)
+
 # nustate: save states (archive, file format, memory, FS re-open, park/resume).
 add_executable(savestate_test tests/savestate_test.cpp)
 target_link_libraries(savestate_test PRIVATE nwiiu_runtime)

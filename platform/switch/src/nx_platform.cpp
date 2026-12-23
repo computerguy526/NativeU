@@ -13,6 +13,8 @@
 #include "nx/usb_log.h"
 #include "nx/thread_plan.h"
 #include "runtime/thread_role.h"
+#include "runtime/guest_cores.h"
+#include "runtime/guest_cores_policy.h"
 
 #include <switch.h>
 #include <malloc.h>
@@ -685,6 +687,35 @@ void promote_guest_after_first_swap() {
 
 Handle guest_thread_handle() { return g_guest_handle.load(); }
 Handle render_thread_handle() { return g_render_handle.load(); }
+// multicore: NWIIU_GUEST_CORES=2|3 runs one host worker per Cafe core; pin it (guest_cores.h host_core_for). The
+// worker keeps the default libnx priority (0x3B, the only time-sliced level).
+namespace {
+void guest_core_hook(uint32_t cafe_core) {
+    using nwii::runtime::threadrole::Role;
+    const int core = nwii::runtime::guestcores::host_core_for(
+        cafe_core, std::getenv("NWIIU_NX_CAFE_CORES"), g_cores.core[static_cast<size_t>(Role::guest)],
+        g_cores.core[static_cast<size_t>(Role::worker)], 2);
+    if (core < 0) {
+        log("multicore: NWIIU_NX_CAFE_CORES malformed: Cafe core %u worker not pinned", cafe_core);
+        return;
+    }
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    // nxbootmc: the worker of Cafe core 1 runs the guest main thread: guest role priority (thread_plan.h) and the
+    // guest handle (promote_guest_after_first_swap); the other workers get the worker role priority.
+    const threadplan::Kind kind = cafe_core == 1 ? threadplan::Kind::guest : threadplan::Kind::worker;
+    const int want = threadplan::role_priority(kind, g_prio_on);
+    if (want >= 0) svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(want));
+    if (cafe_core == 1) g_guest_handle.store(threadGetCurHandle());
+    s32 prio = -1;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    u64 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    mutexLock(&g_table_mu);
+    g_table.put({tid, kind, core, 1u << core, prio, rc});
+    mutexUnlock(&g_table_mu);
+    log("multicore: Cafe core %u worker -> core %d prio 0x%x rc=0x%x", cafe_core, core, prio, rc);
+}
+}  // namespace
 
 bool install_thread_roles() {
     const char* v = std::getenv("NWIIU_NX_CORES");
@@ -694,6 +725,20 @@ bool install_thread_roles() {
     }
     g_prio_on = threadplan::priorities_on(std::getenv("NWIIU_NX_PRIO"));
     nwii::runtime::threadrole::set_hook(&role_hook);
+    nwii::runtime::guestcores::set_core_hook(&guest_core_hook);
+    // nxbootmc NWIIU_NX_WORKER_CORE=<thread>:<host core>: that guest thread on its own host core (guest_cores_policy.h).
+    if (const char* wc = std::getenv("NWIIU_NX_WORKER_CORE"); wc != nullptr && wc[0] != '\0') {
+        const auto w = nwii::runtime::guestcores::worker_core_words(wc, g_cores.core[0], 2);
+        if (!w.ok) {
+            log("nxbootmc: NWIIU_NX_WORKER_CORE=%s malformed (or = guest core %d): ignored", wc, g_cores.core[0]);
+        } else {
+            setenv("NWIIU_GUEST_CORES", "2", 0);
+            setenv("NWIIU_THREAD_CORE", w.thread_core.c_str(), 0);
+            setenv("NWIIU_NX_CAFE_CORES", w.cafe_cores.c_str(), 0);
+            log("nxbootmc: worker core %s -> GUEST_CORES=%s THREAD_CORE=%s NX_CAFE_CORES=%s", wc,
+                std::getenv("NWIIU_GUEST_CORES"), std::getenv("NWIIU_THREAD_CORE"), std::getenv("NWIIU_NX_CAFE_CORES"));
+        }
+    }
     log("nxspeed: thread roles guest=%d render=%d worker=%d", g_cores.core[0], g_cores.core[1], g_cores.core[2]);
     return true;
 }

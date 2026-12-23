@@ -236,6 +236,9 @@ private:
 
     // Host-thread mode (machine_host_threads.cpp).
     struct HostThreads;
+    // multicore: true when no host worker can be inside a slice (not started, or all parked at the run
+    // boundary): the save-state safe point of the parallel scheduler.
+    bool host_threads_parked() const;
     struct HostThreadsDeleter {
         void operator()(HostThreads* host) const;
     };
