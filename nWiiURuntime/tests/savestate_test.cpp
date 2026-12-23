@@ -675,6 +675,14 @@ void test_v2_header_migration() {
                   "v2 state in a build whose layout moved: refused, names the schema and the writer");
     test::require(savestate::refusal(v2, {"uuid-new-build", "ffffffffffffffff", mine}).has_value(),
                   "v2 state for another guest layout: still refused");
+    // v1 (no layout key): same wire layout, so a build with the pinned schema loads it; unpinned: old rule.
+    savestate::Header v1 = v2;
+    v1.version = 1;
+    v1.layout.clear();
+    test::require(!savestate::refusal(v1, {"uuid-new-build", v2.layout, mine}),
+                  "v1 state from another build loads while the schema is pinned");
+    test::require(savestate::refusal(v1, {"uuid-new-build", v2.layout, "0123456789abcdef"}).has_value(),
+                  "v1 state in a build whose layout moved: refused");
     // v3 round trip + rules.
     savestate::Header h = v2;
     h.version = savestate::kFormatVersion;
