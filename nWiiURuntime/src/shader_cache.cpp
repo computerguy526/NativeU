@@ -1,4 +1,5 @@
 #include "runtime/thread_role.h"
+#include "runtime/fs_replace.h"
 #include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
 #include "runtime/zcache.h"
@@ -145,7 +146,7 @@ bool write_file_atomic(const std::filesystem::path& p,
         }
     }
     if (ok) {
-        std::filesystem::rename(tmp, p, ec);
+        ::nwii::runtime::fsx::replace(tmp, p, ec);
         ok = !ec;
     }
     if (!ok) {
@@ -1009,7 +1010,7 @@ size_t PageInJournal::prune(const std::vector<std::string>& gone) {
         const bool ok = std::fflush(f) == 0;
         std::fclose(f);
         std::error_code ec;
-        if (ok) std::filesystem::rename(tmp, file_, ec);
+        if (ok) ::nwii::runtime::fsx::replace(tmp, file_, ec);
         if (!ok || ec) std::filesystem::remove(tmp, ec);
     }
     cut_line_ = false;

@@ -1,6 +1,7 @@
 // nustate (2026-12-21): NativeU save states, see include/runtime/savestate.h.
 
 #include "runtime/savestate.h"
+#include "runtime/fs_replace.h"
 
 #include "runtime/machine.h"
 #include "runtime/state_archive.h"
@@ -602,7 +603,7 @@ std::filesystem::path save_file(Machine& machine, const std::filesystem::path& d
                           static_cast<std::streamsize>(bytes.size()));
                 if (!out) throw state::StateError("cannot write " + tmp.string());
             }
-            std::filesystem::rename(tmp, path);
+            ::nwii::runtime::fsx::replace(tmp, path);
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t0).count();
             char line[512];
