@@ -87,6 +87,14 @@ struct ZringStats {
     std::atomic<uint64_t> acquires{0}, zeroed{0}, hole_skipped{0}, pad_skipped{0}, hole_written{0}, fresh_chunks{0};
 };
 ZringStats g_zring;
+// nxL1A (default off): NWIIU_NX_UNIFORM_SPARSE_NOHASH=1 = a sparse push is never hashed (no UNIFORM_SKIP test for it,
+// the binding's hash is forgotten so a later plain push cannot match it). Only pays when sparse skips are rare; the
+// 'nxL1A: uni' line (every 1024 acquires) gives plain / sparse pushes and their skips either way.
+const bool g_sparse_nohash = nx_env_on("NWIIU_NX_UNIFORM_SPARSE_NOHASH");
+struct UniPushStats {
+    std::atomic<uint64_t> plain{0}, plain_skip{0}, sparse{0}, sparse_skip{0}, sparse_unhashed{0};
+};
+UniPushStats g_unipush;
 
 void set_error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void set_error(const char* fmt, ...) {
@@ -548,8 +556,10 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
         auto& c = nwii::nx::dkcount::counters();
         c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
         c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
+        g_unipush.plain_skip.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    g_unipush.plain.fetch_add(1, std::memory_order_relaxed);
     DkGpuAddr gpu{};
     uint8_t* cpu = uniform_alloc(cb, size, gpu);
     if (cpu == nullptr) return false;
@@ -583,13 +593,18 @@ bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t sl
     if (g_uniform_trim)
         c.uniform_trim_saved.fetch_add(align_up32(head_bytes + hole_bytes + tail_bytes, DK_UNIFORM_BUF_ALIGNMENT) - size,
                                        std::memory_order_relaxed);
-    const uint64_t h = nwii::nx::uhash::sparse_hash(head, head_bytes, l.length > head_bytes ? hole_bytes : 0,
-                                                    tail, l.tail_len);
-    if (g_uniform_skip && cb->ubo[stage][slot].set && cb->uni_hash.same(uint32_t(stage), slot, h, l.length)) {
+    const uint64_t h = g_sparse_nohash ? 0
+                                       : nwii::nx::uhash::sparse_hash(head, head_bytes,
+                                                                      l.length > head_bytes ? hole_bytes : 0, tail,
+                                                                      l.tail_len);
+    if (!g_sparse_nohash && g_uniform_skip && cb->ubo[stage][slot].set &&
+        cb->uni_hash.same(uint32_t(stage), slot, h, l.length)) {
         c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
         c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
+        g_unipush.sparse_skip.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    g_unipush.sparse.fetch_add(1, std::memory_order_relaxed);
     DkGpuAddr gpu{};
     uint8_t* cpu = uniform_alloc(cb, size, gpu);
     if (cpu == nullptr) return false;
@@ -607,7 +622,12 @@ bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t sl
         g_zring.hole_written.fetch_add(l.zero_to - l.zero_from, std::memory_order_relaxed);
     }
     cb->uni_shadow.forget(uint32_t(stage), slot);
-    cb->uni_hash.record(uint32_t(stage), slot, h, l.length);
+    if (g_sparse_nohash) {  // nxL1A: no hash = nothing a later push may match
+        cb->uni_hash.forget(uint32_t(stage), slot);
+        g_unipush.sparse_unhashed.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        cb->uni_hash.record(uint32_t(stage), slot, h, l.length);
+    }
     uniform_bind(cb, stage, slot, gpu, size);
     return true;
 }
@@ -1407,6 +1427,14 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
                       (unsigned long long)(g_zring.pad_skipped.load() >> 10),
                       (unsigned long long)(g_zring.hole_written.load() >> 10),
                       (unsigned long long)g_zring.fresh_chunks.load());
+    if (const uint64_t n = g_zring.acquires.load(std::memory_order_relaxed); n % 1024 == 0)
+        nwii::nx::log("nxL1A: uni acquires=%llu plain=%llu plain_skip=%llu sparse=%llu sparse_skip=%llu "
+                      "sparse_unhashed=%llu nohash=%d zring=%d",
+                      (unsigned long long)n, (unsigned long long)g_unipush.plain.load(),
+                      (unsigned long long)g_unipush.plain_skip.load(), (unsigned long long)g_unipush.sparse.load(),
+                      (unsigned long long)g_unipush.sparse_skip.load(),
+                      (unsigned long long)g_unipush.sparse_unhashed.load(), g_sparse_nohash ? 1 : 0,
+                      g_zero_ring ? 1 : 0);
     cb->pipeline = nullptr;
     cb->in_pass = false;
     cb->in_compute = false;

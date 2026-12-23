@@ -7,6 +7,7 @@
 #include "runtime/frame_cost.h"
 #include "runtime/cp_prof.h"
 #include "runtime/uniform_direct.h"
+#include "runtime/uniform_pool.h"
 #include "runtime/gpu_time.h"
 #include "runtime/gx2_visibility.h"
 #include "runtime/compile_progress.h"
@@ -91,12 +92,27 @@ public:
         return v;
     }
     // nucp S1 NWIIU_UNIFORM_DIRECT counters (render thread).
-    struct UniformDirectStats { uint64_t dedup{}, skipped{}; };
+    struct UniformDirectStats {
+        uint64_t dedup{}, skipped{};
+        unipool::Stats pool{};  // nxL1A NWIIU_NX_UNIFORM_INPLACE
+        size_t pool_kb{};
+    };
     UniformDirectStats uniform_direct_stats() {
         UniformDirectStats s{uni_dedupe_vs_.hits + uni_dedupe_fs_.hits, uni_push_.skipped};
         uni_dedupe_vs_.hits = uni_dedupe_fs_.hits = 0;
         uni_push_.skipped = 0;
+        if (uni_pool_) {
+            s.pool = std::exchange(uni_pool_->stats(), unipool::Stats{});
+            s.pool_kb = uni_pool_->bytes() >> 10;
+        }
         return s;
+    }
+    // nxL1A NWIIU_NX_UNIFORM_INPLACE=1 (stream path + UNIFORM_DIRECT): the
+    // renderer builds stage images in pooled buffers the batch keeps as they
+    // are (no staging copy). nullptr = build into your own scratch.
+    bool uniform_inplace() const { return uni_pool_ != nullptr; }
+    unipool::Buf* uniform_scratch(int stage) {
+        return uni_pool_ ? uni_pool_->scratch(stage) : nullptr;
     }
     void stage_settings(bool reuse, bool trace, uint32_t swap,
                         bool resident = false) {
@@ -1251,6 +1267,7 @@ private:
         tex_pool_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        if (uni_pool_) uni_pool_->recycle();  // nxL1A: the batch's pooled images are dead
         uni_dedupe_vs_.reset();
         uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
@@ -1358,9 +1375,9 @@ public:
                 reinterpret_cast<const uint8_t*>(indices.data()),
                 indices.size_bytes()});
         }
-        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_);
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_, 0),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
@@ -1736,6 +1753,7 @@ public:
         resident_uploads_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        if (uni_pool_) uni_pool_->recycle();  // nxL1A: the batch's pooled images are dead
         uni_dedupe_vs_.reset();
         uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
@@ -2612,6 +2630,7 @@ private:
         uint32_t bytes{};  // full image bytes
         uint32_t hole_at{};     // nxrender R2b: words stored before the hole
         uint32_t hole_words{};  // 0 = stored whole
+        uint32_t owner{unipool::kNone};  // nxL1A: pooled image (stored whole, hole included)
     };
 
     using Clock = std::chrono::steady_clock;
@@ -2894,17 +2913,14 @@ private:
 
     // nucp S1 NWIIU_UNIFORM_DIRECT: a stage image byte-equal to the one staged
     // just before for that stage reuses its slot (the push is then skipped).
+    // nxL1A: `stage` (0 vertex, 1 fragment) names the pooled scratch an
+    // image built in place would be in (-1 = never pooled). Pool off = the
+    // nucp S1 / nxrender R2b staging as before (unipool::stage_image).
     uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d,
-                                  unidirect::Hole hole = {}) {
-        if (uni_sparse_ != unidirect::Sparse::Off && hole.words != 0 &&
-            size_t{hole.at} + hole.words <= words.size()) {
-            // a compact slot is never a dedupe candidate (pick compares full images)
-            d.reset();
-            return stage_uniform_sparse(words, hole);
-        }
-        if (!uniform_direct_) return stage_uniform(words);
-        return d.pick(words, uniform_words_, uniforms_,
-                      [this](std::span<const uint32_t> w) { return stage_uniform(w); });
+                                  unidirect::Hole hole = {}, int stage = -1) {
+        return unipool::stage_image(uni_pool_.get(), stage, words, hole,
+                                    uni_sparse_ != unidirect::Sparse::Off, uniform_direct_, d,
+                                    uniforms_, uniform_words_, uni_sparse_saved_);
     }
     uint32_t stage_uniform(std::span<const uint32_t> words) {
         const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
@@ -2913,18 +2929,11 @@ private:
                              static_cast<uint32_t>(words.size_bytes())});
         return static_cast<uint32_t>(uniforms_.size() - 1);
     }
-    // nxrender R2b: the image without its zero hole (head + tail stored).
-    uint32_t stage_uniform_sparse(std::span<const uint32_t> words, unidirect::Hole hole) {
-        const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
-        unidirect::append_compact(uniform_words_, words, hole);
-        uniforms_.push_back({first, static_cast<uint32_t>(words.size_bytes()), hole.at, hole.words});
-        uni_sparse_saved_ += uint64_t{hole.words} * 4;
-        return static_cast<uint32_t>(uniforms_.size() - 1);
-    }
     // stage 0 = vertex, 1 = fragment. A compact slot goes to the Switch shim
     // as head + hole + tail; anywhere else it is expanded first.
     void push_uniform(SDL_GPUCommandBuffer* command, int stage, uint32_t slot) {
         const auto& u = uniforms_[slot];
+        const bool whole = u.owner != unipool::kNone;  // nxL1A: pooled, stored with its hole
         if (u.hole_words == 0) {
             if (stage == 0)
                 SDL_PushGPUVertexUniformData(command, 0, uni_bytes(slot), uni_size(slot));
@@ -2932,14 +2941,21 @@ private:
                 SDL_PushGPUFragmentUniformData(command, 0, uni_bytes(slot), uni_size(slot));
             return;
         }
-        const uint32_t* base = uniform_words_.data() + u.first;
+        const uint32_t* base = static_cast<const uint32_t*>(uni_bytes(slot));
         const uint32_t tail_words = u.bytes / 4 - u.hole_at - u.hole_words;
 #if defined(__SWITCH__)
         if (nx_gpu_push_uniform_sparse(command, stage, 0, base, u.hole_at * 4, u.hole_words * 4,
-                                       base + u.hole_at, tail_words * 4,
+                                       unipool::tail_of(base, u.hole_at, u.hole_words, whole), tail_words * 4,
                                        uni_sparse_ == unidirect::Sparse::Zero))
             return;
 #endif
+        if (whole) {  // the pooled image is complete (zero hole): push it as it is
+            if (stage == 0)
+                SDL_PushGPUVertexUniformData(command, 0, base, u.bytes);
+            else
+                SDL_PushGPUFragmentUniformData(command, 0, base, u.bytes);
+            return;
+        }
         unidirect::expand_compact(uni_expand_, {base, size_t{u.hole_at} + tail_words},
                                   {u.hole_at, u.hole_words});
         if (stage == 0)
@@ -2950,7 +2966,7 @@ private:
                                            static_cast<uint32_t>(uni_expand_.size() * 4));
     }
     const void* uni_bytes(uint32_t slot) const {
-        return uniform_words_.data() + uniforms_[slot].first;
+        return unipool::slot_data(uni_pool_.get(), uniforms_, uniform_words_, slot);
     }
     uint32_t uni_size(uint32_t slot) const { return uniforms_[slot].bytes; }
 
@@ -3123,6 +3139,12 @@ private:
 #endif
     unidirect::Hole pending_hole_vs_{}, pending_hole_fs_{};
     uint64_t uni_sparse_saved_{};
+    // nxL1A NWIIU_NX_UNIFORM_INPLACE=1: only with UNIFORM_DIRECT on the stream batch path
+    // (the legacy prepared batch hands its words to another thread).
+    std::unique_ptr<unipool::Pool> uni_pool_{
+        unipool::env_on() && uniform_direct_ && gpu_batch_mode() == 2
+            ? std::make_unique<unipool::Pool>(unipool::env_budget_bytes())
+            : nullptr};
     std::vector<uint32_t> uni_expand_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
