@@ -60,6 +60,10 @@ public:
                 }
             }
             if (n > 0) {
+                // nxaudio3: real data after a gap starts a new history. Keeping the pre-gap tail spliced the stale
+                // audio onto the new data inside the loop source, so the next concealment clicked at the splice
+                // (full-scale steps in the adaptive-pacing simulation, nx_audio_adapt_test).
+                if (conc_active_) hist_n_ = 0;
                 conc_active_ = false;
                 hist_push(out, n);  // note: the first kXfade frames are blended, harmless for a loop source
             }
@@ -121,13 +125,17 @@ private:
     // last real sample; after kMaxConceal it fades to silence over kFadeOut.
     void conc_sample(uint32_t pos, int16_t* c) const {
         const uint32_t h = hist_n_;
-        const uint32_t period = h > kXfade + 1 ? (h - kXfade < kPeriod ? h - kXfade : kPeriod) : 0;
+        // nxaudio3: a short history (real data just resumed after a gap) shrinks the seam crossfade with the loop
+        // (xf <= period). With the fixed 240-frame crossfade a loop shorter than 240 frames never finished its
+        // blend and jumped at every wrap (full-scale clicks at a 30 % producer rate, nx_audio_adapt_test).
+        const uint32_t xf = h / 2 < kXfade ? h / 2 : kXfade;
+        const uint32_t period = xf >= 2 ? (h - xf < kPeriod ? h - xf : kPeriod) : 0;
         if (period == 0) { c[0] = conc_last_[0]; c[1] = conc_last_[1]; return; }
-        const uint32_t s = h - period - kXfade;  // start of the loop segment (h >= period + kXfade by construction)
+        const uint32_t s = h - period - xf;  // start of the loop segment (h >= period + xf by construction)
         const uint32_t idx = pos % period;
         float l, r;
-        if (idx < kXfade) {
-            const float t = static_cast<float>(idx + 1) / static_cast<float>(kXfade + 1);
+        if (idx < xf) {
+            const float t = static_cast<float>(idx + 1) / static_cast<float>(xf + 1);
             l = hist_[(s + idx) * 2] * t + hist_[(s + period + idx) * 2] * (1.0f - t);
             r = hist_[(s + idx) * 2 + 1] * t + hist_[(s + period + idx) * 2 + 1] * (1.0f - t);
         } else {

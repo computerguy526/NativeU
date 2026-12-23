@@ -2480,6 +2480,10 @@ void CafeRuntime::service_audio_frames(uint32_t frames) {
     queue_audio_samples(frames * kAxSamples);
 }
 
+uint32_t CafeRuntime::audio_frames_pending() const {
+    return machine_ != nullptr ? machine_->pending_audio_frames() : 0;
+}
+
 void CafeRuntime::service_audio_clock(uint64_t monotonic_ns) {
     if (machine_ == nullptr) return;
     if (audio_host_ns_ == 0) {

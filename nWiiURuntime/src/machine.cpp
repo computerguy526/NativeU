@@ -869,6 +869,14 @@ void Machine::queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
     callback.r6_argument = r6;
 }
 
+uint32_t Machine::pending_audio_frames() const {
+    uint32_t n = 0;
+    for (const auto& pending : pending_callbacks_)
+        n += pending.audio_stage == CafeRuntime::AudioCallbackStage::begin &&
+             pending.audio_generation == cafe_runtime_.audio_generation();
+    return n;
+}
+
 void Machine::queue_audio_callback(uint32_t function,
                                     std::array<uint32_t, 3> arguments,
                                     CafeRuntime::AudioCallbackStage stage) {

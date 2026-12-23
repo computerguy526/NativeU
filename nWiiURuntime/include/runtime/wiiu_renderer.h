@@ -11165,6 +11165,8 @@ private:
         }
     }
 
+    audiopace::Adaptive audio_adapt_{};   // nxaudio3
+    uint64_t audio_adapt_last_ns_{0};
     void service_audio() {
         std::string mode = "audio";
         if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE")) {
@@ -11187,7 +11189,29 @@ private:
             NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_TARGET_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CAP"));
         if (device_pace.on && !cafe_.audio_silent() && audio_ != nullptr && mode != "swap-clock") {
             const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
-            const uint32_t frames = audiopace::frames_to_queue(device_pace, static_cast<uint32_t>(queued) / 4);
+            // nxaudio3 NWIIU_AUDIO_DEVICE_ADAPT=1: the target follows the swap interval (audio_pace.h, Adaptive)
+            static const audiopace::AdaptConfig adapt = audiopace::parse_adapt(
+                NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_ADAPT"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MAX_MS"),
+                NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MARGIN_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_CAP"));
+            uint32_t frames = 0;
+            if (adapt.on) {
+                const uint64_t now_ns = SDL_GetTicksNS();
+                const uint64_t interval = audio_adapt_last_ns_ != 0 && now_ns > audio_adapt_last_ns_
+                                              ? now_ns - audio_adapt_last_ns_ : 0;
+                audio_adapt_last_ns_ = now_ns;
+                // frames still owed by the guest (callbacks not begun) count as queued: no pile-up when the
+                // callbacks lag behind a busy main thread
+                const uint32_t owed = cafe_.audio_frames_pending() * audiopace::kAxFrameSamples;
+                frames = audio_adapt_.frames(device_pace, adapt, interval, static_cast<uint32_t>(queued) / 4 + owed);
+                auto& st = audiopace::adapt_stats();
+                st.swaps.fetch_add(1, std::memory_order_relaxed);
+                st.frames.fetch_add(frames, std::memory_order_relaxed);
+                st.target_ms.store(audio_adapt_.target_samples() / 48, std::memory_order_relaxed);
+                st.estimate_ms.store(audio_adapt_.estimate_samples() / 48, std::memory_order_relaxed);
+                st.queued_ms.store(static_cast<uint32_t>(queued) / 192, std::memory_order_relaxed);
+            } else {
+                frames = audiopace::frames_to_queue(device_pace, static_cast<uint32_t>(queued) / 4);
+            }
             cafe_.service_audio_frames(frames);
             if (audio_stats_ && swap_count_ % 300 == 0)
                 std::fprintf(stderr, "AUDIO-DEVICE-CLOCK swap=%llu queued_ms=%d frames=%u\n",

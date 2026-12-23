@@ -48,6 +48,8 @@ public:
     void service_audio_clock(uint64_t monotonic_ns);
     // nxbest3 NWIIU_AUDIO_DEVICE_CLOCK (runtime/audio_pace.h): queue exactly `frames` AX frames.
     void service_audio_frames(uint32_t frames);
+    // nxaudio3: AX frames queued by service_audio_* whose callbacks have not begun (still to be produced)
+    uint32_t audio_frames_pending() const;
     void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }
     bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
     void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }
@@ -175,7 +177,7 @@ private:
     std::shared_ptr<AxCapture> audio_capture_;
     std::atomic<uint64_t> ax_null_voice_calls_{0};  // best5d
     std::array<AxVoice, 96> ax_voices_{};
-    std::array<std::array<int16_t, kAudioFrameSamples>, 64> audio_frames_{};
+    std::array<std::array<int16_t, kAudioFrameSamples>, 256> audio_frames_{};  // nxaudio3: 64 -> 256 (768 ms; adaptive pacing queues up to 250 per swap)
     size_t audio_read_{};
     size_t audio_write_{};
     size_t audio_count_{};
