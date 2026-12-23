@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <istream>
@@ -186,6 +187,24 @@ int main(int argc, char** argv) {
                 "corrupt index refused");
         write(root / "bad" / "content.cpak", slurp(index));
         require(cpak::Pack::open(root / "bad" / "content.cpak", &error) != nullptr, "copy opens");
+        {
+            // nxreview: a file entry whose offset + size wraps past 2^64 (valid checksum) is refused, not accepted
+            // with a wrapped bound check (reads would then seek to a huge offset)
+            std::string w = slurp(index);
+            uint32_t nparts = 0;
+            std::memcpy(&nparts, w.data() + 20, 4);
+            const size_t f0 = cpak::kHeaderBytes + size_t(nparts) * cpak::kPartBytes;
+            const uint64_t off = ~uint64_t{0} - 0xF, size = 0x20;  // off + size wraps to 0x10
+            std::memcpy(w.data() + f0 + 8, &off, 8);
+            std::memcpy(w.data() + f0 + 16, &size, 8);
+            const uint64_t sum = cpak::fnv1a64(w.data() + cpak::kHeaderBytes, w.size() - cpak::kHeaderBytes);
+            std::memcpy(w.data() + 40, &sum, 8);
+            write(root / "bad" / "content.cpak", w);
+            require(!cpak::Pack::open(root / "bad" / "content.cpak", &error) &&
+                        error.find("outside its part") != std::string::npos,
+                    "wrapping file range refused");
+            write(root / "bad" / "content.cpak", slurp(index));
+        }
         fs::resize_file(root / "bad" / "content.cpak.001", 10);
         require(!cpak::Pack::open(root / "bad" / "content.cpak", &error) && error.find("wrong size") != std::string::npos,
                 "truncated part refused");
