@@ -183,6 +183,7 @@ struct DrawRec {
     DynState dyn;
     uint32_t width{}, height{};  // first attachment (default viewport), GPU pixels
     uint32_t scale{1};           // pmload NWIIU_RES_SCALE: viewport/scissor rect factor
+    uint32_t down{1};            // NWIIU_RT_SCALE: viewport/scissor rect divisor
     // backend payload (arena offsets etc.), opaque to the planner
     uint32_t vb_first{}, vb_count{};
     uint32_t index_offset{};

@@ -70,6 +70,7 @@
 #include "runtime/inline_why.h"
 #include "runtime/translate_dedupe.h"
 #include "runtime/res_scale.h"
+#include "runtime/rt_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
 #include "runtime/sdl_gamepad_display.h"
@@ -1883,9 +1884,12 @@ private:
             return found->second;
         }
         return gpu_targets_
-            .emplace(key, gpu_->create_target(value.width, value.height, {},
-                                              host_format_of(value),
-                                              rs(value.width, value.height)))
+            .emplace(key, [&] {
+                const auto k = rts(value.width, value.height, value.format,
+                                   rtscale::Usage::color);
+                return gpu_->create_target(value.width, value.height, {},
+                                           host_format_of(value), k.up, k.down);
+            }())
             .first->second;
     }
 
@@ -1926,9 +1930,12 @@ private:
         }
         SDL_DestroySurface(rgba);
         return gpu_targets_
-            .emplace(key, gpu_->create_target(value.width, value.height, pixels,
-                                              host_format_of(value),
-                                              rs(value.width, value.height)))
+            .emplace(key, [&] {
+                const auto k = rts(value.width, value.height, value.format,
+                                   rtscale::Usage::color);
+                return gpu_->create_target(value.width, value.height, pixels,
+                                           host_format_of(value), k.up, k.down);
+            }())
             .first->second;
     }
 
@@ -2589,14 +2596,15 @@ private:
             return std::nullopt;
         }
         const RtSnapshotShape target{source.format == HostFormat::rgba8,
-                                     source.width, source.height, source.scale,
-                                     source.levels};
+                                     source.width, source.height,
+                                     // NWIIU_RT_SCALE: a downscaled target is "scaled": CPU path
+                                     source.scale * source.down, source.levels};
         auto snapshot = gpu_sample_copies_.find(key);
         std::optional<RtSnapshotShape> existing;
         if (snapshot != gpu_sample_copies_.end()) {
             const auto& t = snapshot->second;
             existing = RtSnapshotShape{t.format == HostFormat::rgba8, t.width,
-                                       t.height, t.scale, t.levels};
+                                       t.height, t.scale * t.down, t.levels};
         }
         if (!rt_snapshot_gpu_exact(true, target,
                                    existing ? &*existing : nullptr)) {
@@ -2664,6 +2672,7 @@ private:
             (snapshot->second.width != live.width ||
              snapshot->second.height != live.height ||
              snapshot->second.scale != live.scale ||
+             snapshot->second.down != live.down ||
              snapshot->second.format != live.format)) {
             gpu_->release(snapshot->second);
             gpu_sample_copies_.erase(snapshot);
@@ -2675,7 +2684,7 @@ private:
                                     gpu_->create_texture(live.width,
                                                          live.height, {},
                                                          live.format, 1,
-                                                         live.scale))
+                                                         live.scale, live.down))
                            .first;
         }
         gpu_->copy(live, snapshot->second, stream::CopyWhy::rt_snapshot);
@@ -2697,9 +2706,10 @@ private:
         auto dest = gpu_targets_.find(key);
         if (dest == gpu_targets_.end()) {
             dest = gpu_targets_.emplace(key, gpu_->create_target(
-                source.width, source.height, {}, format, source.scale)).first;
+                source.width, source.height, {}, format, source.scale, source.down)).first;
         }
-        if (source.scale != dest->second.scale || dest->second.format != format) return;
+        if (source.scale != dest->second.scale || source.down != dest->second.down ||
+            dest->second.format != format) return;
         const auto& view = from_srgb ? rgba8_view_shader<true>() : rgba8_view_shader<false>();
         WiiUGpu::Raster raster;
         raster.key = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
@@ -2734,12 +2744,13 @@ private:
         if (!array.texture.handle) {
             const auto& target = first->second;
             const uint32_t levels = !volume && rt_mip_on_ ? std::max(1u, desc_read32(descriptor + 0x10)) : 1u;
-            const uint32_t w = target.width * target.scale;
-            const uint32_t h = target.height * target.scale;
+            const uint32_t w = target.gw();
+            const uint32_t h = target.gh();
             array.texture = gpu_->create_texture_array(w, h, layers, {}, levels, target.format, volume);
             array.texture.width = target.width;
             array.texture.height = target.height;
             array.texture.scale = target.scale;
+            array.texture.down = target.down;
             array.versions.resize(layers * array.texture.levels);
         }
         for (uint32_t level = 0; level < array.texture.levels; ++level) {
@@ -2751,7 +2762,8 @@ private:
                 if (!state || !state->gpu_valid || version == state->write_order) continue;
                 const auto it = gpu_targets_.find(face_key);
                 if (it == gpu_targets_.end() || it->second.format != array.texture.format ||
-                    it->second.scale != array.texture.scale) continue;
+                    it->second.scale != array.texture.scale ||
+                    it->second.down != array.texture.down) continue;
                 gpu_->copy(it->second, array.texture,
                            volume ? stream::CopyWhy::volume_slice : stream::CopyWhy::color_array,
                            face, level);
@@ -4989,8 +5001,11 @@ private:
         auto found = depth_only_placeholders_.find(key);
         if (found == depth_only_placeholders_.end()) {
             found = depth_only_placeholders_
-                        .emplace(key, gpu_->create_target(width, height, {}, format,
-                                                          rs(width, height)))
+                        .emplace(key, [&] {
+                            const auto k = rts(width, height, -1, rtscale::Usage::depth);
+                            return gpu_->create_target(width, height, {}, format, k.up,
+                                                       k.down);
+                        }())
                         .first;
         }
         return found->second;
@@ -5001,9 +5016,11 @@ private:
         auto found = mrt_placeholders_.find(key);
         if (found == mrt_placeholders_.end()) {
             found = mrt_placeholders_
-                        .emplace(key, gpu_->create_target(
-                                          width, height, {}, kMrtPlaceholderFormat,
-                                          rs(width, height)))
+                        .emplace(key, [&] {
+                            const auto k = rts(width, height, -1, rtscale::Usage::depth);
+                            return gpu_->create_target(width, height, {},
+                                                       kMrtPlaceholderFormat, k.up, k.down);
+                        }())
                         .first;
         }
         return found->second;
@@ -7647,12 +7664,13 @@ private:
         if (destination_texture == gpu_targets_.end()) {
             destination_texture =
                 gpu_targets_
-                    .emplace(destination_key,
-                             gpu_->create_target(destination.width,
-                                                 destination.height, {},
-                                                 host_format_of(destination),
-                                                 rs(destination.width,
-                                                    destination.height)))
+                    .emplace(destination_key, [&] {
+                        const auto k = rts(destination.width, destination.height,
+                                           destination.format, rtscale::Usage::color);
+                        return gpu_->create_target(destination.width, destination.height,
+                                                   {}, host_format_of(destination), k.up,
+                                                   k.down);
+                    }())
                     .first;
         }
         // The copy overwrites everything a deferred clear would have cleared.
@@ -7943,8 +7961,12 @@ private:
         if (found == depth_targets_.end()) {
             found = depth_targets_
                         .emplace(map_key,
-                                 DepthEntry{gpu_->create_depth_target(width, height,
-                                                                      rs(width, height)),
+                                 DepthEntry{[&] {
+                                                const auto k = rts(width, height, -1,
+                                                                   rtscale::Usage::depth);
+                                                return gpu_->create_depth_target(
+                                                    width, height, k.up, k.down);
+                                            }(),
                                             fresh_depth_clear()})
                         .first;
         }
@@ -8111,7 +8133,8 @@ private:
                                .emplace(key, gpu_->create_depth_target(
                                                  entry.texture.width,
                                                  entry.texture.height,
-                                                 entry.texture.scale))
+                                                 entry.texture.scale,
+                                                 entry.texture.down))
                                .first;
             }
             gpu_->copy(entry.texture, snapshot->second, stream::CopyWhy::depth_snapshot);
@@ -14037,6 +14060,26 @@ private:
     // pmload NWIIU_RES_SCALE: scene targets at N x guest size (res_scale.h).
     resscale::Config res_cfg_{resscale::config_from_env(
         [](const char* name) { return std::getenv(name); })};
+    // NWIIU_RT_SCALE (rt_scale.h): per-target redefine rules (size + guest
+    // format + usage); a hit wins over the NWIIU_RES_SCALE size allowlist.
+    std::vector<rtscale::Rule> rt_rules_{
+        rtscale::parse_rules(std::getenv("NWIIU_RT_SCALE"))};
+    rtscale::Result rts(uint32_t w, uint32_t h, int64_t fmt, rtscale::Usage usage) const {
+        if (!rt_rules_.empty()) {
+            const auto r = rtscale::match(rt_rules_, w, h, fmt, usage);
+            if (r.changed()) {
+                static std::set<std::tuple<uint32_t, uint32_t, int64_t, int>> seen;
+                if (seen.insert({w, h, fmt, static_cast<int>(usage)}).second) {
+                    std::fprintf(stderr, "RT-SCALE target %ux%u fmt %lld %s -> up %u down %u\n",
+                                 w, h, static_cast<long long>(fmt),
+                                 usage == rtscale::Usage::depth ? "depth" : "color",
+                                 r.up, r.down);
+                }
+                return r;
+            }
+        }
+        return {rs(w, h), 1};
+    }
     uint32_t rs(uint32_t w, uint32_t h) const {
         const uint32_t k = resscale::scale_for(res_cfg_, w, h);
         if (res_cfg_.on()) {

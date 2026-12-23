@@ -188,6 +188,12 @@ public:
         // pmload NWIIU_RES_SCALE: the GPU texture is width*scale x height*scale;
         // width/height stay the GUEST size everywhere else in the renderer.
         uint8_t scale{1};
+        // NWIIU_RT_SCALE (rt_scale.h): the GPU texture is width/down x height/down
+        // (a render-side downscale such as a 1024 shadow map at 512). Never
+        // combined with scale > 1.
+        uint8_t down{1};
+        uint32_t gw() const { return resscale::gpu_dim(width, scale, down); }
+        uint32_t gh() const { return resscale::gpu_dim(height, scale, down); }
     };
 
     // Optional per-draw extras (pmfmt): colour targets 1..N for MRT passes
@@ -532,14 +538,14 @@ public:
     Texture create_target(uint32_t width, uint32_t height,
                           std::span<const uint8_t> pixels = {},
                           HostFormat format = HostFormat::rgba8,
-                          uint32_t scale = 1) {
+                          uint32_t scale = 1, uint32_t down = 1) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
         info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
                      SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -548,7 +554,7 @@ public:
             fail("SDL_CreateGPUTexture target");
         }
         Texture result{texture, width, height, format, 1,
-                       static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(scale), static_cast<uint8_t>(down)};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
@@ -556,7 +562,7 @@ public:
     }
 
     Texture create_depth_target(uint32_t width, uint32_t height,
-                                uint32_t scale = 1) {
+                                uint32_t scale = 1, uint32_t down = 1) {
         if (!depth_supported()) {
             fail("no depth format");
         }
@@ -565,8 +571,8 @@ public:
         info.format = depth_format_;
         info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
                      SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -575,7 +581,7 @@ public:
             fail("SDL_CreateGPUTexture depth");
         }
         return Texture{texture, width, height, HostFormat::rgba8, 1,
-                       static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(scale), static_cast<uint8_t>(down)};
     }
 
     // wwhd4 NWIIU_DEPTH_ARRAY: a depth 2D array texture that is only sampled
@@ -638,13 +644,13 @@ public:
     Texture create_texture(uint32_t width, uint32_t height,
                            std::span<const uint8_t> pixels,
                            HostFormat format = HostFormat::rgba8,
-                           uint32_t levels = 1, uint32_t scale = 1) {
+                           uint32_t levels = 1, uint32_t scale = 1, uint32_t down = 1) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
         info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         if (levels > 1 && is_rgba8_family(format) &&
@@ -666,7 +672,8 @@ public:
             fail("SDL_CreateGPUTexture sampled");
         }
         Texture result{texture, width, height, format,
-                       static_cast<uint8_t>(levels), static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(levels), static_cast<uint8_t>(scale),
+                       static_cast<uint8_t>(down)};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
@@ -744,20 +751,20 @@ public:
     void copy(Texture source, Texture destination,
               stream::CopyWhy why = stream::CopyWhy::unknown,
               uint32_t dst_layer = 0, uint32_t dst_mip = 0) {
-        if (source.scale != destination.scale) {
+        if (source.scale != destination.scale || source.down != destination.down) {
             // pmload: a scaled and an unscaled target never share a region copy
             // (the allowlist is by size, so same-size copies match).
-            std::fprintf(stderr, "RES-SCALE copy skipped: scale %u -> %u\n",
-                         source.scale, destination.scale);
+            std::fprintf(stderr, "RES-SCALE copy skipped: scale %u/%u -> %u/%u\n",
+                         source.scale, source.down, destination.scale, destination.down);
             return;
         }
         if (dst_mip >= destination.levels || dst_mip >= 32) {
             throw std::runtime_error("GPU copy destination mip out of range");
         }
-        const uint32_t cw = std::min(source.width * source.scale,
-                                     std::max(1u, (destination.width * destination.scale) >> dst_mip));
-        const uint32_t ch = std::min(source.height * source.scale,
-                                     std::max(1u, (destination.height * destination.scale) >> dst_mip));
+        const uint32_t cw = std::min(source.gw(),
+                                     std::max(1u, destination.gw() >> dst_mip));
+        const uint32_t ch = std::min(source.gh(),
+                                     std::max(1u, destination.gh() >> dst_mip));
         if (gpu_batch_mode() == 2) {
             if (const char* why = gate_.before_new_pass()) flush(why);
             if (dst_layer == 0 && dst_mip == 0 && copy_dedup_on() &&
@@ -897,7 +904,7 @@ public:
     // so the given levels are uploaded after it to replace the generated ones).
     void upload_levels(Texture texture, std::span<const uint8_t> level0,
                        const std::vector<std::vector<uint8_t>>& levels) {
-        if (texture.scale > 1 || levels.empty() || texture.levels <= 1) {
+        if (texture.scale > 1 || texture.down > 1 || levels.empty() || texture.levels <= 1) {
             upload(texture, level0);
             return;
         }
@@ -994,6 +1001,14 @@ public:
                                       (static_cast<size_t>(texture.width) * texture.height)),
                 texture.scale);
             pixels = scaled_pixels;
+        } else if (texture.down > 1) {
+            // NWIIU_RT_SCALE: guest-size pixels into a downscaled target (point).
+            scaled_pixels = resscale::reduce_point(
+                pixels_in.data(), texture.gw(), texture.gh(),
+                static_cast<uint32_t>(pixels_in.size() /
+                                      (static_cast<size_t>(texture.width) * texture.height)),
+                texture.down);
+            pixels = scaled_pixels;
         }
         if ((gpu_sync_bits() & 2u) != 0) {
             flush();
@@ -1003,8 +1018,8 @@ public:
                     pixels.size());
         if (upl_begin(texture.handle, texbatch::align_up(pixels.size()))) {
             const size_t at = upl_put(pixels.data(), pixels.size());
-            upl_.add_copy(texture.handle, 0, texture.width * texture.scale,
-                          texture.height * texture.scale, at);
+            upl_.add_copy(texture.handle, 0, texture.gw(),
+                          texture.gh(), at);
             if (texture.levels > 1) {
                 upl_.add_generate(texture.handle);
             }
@@ -1022,10 +1037,10 @@ public:
         auto* command = command_buffer();
         auto* copy = SDL_BeginGPUCopyPass(command);
         const SDL_GPUTextureTransferInfo source{
-            transfer, 0, texture.width * texture.scale, texture.height * texture.scale};
+            transfer, 0, texture.gw(), texture.gh()};
         const SDL_GPUTextureRegion destination{
-            texture.handle, 0, 0, 0, 0, 0, texture.width * texture.scale,
-            texture.height * texture.scale, 1};
+            texture.handle, 0, 0, 0, 0, 0, texture.gw(),
+            texture.gh(), 1};
         SDL_UploadToGPUTexture(copy, &source, &destination, false);
         SDL_EndGPUCopyPass(copy);
         if (texture.levels > 1) {
@@ -1272,15 +1287,25 @@ public:
         }
         if (raster != nullptr && raster->depth.handle != nullptr) {
             rec.depth = raster->depth.handle;
+            if ((raster->depth.gw() != target.gw() || raster->depth.gh() != target.gh()) &&
+                (raster->depth.down > 1 || target.down > 1)) {
+                static bool warned = false;  // NWIIU_RT_SCALE rule hit only one of colour / depth
+                if (!warned) {
+                    warned = true;
+                    std::fprintf(stderr, "RT-SCALE colour %ux%u vs depth %ux%u differ (rule too narrow)\n",
+                                 target.gw(), target.gh(), raster->depth.gw(), raster->depth.gh());
+                }
+            }
             rec.depth_clear = raster->clear;
             if (const auto info = unpack_raster_key(raster->key); info && (raster->key >> 63) != 0) {
                 rec.ds_writes = stream::raster_writes_ds(*info);
             }
         }
         rec.dyn = dyn_state(raster);
-        rec.width = target.width * target.scale;
-        rec.height = target.height * target.scale;
+        rec.width = target.gw();
+        rec.height = target.gh();
         rec.scale = target.scale;
+        rec.down = target.down;
         rec.vb_first = static_cast<uint32_t>(vb_pool_.size());
         rec.vb_count = static_cast<uint32_t>(streams.size());
         for (const auto& s : streams) {
@@ -1555,8 +1580,8 @@ public:
                                              0.0f, 1.0f};
                     if (rec.dyn.viewport) {
                         const auto& v = *rec.dyn.viewport;
-                        const auto r = resscale::scale_rect(
-                            {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, rec.scale);
+                        const auto r = resscale::scale_rect_f(
+                            {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, rec.scale, rec.down);
                         viewport = {r.x, r.y, r.w, r.h, v.min_depth, v.max_depth};
                     }
                     SDL_SetGPUViewport(pass, &viewport);
@@ -1566,8 +1591,8 @@ public:
                                   static_cast<int>(rec.height)};
                     if (rec.dyn.scissor) {
                         const auto& r = *rec.dyn.scissor;
-                        const auto q = resscale::scale_scissor(
-                            {r.x, r.y, r.w, r.h}, rec.scale);
+                        const auto q = resscale::scale_scissor_f(
+                            {r.x, r.y, r.w, r.h}, rec.scale, rec.down);
                         rect = {q.x, q.y, q.w, q.h};
                     }
                     SDL_SetGPUScissor(pass, &rect);
@@ -1854,7 +1879,7 @@ public:
         const uint32_t color_count = fill_color_targets(color, target, extras);
         auto* pass = begin_draw_pass(command, color.data(), color_count, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
-        apply_raster_dynamic(pass, raster, target.scale);
+        apply_raster_dynamic(pass, raster, target.scale, target.down);
         if (!vertex_bindings.empty()) {
             SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                                      vertex_bindings.size());
@@ -1951,7 +1976,7 @@ public:
         const uint32_t color_count = fill_color_targets(color, target, extras);
         auto* pass = begin_draw_pass(command, color.data(), color_count, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
-        apply_raster_dynamic(pass, raster, target.scale);
+        apply_raster_dynamic(pass, raster, target.scale, target.down);
         if (!vertex_bindings.empty()) {
             SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                                      vertex_bindings.size());
@@ -2015,8 +2040,8 @@ public:
     std::vector<uint8_t> download_raw(Texture texture, bool full = false) {
         flush("download");
         ptrace_blit("download", texture.handle, 0);
-        const uint32_t iw = texture.width * texture.scale;
-        const uint32_t ih = texture.height * texture.scale;
+        const uint32_t iw = texture.gw();
+        const uint32_t ih = texture.gh();
         const size_t size = static_cast<size_t>(iw) * ih *
                             texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
@@ -2048,6 +2073,13 @@ public:
                                           texel_bytes(texture.format),
                                           texture.scale);
         }
+        if (texture.down > 1 && !full) {
+            return resscale::crop_rows(
+                resscale::upsample_nearest(bytes.data(), iw, ih,
+                                           texel_bytes(texture.format), texture.down),
+                iw * texture.down, texture.width, texture.height,
+                texel_bytes(texture.format));
+        }
         return bytes;
     }
 
@@ -2061,18 +2093,27 @@ public:
         size_t size{};
         // pmload: reduce a scaled target to guest size on finish (scale > 1)
         uint32_t guest_w{}, guest_h{}, bpt{}, scale{1};
+        uint32_t down{1}, gpu_w{}, gpu_h{};  // NWIIU_RT_SCALE: expand on finish
     };
     AsyncRead begin_download_raw_async(Texture texture, bool full = false) {
         flush("download");
         ptrace_blit("download_async", texture.handle, 0);
         AsyncRead read;
-        const uint32_t iw = texture.width * texture.scale;
-        const uint32_t ih = texture.height * texture.scale;
+        const uint32_t iw = texture.gw();
+        const uint32_t ih = texture.gh();
         if (texture.scale > 1 && !full) {
             read.guest_w = texture.width;
             read.guest_h = texture.height;
             read.bpt = texel_bytes(texture.format);
             read.scale = texture.scale;
+        }
+        if (texture.down > 1 && !full) {
+            read.guest_w = texture.width;
+            read.guest_h = texture.height;
+            read.bpt = texel_bytes(texture.format);
+            read.down = texture.down;
+            read.gpu_w = iw;
+            read.gpu_h = ih;
         }
         read.size = static_cast<size_t>(iw) * ih *
                     texel_bytes(texture.format);
@@ -2106,7 +2147,13 @@ public:
         if (mapped == nullptr) {
             fail("SDL_MapGPUTransferBuffer async");
         }
-        if (read.scale > 1) {
+        if (read.down > 1) {
+            const auto expanded = resscale::crop_rows(
+                resscale::upsample_nearest(static_cast<const uint8_t*>(mapped),
+                                           read.gpu_w, read.gpu_h, read.bpt, read.down),
+                read.gpu_w * read.down, read.guest_w, read.guest_h, read.bpt);
+            consume(expanded.data(), expanded.size());
+        } else if (read.scale > 1) {
             const auto reduced = resscale::reduce_point(
                 static_cast<const uint8_t*>(mapped), read.guest_w, read.guest_h,
                 read.bpt, read.scale);
@@ -2126,11 +2173,18 @@ public:
         flush("download");
         ptrace_blit("download_region", texture.handle, 0);
         const uint32_t k = texture.scale;
+        const uint32_t dn = texture.down;
         const uint32_t gw = w, gh = h;
         x *= k;
         y *= k;
         w *= k;
         h *= k;
+        if (dn > 1) {
+            x /= dn;
+            y /= dn;
+            w = std::max(1u, w / dn);
+            h = std::max(1u, h / dn);
+        }
         const size_t size = static_cast<size_t>(w) * h * texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size);
         auto* command = command_buffer();
@@ -2157,14 +2211,20 @@ public:
             return resscale::reduce_point(bytes.data(), gw, gh,
                                           texel_bytes(texture.format), k);
         }
+        if (dn > 1) {
+            return resscale::crop_rows(
+                resscale::upsample_nearest(bytes.data(), w, h,
+                                           texel_bytes(texture.format), dn),
+                w * dn, gw, gh, texel_bytes(texture.format));
+        }
         return bytes;
     }
 
     std::vector<uint8_t> download(Texture texture, bool full = false) {
         flush("download");
         ptrace_blit("download", texture.handle, 0);
-        const uint32_t iw = texture.width * texture.scale;
-        const uint32_t ih = texture.height * texture.scale;
+        const uint32_t iw = texture.gw();
+        const uint32_t ih = texture.gh();
         const size_t texels = static_cast<size_t>(iw) * ih;
         const size_t size = texels * texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
@@ -2200,6 +2260,11 @@ public:
         if (texture.scale > 1 && !full) {
             return resscale::reduce_box_rgba8(pixels.data(), texture.width,
                                               texture.height, texture.scale);
+        }
+        if (texture.down > 1 && !full) {
+            return resscale::crop_rows(
+                resscale::upsample_nearest(pixels.data(), iw, ih, 4, texture.down),
+                iw * texture.down, texture.width, texture.height, 4);
         }
         return pixels;
     }
@@ -3175,21 +3240,21 @@ private:
     }
 
     void apply_raster_dynamic(SDL_GPURenderPass* pass, const Raster* raster,
-                              uint32_t scale = 1) {
+                              uint32_t scale = 1, uint32_t down = 1) {
         if (raster == nullptr || (raster->key >> 63) == 0) {
             return;
         }
         if (raster->viewport) {
             const auto& v = *raster->viewport;
-            const auto q = resscale::scale_rect(
-                {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, scale);
+            const auto q = resscale::scale_rect_f(
+                {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, scale, down);
             const SDL_GPUViewport viewport{q.x, q.y, q.w, q.h, v.min_depth,
                                            v.max_depth};
             SDL_SetGPUViewport(pass, &viewport);
         }
         if (raster->scissor) {
             const auto& r = *raster->scissor;
-            const auto q = resscale::scale_scissor({r.x, r.y, r.w, r.h}, scale);
+            const auto q = resscale::scale_scissor_f({r.x, r.y, r.w, r.h}, scale, down);
             const SDL_Rect rect{q.x, q.y, q.w, q.h};
             SDL_SetGPUScissor(pass, &rect);
         }
