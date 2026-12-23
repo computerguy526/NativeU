@@ -180,6 +180,21 @@ int main() {
     test_guest_mapping();
     test_small_granule_slab();
     FakeHeap::reset(0);
+    {   // nxwin-s1: window candidate vs stack/alias/heap regions
+        using nwii::nx::VaRegion;
+        const uint64_t G = 1ull << 30;
+        const VaRegion r[3] = {{8 * G, 2 * G}, {64 * G, 64 * G}, {0x08000000, 0x180000000ull}};
+        check(!nwii::nx::va_overlap(0, 0, 0, 10) && !nwii::nx::va_overlap(5, 5, 10, 5), "s1 overlap case");  // empty / touching = clear
+        check(nwii::nx::va_overlap(5, 6, 10, 5) && nwii::nx::va_overlap(10, 5, 5, 6), "s1 overlap case");
+        check(nwii::nx::window_conflict(12 * G, 4 * G + (2u << 20), r, 3) == -1, "s1 overlap case");          // between stack and alias
+        check(nwii::nx::window_conflict(6 * G, 4 * G + (2u << 20), r, 3) == 0, "s1 overlap case");            // crosses the stack region
+        check(nwii::nx::window_conflict(9 * G, G, r, 3) == 0, "s1 overlap case");                             // inside it
+        check(nwii::nx::window_conflict(62 * G, 4 * G, r, 3) == 1, "s1 overlap case");                        // runs into alias
+        check(nwii::nx::window_conflict(1 * G, 2 * G, r, 3) == 2, "s1 overlap case");                         // heap
+        const VaRegion none[1] = {{0, 0}};                                                 // region unknown (0 size)
+        check(nwii::nx::window_conflict(6 * G, 4 * G, none, 1) == -1, "s1 overlap case");
+        check(nwii::nx::kWindowFindTries >= 8, "s1 overlap case");
+    }
     if (g_failures == 0) std::printf("nx_guest_window_test: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

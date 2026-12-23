@@ -140,6 +140,9 @@ namespace nwii::runtime {
 
 class WiiURenderer {
 public:
+    // best5: guest (GX2) swaps so far; runtime cards (prewarm/boot) are not counted. Any thread.
+    uint64_t guest_swaps() const { return guest_swaps_pub_.load(std::memory_order_relaxed); }
+
     WiiURenderer(ExecutionImage& image, CafeRuntime& cafe)
         : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
 #if defined(__APPLE__) && !defined(NWIIU_PLATFORM_SWITCH)
@@ -10476,9 +10479,6 @@ private:
                          static_cast<unsigned long long>(swap_count_));
         }
     }
-
-    // best5: guest (GX2) swaps so far; runtime cards (prewarm/boot) are not counted. Any thread.
-    uint64_t guest_swaps() const { return guest_swaps_pub_.load(std::memory_order_relaxed); }
 
     void swap(const Gx2State& state) {
         target_dump_flush();  // pmfix: last group of the dumped swap
