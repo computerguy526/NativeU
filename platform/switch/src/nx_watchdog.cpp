@@ -131,7 +131,14 @@ void update_overlay(const watchdog::Detector& d, uint64_t t, uint64_t presents) 
                   static_cast<unsigned long long>(gc.vpad_reads.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(gc.vpad_trigger.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(gc.kpad_reads.load(std::memory_order_relaxed)));
-    overlay::store().set(0, line);
+    {
+#ifndef NWIIU_NX_BUILD_TAG
+#define NWIIU_NX_BUILD_TAG ""
+#endif
+        char tl[overlay::kCols + 8];
+        overlay::tagged(tl, sizeof tl, NWIIU_NX_BUILD_TAG, line);
+        overlay::store().set(0, tl);
+    }
     std::snprintf(line, sizeof line, "present=%llu fps=%.1f last=%.1fs ago | loop=%s %.1fs | guest %.1f Minstr/s",
                   static_cast<unsigned long long>(presents), fps, double(d.since_progress_ms(t)) / 1000.0, g_stage.load(),
                   double(t - armTicksToNs(g_stage_tick.load()) / 1'000'000ull) / 1000.0, mips);

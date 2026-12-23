@@ -4,6 +4,7 @@
 #include "nx/nx_platform.h"
 #include "nx/nx_present.h"
 #include "nx/splash.h"
+#include "nx/spinner_tick.h"
 #include "nx/scan_defer.h"
 #include "nx/sdl_nx.h"
 #include "nx/soft_canvas.h"
@@ -240,29 +241,72 @@ void sp_present_cpu(SDL_Renderer* r, const uint8_t* rgba, bool spinner, uint64_t
     g_sp.synthetic_last = true;
 }
 // Host thread: ~15 Hz. Stall or splash hold -> draw the held picture (or splash) with the spinner, so it moves
-// even while the guest is busy for seconds.
-void sp_tick(SDL_Renderer* r) {
-    if (!sp::spinner_may_tick(nwii::runtime::loadblock::cpu_boost_flag().load(std::memory_order_relaxed))) return;
-    std::lock_guard lock(g_present_mutex);
-    const uint64_t now = sp_now();
-    if (!g_sp.stall.tick(now, g_sp.show.holding())) return;
-    if (r->gpu_dev) nx_gpu_lock();
-    if (g_sp.stall.take_began()) {
+// even while the guest is busy for seconds. best6b nxspin (spinner_tick.h): any boost state; the present mutex is only
+// try-locked, shared-device frames go through the presenter's aux queue and are skipped while both are in flight, the
+// held frame is read back on the aux queue and polled. Nothing here waits for game GPU work.
+struct SpBackend {
+    SDL_Renderer* r;
+    uint64_t now;
+    bool rb_failed{false};
+    bool shared() const { return r->gpu_dev != nullptr; }
+    bool try_lock() { return g_present_mutex.try_lock(); }
+    void unlock() { g_present_mutex.unlock(); }
+    bool want_frame() {
+        if (!g_sp.stall.tick(now, g_sp.show.holding())) return false;
+        if (!r->presenter) {  // boot splash before the first game present: make it once (no game GPU work yet)
+            if (shared()) nx_gpu_lock();
+            sp_ensure_presenter(r);
+            if (shared()) nx_gpu_unlock();
+        }
+        return true;
+    }
+    bool take_began() {
+        if (!g_sp.stall.take_began()) return false;
         nwii::nx::log("nxsplash: STALL begin (no present for %llu ms) swap=%llu: last frame + spinner",
                       static_cast<unsigned long long>(sp::kStallMs), static_cast<unsigned long long>(r->presents));
-        if (!g_sp.show.holding() && !g_sp.synthetic_last) {
-            sp_ensure_presenter(r);
-            if (!r->presenter->read_back(g_sp.held)) g_sp.held.clear();
+        return true;
+    }
+    bool splash_source() { return g_sp.show.holding() && !g_sp.image.empty(); }
+    bool need_readback() { return !g_sp.synthetic_last; }
+    void start_readback() {
+        g_sp.held.clear();
+        if (shared()) { rb_failed = !r->presenter->aux_readback_start(); return; }
+        if (!r->presenter->read_back(g_sp.held)) g_sp.held.clear();  // own queue: no game work on it
+    }
+    bool poll_readback() {
+        if (!shared() || rb_failed) return true;
+        return r->presenter->aux_readback_poll(g_sp.held);
+    }
+    bool held_valid() { return g_sp.held.size() == size_t{1280} * 720 * 4; }
+    int free_staging() { return shared() ? r->presenter->aux_free_staging() : 0; }
+    void present(int i, bool splash) {
+        const uint8_t* src = splash ? g_sp.image.data() : g_sp.held.data();
+        if (!shared()) {
+            sp_present_cpu(r, src, true, now);
+        } else {
+            uint8_t* dst = r->presenter->aux_staging(i);
+            std::memcpy(dst, src, size_t{1280} * 720 * 4);
+            sp::draw_spinner(dst, 1280, 720, g_sp.stall.spin_frame(now));
+            r->presenter->aux_present(i);
+            g_sp.synthetic_last = true;
+            if (g_sp.proof) g_sp.work.assign(dst, dst + size_t{1280} * 720 * 4);
         }
+        sp_proof(splash ? "boot_spinner" : "stall_spinner", g_sp.work.data());
     }
-    if (g_sp.show.holding() && !g_sp.image.empty()) {
-        sp_present_cpu(r, g_sp.image.data(), true, now);
-        sp_proof("boot_spinner", g_sp.work.data());
-    } else if (g_sp.held.size() == size_t{1280} * 720 * 4) {
-        sp_present_cpu(r, g_sp.held.data(), true, now);
-        sp_proof("stall_spinner", g_sp.work.data());
+};
+nwii::nx::spin::State g_spin;
+uint64_t g_spin_logged{0};
+void sp_tick(SDL_Renderer* r) {
+    SpBackend b{r, sp_now()};
+    nwii::nx::spin::tick(g_spin, b);
+    const uint64_t skips = g_spin.skip_lock + g_spin.skip_inflight + g_spin.skip_held;
+    if (g_spin.frames + skips >= g_spin_logged + 150) {  // ~10 s of ticks
+        g_spin_logged = g_spin.frames + skips;
+        nwii::nx::log("nxspin: frames=%llu skip lock=%llu inflight=%llu held=%llu",
+                      static_cast<unsigned long long>(g_spin.frames), static_cast<unsigned long long>(g_spin.skip_lock),
+                      static_cast<unsigned long long>(g_spin.skip_inflight),
+                      static_cast<unsigned long long>(g_spin.skip_held));
     }
-    if (r->gpu_dev) nx_gpu_unlock();
 }
 void sp_exit() {
     g_sp.stop = true;

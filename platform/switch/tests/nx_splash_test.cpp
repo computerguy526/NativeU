@@ -53,7 +53,6 @@ int main() {
     CHECK(!game_frame(3, false));
     CHECK(game_frame(1, true));
     CHECK(!game_frame(5, true, true));
-    CHECK(spinner_may_tick(false) && !spinner_may_tick(true));  // best5d: no spinner GPU work under FastLoad  // the runtime load card over a guest frame
     // black detection
     CHECK(is_black(solid(0, 0, 0).data(), kW, kH));
     CHECK(is_black(solid(8, 8, 8).data(), kW, kH));

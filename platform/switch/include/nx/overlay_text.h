@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -183,6 +184,13 @@ struct Store {
 inline Store& store() {
     static Store s;
     return s;
+}
+// best6b: the build tag (cmake -DNWIIU_NX_BUILD_TAG="6b 3c443c4f") leads the first overlay line, so a HW photo
+// says which NRO it came from. Empty tag = the line unchanged. Writes at most n-1 chars + NUL.
+inline void tagged(char* out, size_t n, const char* tag, const char* line) {
+    if (n == 0) return;
+    if (tag == nullptr || tag[0] == '\0') { std::snprintf(out, n, "%s", line); return; }
+    std::snprintf(out, n, "[%s] %s", tag, line);
 }
 // Set once at start from NWIIU_NX_OVERLAY (default off: release/play builds show nothing unless asked).
 inline bool& enabled() {
