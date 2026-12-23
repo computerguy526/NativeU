@@ -686,6 +686,15 @@ void test_thread_core_parse() {
     const auto w = gc::worker_core_words("14753FA8:1", 0, 2);
     test::require(w.ok && w.thread_core == "14753FA8:0" && w.cafe_cores == "1,0,1", "worker core: words");
     test::require(!gc::worker_core_words("14753FA8:0", 0, 2).ok, "worker core: refuses the guest's own core");
+    {   // pmload: @<entry>:<host core> -> an entry= THREAD_CORE rule
+        const auto e = gc::worker_core_words("@02119EC8:2", 0, 2);
+        test::require(e.ok && e.thread_core == "entry=02119EC8:0" && e.cafe_cores == "2,0,2", "worker core: @entry form");
+        test::require(!gc::worker_core_words("@:2", 0, 2).ok && !gc::worker_core_words("@0:2", 0, 2).ok, "worker core: bad @entry");
+        const auto rules = gc::parse_thread_core_rules(e.thread_core.c_str());
+        test::require(rules.size() == 1 && gc::match_thread_core(rules, 0x4D965B28, 0x02119EC8, nullptr) == 0 &&
+                          gc::match_thread_core(rules, 0x4D965B28, 0x02119EC4, nullptr) < 0,
+                      "worker core: @entry rule matches by entry, any address");
+    }
     test::require(!gc::worker_core_words("14753FA8:3", 0, 2).ok && !gc::worker_core_words("x:1", 0, 2).ok &&
                       !gc::worker_core_words("14753FA8", 0, 2).ok,
                   "worker core: malformed refused");

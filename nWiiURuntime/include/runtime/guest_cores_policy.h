@@ -145,14 +145,18 @@ struct WorkerCoreWords {
 inline WorkerCoreWords worker_core_words(const char* text, int guest_host_core, int max_core) {
     WorkerCoreWords w;
     if (text == nullptr || guest_host_core < 0 || guest_host_core > max_core) return w;
+    // pmload (33335279, re-done on the nximport rule syntax): `@<entry hex>:<host core>` moves the thread(s) whose
+    // OSThread entry is that address (Color Splash's loader address shifts between runs, its entry does not).
+    const bool by_entry = text[0] == '@';
+    const char* s = by_entry ? text + 1 : text;
     char* end = nullptr;
-    const unsigned long thread = std::strtoul(text, &end, 16);
-    if (end == text || *end != ':' || thread == 0 || thread > 0xFFFFFFFFul) return w;
+    const unsigned long thread = std::strtoul(s, &end, 16);
+    if (end == s || *end != ':' || thread == 0 || thread > 0xFFFFFFFFul) return w;
     const char* q = end + 1;
     const long host = std::strtol(q, &end, 10);
     if (end == q || *end != '\0' || host < 0 || host > max_core || host == guest_host_core) return w;
     char buf[64];
-    std::snprintf(buf, sizeof buf, "%08lX:0", thread);
+    std::snprintf(buf, sizeof buf, "%s%08lX:0", by_entry ? "entry=" : "", thread);
     w.thread_core = buf;
     std::snprintf(buf, sizeof buf, "%ld,%d,%ld", host, guest_host_core, host);
     w.cafe_cores = buf;
