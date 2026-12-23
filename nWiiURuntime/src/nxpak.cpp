@@ -3,6 +3,8 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +80,7 @@ std::unique_ptr<Reader> Reader::open(const fs::path& file) {
     if (!r->read_at(index_off, idx.data(), idx.size()) ||
         !r->read_at(index_off + idx.size(), r->strtab_.data(), str_bytes))
         return nullptr;
+    if (fd_read_requested(std::getenv("NWIIU_NX_PAK_FDREAD"))) r->fd_ = fileno(f);
     r->entries_.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* p = idx.data() + size_t(i) * kIndexEntryBytes;
@@ -111,10 +114,40 @@ const Entry* Reader::find(std::string_view key) const {
     return nullptr;
 }
 
+bool fd_read_requested(const char* v) { return v != nullptr && v[0] == '1'; }
+
 bool Reader::read_at(uint64_t off, void* dst, size_t len) const {
+    const auto t_wait = std::chrono::steady_clock::now();
     std::lock_guard lock(mu_);
-    if (fseeko(f_, off_t(off), SEEK_SET) != 0) return false;
-    return len == 0 || std::fread(dst, 1, len, f_) == len;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = true;
+    if (len != 0) {
+        if (fd_ >= 0) {
+            if (lseek(fd_, off_t(off), SEEK_SET) != off_t(off)) {
+                ok = false;
+            } else {
+                auto* p = static_cast<uint8_t*>(dst);
+                size_t left = len;
+                while (left != 0) {
+                    const ssize_t n = ::read(fd_, p, left);
+                    if (n <= 0) { ok = false; break; }
+                    p += n;
+                    left -= size_t(n);
+                }
+            }
+        } else {
+            ok = fseeko(f_, off_t(off), SEEK_SET) == 0 && std::fread(dst, 1, len, f_) == len;
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto us = [](auto a, auto b) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+    };
+    ++stats_.reads;
+    stats_.read_us += us(t0, t1);
+    stats_.read_max_us = std::max(stats_.read_max_us, us(t0, t1));
+    stats_.wait_us += us(t_wait, t0);
+    return ok;
 }
 
 bool Reader::read(const Entry& e, uint8_t* dst, size_t cap, bool check_hash) const {

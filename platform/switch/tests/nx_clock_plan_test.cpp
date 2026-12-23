@@ -84,8 +84,10 @@ int main() {
         uint64_t t = 0, p = 0;
         for (int i = 0; i < 10; ++i) f.tick(t += 33, false, ++p);  // 30 fps: no boost
         CHECK(!f.boosted && f.calls == 0);
-        f.tick(t += 100, false, p); CHECK(!f.boosted);  // 133 ms: under the gap
-        f.tick(t += 200, false, p); CHECK(f.boosted && f.b.gap_boosts == 1);  // 333 ms without a present: stall
+        CHECK(f.b.stall_threshold() == kBoostGapMs);   // 33 ms frames: the floor (1000 ms) rules
+        f.tick(t += 400, false, p); CHECK(!f.boosted);  // 433 ms: under the gap
+        f.tick(t += 500, false, p); CHECK(!f.boosted);  // 933 ms: still under
+        f.tick(t += 200, false, p); CHECK(f.boosted && f.b.gap_boosts == 1);  // 1133 ms without a present: stall
         f.tick(t += 5000, false, p); CHECK(f.boosted);  // long guest-bound load
         // the device steps this from a 50 ms timer thread (no presents needed to evaluate): a stall is seen
         // within one tick of crossing the gap
@@ -96,29 +98,71 @@ int main() {
             while (!q.boosted && qt < last + 1000) q.tick(qt += 50, false, qp);
             CHECK(q.boosted && qt - last <= q.b.gap_ms + 50);
         }
-        f.tick(t += 33, false, ++p); CHECK(f.boosted);  // first present after the stall: not yet normal
-        f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p); f.tick(t += 33, false, ++p);
-        CHECK(f.boosted);                               // 3 normal presents
-        f.tick(t += 33, false, ++p); CHECK(!f.boosted); // 4th normal present: cadence back, off
+        f.tick(t += 33, false, ++p); CHECK(!f.boosted);  // best5c: the first present after the stall ends it
+        f.tick(t += 33, false, ++p); CHECK(!f.boosted);
         // slow but steady frames (200 ms each) are a cadence, not a stall
         for (int i = 0; i < 10; ++i) f.tick(t += 200, false, ++p);
         CHECK(!f.boosted);
         // several presents inside one 100 ms step count as several normal presents
-        f.tick(t += 400, false, p); CHECK(f.boosted);
-        f.tick(t += 100, false, p += 4); CHECK(f.boosted);   // one gap of 500 ms -> cadence 0 first
-        f.tick(t += 100, false, p += 4); CHECK(!f.boosted);  // 4 more quick ones: normal
+        f.tick(t += 1200, false, p); CHECK(f.boosted);
+        f.tick(t += 100, false, p += 4); CHECK(!f.boosted);  // presents again: off at once
         // cap + cooldown still apply to a stall
-        f.tick(t += 400, false, p); CHECK(f.boosted);
+        f.tick(t += 1200, false, p); CHECK(f.boosted);
         const uint64_t on_at = t;
         f.tick(on_at + kBoostMaxMs, false, p); CHECK(!f.boosted && f.b.caps == 1);
         f.tick(on_at + kBoostMaxMs + 1000, false, p); CHECK(!f.boosted);  // cooldown while still stalled
         f.tick(on_at + kBoostMaxMs + kBoostCooldownMs, false, p); CHECK(f.boosted);
-        // a LOAD-BLOCK episode keeps it on even with a normal cadence; gap mode off = =1 behaviour
+        // best5c: an open LOAD-BLOCK episode no longer holds the boost while frames render (hw22/hw23: hub 2.3 fps
+        // boosted -> 9.8 after); it boosts only once the presents stop, and drops at the first present
         Fake g; g.b.enabled = true; g.b.gap_mode = true; t = 0; p = 0;
         for (int i = 0; i < 10; ++i) g.tick(t += 33, true, ++p);
-        CHECK(g.boosted && g.b.gap_boosts == 0);
+        CHECK(!g.boosted && g.calls == 0);
+        Fake m1; m1.b.enabled = true; t = 0; p = 0;  // mode 1 (gap_mode off): same rule for its load episodes
+        for (int i = 0; i < 30; ++i) m1.tick(t += 300, true, ++p);  // a slow scene rendering inside an episode
+        CHECK(!m1.boosted && m1.calls == 0);
+        for (int k = 0; k < 25; ++k) m1.tick(t += 50, true, p);    // the presents stop (file load)
+        CHECK(m1.boosted);
+        m1.tick(t += 50, true, ++p); CHECK(!m1.boosted);           // first present: off, episode still open
+        for (int k = 0; k < 25; ++k) m1.tick(t += 50, false, p);   // no episode: mode 1 never gap-boosts
+        CHECK(!m1.boosted && m1.b.gap_boosts == 0);
         Fake h; h.b.enabled = true; t = 0; p = 0;
         h.tick(t += 33, false, ++p); h.tick(t += 5000, false, p); CHECK(!h.boosted);
+        // HW 12-23 regression: a steady slow scene (title at ~3.5 fps, 285 ms frames, polled every 50 ms by the
+        // timer thread) never boosts - a 250 ms gap rule kept FastLoad (GPU at minimum) on and halved its fps
+        {
+            Fake s; s.b.enabled = true; s.b.gap_mode = true; uint64_t st = 0, sp = 0;
+            for (int i = 0; i < 60; ++i) {
+                for (int k = 0; k < 5; ++k) s.tick(st += 50, false, sp);  // 250 ms of polls without a present
+                s.tick(st += 35, false, ++sp);                             // the 285 ms frame lands
+            }
+            CHECK(!s.boosted && s.calls == 0 && s.b.gap_boosts == 0);
+            CHECK(s.b.median_interval() == 285 && s.b.stall_threshold() == 4 * 285);
+            for (int k = 0; k < 28; ++k) s.tick(st += 50, false, sp);    // 1400 ms with no frame: a real stall
+            CHECK(s.boosted && s.b.gap_boosts == 1);
+        }
+        {   // very slow steady frames (600 ms): the threshold rises to 4x the median (2400 ms)
+            Fake s; s.b.enabled = true; s.b.gap_mode = true; uint64_t st = 0, sp = 0;
+            for (int i = 0; i < 20; ++i) s.tick(st += 600, false, ++sp);
+            CHECK(s.b.stall_threshold() == 2400);
+            s.tick(st += 1500, false, sp); CHECK(!s.boosted);
+            s.tick(st += 1000, false, sp); CHECK(s.boosted);
+        }
+        // HW 12-23 hub lock-in: a slow scene (285 ms frames) that gets slower while boosted (FastLoad = GPU at
+        // minimum -> 700 ms frames) must not latch: one real stall boosts once, every present drops it
+        {
+            Fake s; s.b.enabled = true; s.b.gap_mode = true; uint64_t st = 0, sp = 0;
+            for (int i = 0; i < 20; ++i) s.tick(st += 285, false, ++sp);
+            for (int k = 0; k < 26; ++k) s.tick(st += 50, false, sp);  // 1300 ms load hitch
+            CHECK(s.boosted);
+            int boosted_frames = 0;
+            for (int i = 0; i < 100; ++i) {
+                const uint64_t frame = s.boosted ? 700 : 285;           // boost slows the frames
+                for (uint64_t e = 50; e < frame; e += 50) s.tick(st += 50, false, sp);
+                s.tick(st += frame % 50 == 0 ? 50 : frame % 50, false, ++sp);
+                if (s.boosted) ++boosted_frames;
+            }
+            CHECK(!s.boosted && boosted_frames == 0 && s.b.gap_boosts == 1);
+        }
         // no present seen yet (before the renderer): gap mode waits for the first present (boot rule covers it)
         Fake k; k.b.enabled = true; k.b.gap_mode = true;
         k.tick(10000, false, 0); CHECK(!k.boosted);
