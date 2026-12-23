@@ -167,9 +167,63 @@ void test_env() {
     test::require(!fsbulk::on(), "override off");
     fsbulk::override_mode() = -1;
 }
+// nxmembudget NWIIU_FS_READ_DIRECT: the stream reads straight into arena guest memory; same bytes, resident pages
+// and short-read count as the chunked path; paged store / faulting range / off = not taken (caller's path runs).
+void test_read_direct() {
+    const auto data = random_bytes((2u << 20) + 777, 21);
+    const std::string bytes(data.begin(), data.end());
+    const uint32_t dest = kBase + 0x2345;
+    fsbulk::direct_override() = 1;
+    {
+        GuestMemory chunked(GmemMode::fast), direct(GmemMode::fast);
+        for (GuestMemory* m : {&chunked, &direct}) m->map(kBase, kSize, {true, true, false});
+        std::istringstream a(bytes), b(bytes);
+        const uint64_t want = data.size() + 5000;  // asks past the end: short read
+        const uint64_t got_a = fsbulk::read_stream(a, want, fsbulk::kBulkChunk, [&](const uint8_t* d, size_t n, uint64_t off) {
+            fsbulk::copy_to_guest(chunked, dest + static_cast<uint32_t>(off), d, n, 0, true);
+        });
+        uint64_t got_b = 0;
+        const uint64_t before = fsbulk::direct_reads().load();
+        test::require(fsbulk::read_direct(direct, b, dest, want, 0, got_b), "arena: direct path taken");
+        test::require(fsbulk::direct_reads().load() == before + 1, "direct read counted");
+        test::require(got_a == data.size() && got_b == data.size(), "same short-read count");
+        test::require(guest(chunked, kBase, kSize) == guest(direct, kBase, kSize), "direct = chunked, whole region");
+        test::require(chunked.resident_bytes() == direct.resident_bytes(), "same resident pages");
+    }
+    {
+        GuestMemory paged(GmemMode::legacy);  // Switch NRO without a window: no contiguous span
+        paged.map(kBase, kSize, {true, true, false});
+        std::istringstream in(bytes);
+        uint64_t got = 0;
+        test::require(!fsbulk::read_direct(paged, in, dest, data.size(), 0, got), "paged store: not taken");
+        test::require(in.tellg() == 0, "stream untouched when not taken");
+    }
+    {
+        GuestMemory m(GmemMode::fast);  // 64 KiB writable then a read-only page: the range would fault
+        m.map(kBase, 0x10000, {true, true, false});
+        m.map(kBase + 0x10000, 0x1000, {true, false, false});
+        std::istringstream in(bytes);
+        uint64_t got = 0;
+        test::require(!fsbulk::read_direct(m, in, kBase + 0x100, 0x10000, 0, got), "faulting range: not taken");
+        test::require(in.tellg() == 0 && guest(m, kBase, 0x10000) == std::vector<uint8_t>(0x10000, 0),
+                      "nothing written, stream untouched");
+    }
+    {
+        GuestMemory m(GmemMode::fast);
+        m.map(kBase, kSize, {true, true, false});
+        std::istringstream in(bytes);
+        uint64_t got = 0;
+        fsbulk::direct_override() = 0;
+        test::require(!fsbulk::read_direct(m, in, dest, 100, 0, got), "word off: not taken");
+        fsbulk::direct_override() = 1;
+        test::require(!fsbulk::read_direct(m, in, dest, 0, 0, got), "zero bytes: not taken");
+    }
+    fsbulk::direct_override() = -1;
+}
 }  // namespace
 
 int main() {
+    test_read_direct();
     test_same_bytes();
     test_fault_keeps_partial_write();
     test_trace_env_falls_back();
