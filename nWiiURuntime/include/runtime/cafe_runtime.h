@@ -10,8 +10,10 @@
 #include "runtime/pad_latch.h"
 #include "runtime/stick_dpad.h"
 #include "runtime/vpad_input.h"
+#include "runtime/ax_offload.h"
 
 #include <array>
+#include <exception>
 #include <atomic>
 #include <string_view>
 #include <mutex>
@@ -27,6 +29,7 @@ struct AxCapture;
 class CafeRuntime {
 public:
     explicit CafeRuntime(ExecutionImage& image);
+    ~CafeRuntime();
     void attach_machine(Machine& machine) {
         machine_ = &machine;
         gx2_.attach_machine(machine);
@@ -74,6 +77,30 @@ public:
                                 uint32_t function, uint32_t user_data) const;
     void begin_audio_callback(AudioCallbackStage stage, uint32_t data);
     void end_audio_callback(AudioCallbackStage stage, uint32_t data);
+    // fable-L2 NWIIU_NX_AUDIO_OFFLOAD (default off; runtime/ax_offload.h). Per AX frame the guest thread only
+    // snapshots the playing voices, moves their positions / ramps in closed form and copies finished planes; the
+    // sample decode and the bus mix run on a worker thread (mode thread: the mix of frame n is carried by frame
+    // n + delay) or on the guest thread (mode lean: same frame, same guest memory as the stock mix). Planes that
+    // are silent and already zero in guest memory are not rewritten. Guest callbacks and their order are untouched.
+    // Call before the first AX frame (tests); the constructor reads the env words.
+    void set_ax_offload(axoff::Mode mode, uint32_t delay_frames = axoff::kDefaultDelay, bool verify = false);
+    axoff::Mode ax_offload_mode() const;
+    struct AxOffloadStats {
+        uint64_t frames{};          // AX frames through the offload path
+        uint64_t waits{};           // frames where the guest thread blocked for the worker
+        uint64_t wait_ns{};         // guest-thread time inside the worker join (spin + block)
+        uint64_t mix_ns{};          // decode + bus mix time (worker thread, or guest thread in mode lean)
+        uint64_t planes_written{};  // guest-memory plane writes
+        uint64_t planes_skipped{};  // silent planes left as they were
+        uint64_t fast_voices{};     // voice frames advanced in closed form
+        uint64_t slow_voices{};     // voice frames advanced sample by sample (near an end / loop point)
+        uint64_t verify_failures{}; // NWIIU_NX_AUDIO_OFFLOAD_VERIFY: a skipped plane was not zero in guest memory
+    };
+    AxOffloadStats ax_offload_stats() const;
+    // Finishes every posted mix job and folds the worker's ADPCM history back into the voices (savestate, tests).
+    void ax_offload_sync();
+    // Hash of every AX voice's host state (tests; `decode_state` adds the ADPCM history / predictor).
+    uint64_t ax_voice_digest(bool decode_state) const;
     void set_vpad_input(VpadInput input);
     void set_vpad_buttons(uint32_t buttons);
     void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
@@ -144,6 +171,23 @@ private:
     AxVoice& ax_voice(uint32_t address);
     void trace_audio_voice(const char* operation, const CPUContext& cpu, const AxVoice& voice);
     int16_t decode_audio_sample(AxVoice& voice);
+    static int16_t ax_decode_sample(const GuestMemory& memory, AxVoice& voice);
+    static bool ax_advance_voice(const GuestMemory& memory, AxVoice& voice);
+    struct AxMixJob;
+    struct AxOffloadState;
+    static void ax_run_mix_job(const GuestMemory& memory, AxMixJob& job, AxOffloadState& state);
+    bool ax_advance_voice_params(AxVoice& voice);
+    void ax_offload_begin();
+    void ax_offload_finish(size_t device);
+    void ax_offload_clear(size_t device);
+    void ax_offload_restart();
+    void ax_offload_guest_aux(uint32_t data);
+    void ax_offload_verify_zero(uint32_t samples);
+    bool ax_offload_host_final() const;
+    uint32_t ax_offload_final_count() const;
+    const std::array<std::array<int32_t, 144>, 2>& ax_offload_final_planes() const;
+    uint32_t ax_off_delay() const;
+    bool ax_off_verify() const;
     bool advance_audio_voice(AxVoice& voice);
     void skip_audio_header(AxVoice& voice);
     bool advance_audio_voice_silent(AxVoice& voice);
@@ -177,6 +221,9 @@ private:
     std::shared_ptr<AxCapture> audio_capture_;
     std::atomic<uint64_t> ax_null_voice_calls_{0};  // best5d
     std::array<AxVoice, 96> ax_voices_{};
+    // fable-L2: the guest (re)set this voice's ADPCM history / predictor since the last mix snapshot.
+    std::array<bool, 96> ax_decode_reset_{};
+    std::unique_ptr<AxOffloadState> ax_off_;
     std::array<std::array<int16_t, kAudioFrameSamples>, 256> audio_frames_{};  // nxaudio3: 64 -> 256 (768 ms; adaptive pacing queues up to 250 per swap)
     size_t audio_read_{};
     size_t audio_write_{};

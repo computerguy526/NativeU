@@ -366,6 +366,7 @@ void CafeCoreinit::state_io(state::Archive& ar) {
 // ---- Cafe runtime (AX, VPAD edges, proc_ui, padscore, act, GX2) -----------
 
 void CafeRuntime::state_io(state::Archive& ar) {
+    ax_offload_sync();  // fable-L2: the worker's ADPCM history back into ax_voices_ before it is saved / replaced
     ar.fields(final_mix_callbacks_, device_upsample_stages_, aux_callbacks_, aux_return_volume_,
               aux_processed_, audio_generation_, app_frame_callbacks_, frame_callback_,
               exceed_callback_, drcvs_mode_, audio_protect_depth_, audio_sample_phase_,
@@ -373,6 +374,7 @@ void CafeRuntime::state_io(state::Archive& ar) {
               stick_state_, kpad_pro_dpad_state_, vpad_last_buttons_);
     if (ar.loading()) {
         audio_read_ = audio_write_ = audio_count_ = 0;
+        ax_offload_restart();
     }
     ar.section("proc_ui");
     proc_ui_.state_io(ar);

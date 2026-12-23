@@ -23,7 +23,9 @@
 #include <iostream>
 #include <fstream>
 #include <chrono>
+#include <span>
 #include <stdexcept>
+#include <exception>
 #include <string>
 #include <vector>
 #include <memory>
@@ -213,6 +215,84 @@ void write_ax_plane(GuestMemory& memory, uint32_t address, const AxPlane& sample
 }
 }
 
+// fable-L2 NWIIU_NX_AUDIO_OFFLOAD: types (the path itself follows finish_audio_device below)
+namespace {
+constexpr uint32_t kAxPlanes = 56;  // TV 4 buses x 6 channels, DRC 2 x 4 buses x 4 channels
+constexpr uint32_t ax_plane_id(uint32_t slot, uint32_t bus, uint32_t channel) {
+    return slot == 0 ? bus * 6 + channel : 24 + (slot - 1) * 16 + bus * 4 + channel;
+}
+constexpr uint32_t ax_plane_address(uint32_t device, uint32_t id, uint32_t bus, uint32_t channel) {
+    return bus == 0 ? kAxFinalMixData[device] + kAxSamplesOffset +
+                          (id * kAxChannels[device] + channel) * kAxSampleStride
+                    : ax_aux_data(device, id, bus - 1) + kAxSamplesOffset + channel * kAxSampleStride;
+}
+using AxRaw = std::array<uint32_t, kAxSamples>;  // big-endian words, as stored in guest memory
+constexpr AxRaw kAxZeroRaw{};
+std::span<const uint8_t> ax_raw_bytes(const AxRaw& raw) {
+    return {reinterpret_cast<const uint8_t*>(raw.data()), sizeof(raw)};
+}
+uint64_t ax_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+
+struct CafeRuntime::AxMixJob {
+    struct Entry {
+        uint8_t index{};
+        bool reset{};  // take the ADPCM history / predictor from `voice`, not from the mixer's chain
+        AxVoice voice;
+    };
+    uint16_t renderer_samples{};
+    uint32_t count{};
+    std::array<Entry, 96> voices;
+    uint64_t nonzero{};                // out: bit per plane
+    std::array<AxRaw, kAxPlanes> raw;  // out: valid where `nonzero`
+    std::exception_ptr error;          // out: a guest fault raised by a sample read
+};
+
+struct CafeRuntime::AxOffloadState {
+    axoff::Mode mode{axoff::Mode::off};
+    uint32_t delay{axoff::kDefaultDelay};
+    bool verify{};
+    CafeRuntime* owner{};
+    // mixer side (worker thread; guest thread in mode lean)
+    struct Decode {
+        std::array<int16_t, 2> previous{};
+        uint16_t pred_scale{};
+    };
+    std::array<Decode, 96> chain{};
+    std::array<std::array<int64_t, kAxSamples>, kAxPlanes> accumulator;
+    std::atomic<uint64_t> mix_ns{0};
+    // guest side
+    axoff::Pipeline<AxMixJob, axoff::kRing> pipe;
+    uint64_t next_seq{};
+    uint64_t valid_from{};          // jobs before this were posted for an earlier AXInit / savestate
+    const AxMixJob* current{};      // the mix this AX frame carries (null = silence)
+    uint64_t known_zero{};          // bit per plane: guest memory holds zeros there
+    std::array<AxPlane, 2> final_planes{};  // TV channels 0/1 as finish left them
+    uint32_t final_count{kAxSamples};
+    bool guest_final{true};         // the TV buffer may differ from final_planes (guest final-mix callback / no finish yet)
+    std::atomic<uint64_t> frames{0}, waits{0}, wait_ns{0}, planes_written{0}, planes_skipped{0}, fast_voices{0},
+        slow_voices{0}, verify_failures{0};
+    uint32_t report_every{};        // AX frames between `nxaudio6: offload` lines (0 = none; set from the env word)
+    uint64_t report_voices{};
+    AxOffloadStats report_last{};
+
+    static void run(void* context, AxMixJob& job) {
+        auto& state = *static_cast<AxOffloadState*>(context);
+        const uint64_t t0 = ax_now_ns();
+        try {
+            ax_run_mix_job(state.owner->image_.memory, job, state);
+        } catch (...) {
+            job.error = std::current_exception();
+        }
+        state.mix_ns.fetch_add(ax_now_ns() - t0, std::memory_order_relaxed);
+    }
+};
+
+CafeRuntime::~CafeRuntime() = default;
+
 void CafeRuntime::set_vpad_input(VpadInput input) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_ = input;
@@ -347,6 +427,20 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     }
     if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_CAPTURE_DIR"); path && *path)
         audio_capture_ = std::make_shared<AxCapture>(path);
+    // fable-L2 NWIIU_NX_AUDIO_OFFLOAD (runtime/ax_offload.h); the capture diagnostics need the stock mix.
+    if (const axoff::Mode mode = axoff::parse_mode(NWII_CACHED_GETENV("NWIIU_NX_AUDIO_OFFLOAD"));
+        mode != axoff::Mode::off) {
+        if (audio_capture_) {
+            std::fprintf(stderr, "nxaudio6: offload refused (NWIIU_AUDIO_CAPTURE_DIR set)\n");
+        } else {
+            const char* verify = NWII_CACHED_GETENV("NWIIU_NX_AUDIO_OFFLOAD_VERIFY");
+            set_ax_offload(mode, axoff::parse_delay(NWII_CACHED_GETENV("NWIIU_NX_AUDIO_OFFLOAD_DELAY")),
+                           verify != nullptr && verify[0] == '1');
+            std::fprintf(stderr, "nxaudio6: offload mode=%s delay=%u verify=%u\n", axoff::mode_name(mode),
+                         mode == axoff::Mode::thread ? ax_off_delay() : 0u, ax_off_verify() ? 1u : 0u);
+            ax_off_->report_every = 2000;
+        }
+    }
     image_.memory.map(kAxAuxBase, 9 * kAxAuxStride, {true, true, false});
     proc_ui_.register_handlers(*this);
     padscore_.register_handlers(*this);
@@ -406,6 +500,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         });
     const auto init_audio = [this](CPUContext&, GuestMemory&) {
         ax_voices_.fill({});
+        ax_offload_restart();
         exceed_callback_ = 0;
         audio_renderer_samples_ = 96; // AXInit defaults to the 32 kHz renderer.
         device_upsample_stages_.clear();
@@ -458,6 +553,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXQuit",
         [this](CPUContext&, GuestMemory&) {
             ax_voices_.fill({});
+            ax_offload_restart();
             exceed_callback_ = 0;
             aux_callbacks_.clear();
             ++audio_generation_;
@@ -473,6 +569,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                     continue;
                 }
                 state = {};
+                ax_decode_reset_[index] = true;
                 state.acquired = true;
                 const uint32_t voice = kAxVoiceBase + index * kAxVoiceSize;
                 for (uint32_t offset = 0; offset < kAxVoiceSize; ++offset) {
@@ -504,6 +601,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                     continue;
                 }
                 state = {};
+                ax_decode_reset_[index] = true;
                 state.acquired = true;
                 const uint32_t voice = kAxVoiceBase + index * kAxVoiceSize;
                 for (uint32_t offset = 0; offset < kAxVoiceSize; ++offset) {
@@ -531,6 +629,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
             voice = {};
+            ax_decode_reset_[static_cast<size_t>(&voice - ax_voices_.data())] = true;
             memory.write32(cpu.gpr[3] + 4, 0, cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -885,6 +984,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.read16(cpu.gpr[4] + 0x24, cpu.pc));
             voice.previous[1] = static_cast<int16_t>(
                 memory.read16(cpu.gpr[4] + 0x26, cpu.pc));
+            ax_decode_reset_[static_cast<size_t>(&voice - ax_voices_.data())] = true;
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -1986,28 +2086,28 @@ void CafeRuntime::trace_audio_voice(const char* operation, const CPUContext& cpu
         voice.sample_data, voice.current_offset, voice.end_offset, voice.loop_offset, voice.loop_count);
 }
 
-int16_t CafeRuntime::decode_audio_sample(AxVoice& voice) {
+int16_t CafeRuntime::ax_decode_sample(const GuestMemory& memory, AxVoice& voice) {
     if (voice.sample_data == 0) {
         return 0;
     }
     if (voice.format == 0x0A) {
         return static_cast<int16_t>(
-            image_.memory.read16(voice.sample_data + voice.current_offset * 2, 0));
+            memory.read16(voice.sample_data + voice.current_offset * 2, 0));
     }
     if (voice.format == 0x19) {
         return static_cast<int16_t>(
-            image_.memory.read8(voice.sample_data + voice.current_offset, 0) << 8);
+            memory.read8(voice.sample_data + voice.current_offset, 0) << 8);
     }
     if (voice.format != 0) {
         return 0;
     }
     if ((voice.current_offset & 0xF) < 2) {
         voice.pred_scale =
-            image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
+            memory.read8(voice.sample_data + voice.current_offset / 2, 0);
         voice.current_offset += 2;
     }
     const uint8_t packed =
-        image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
+        memory.read8(voice.sample_data + voice.current_offset / 2, 0);
     int32_t nibble =
         (voice.current_offset & 1) == 0 ? packed >> 4 : packed & 0xF;
     if (nibble >= 8) {
@@ -2021,6 +2121,10 @@ int16_t CafeRuntime::decode_audio_sample(AxVoice& voice) {
          11);
     return static_cast<int16_t>(
         std::clamp(decoded, int32_t{INT16_MIN}, int32_t{INT16_MAX}));
+}
+
+int16_t CafeRuntime::decode_audio_sample(AxVoice& voice) {
+    return ax_decode_sample(image_.memory, voice);
 }
 
 bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
@@ -2295,6 +2399,527 @@ void CafeRuntime::finish_audio_device(size_t device) {
         audio_capture_->planes("tv-prefinal", image_.memory, kAxFinalMixData[0] + kAxSamplesOffset, count, count * 1000 / 3);
 }
 
+// ---- fable-L2 (2026-12-23) NWIIU_NX_AUDIO_OFFLOAD (runtime/ax_offload.h) -------------------------------------
+// hw40: the AX mix cost 5 (hub) / 8 (level) ms per video frame on the guest thread, and most of it was not sound:
+// 56 bus planes cleared, clamped and byte-swapped into guest memory per AX frame, 14 final-mix channels read,
+// resampled and written back, for 2-4 playing voices. This path splits the frame:
+//   guest thread, AX "begin" stage:  snapshot the playing voices (by value), move their offsets / loop state /
+//       volume and mix ramps in closed form (exactly what the stock mix leaves behind; the guest reads them),
+//       hand the snapshot to the mixer, copy the finished planes of frame n - delay into guest memory.
+//   mixer (worker thread, or the guest thread in mode lean):  decode + resample + bus mix of the snapshot, with
+//       the stock arithmetic; only the buses a voice feeds are touched.
+// A plane that is silent and known to be zero in guest memory is not rewritten ("known": the host wrote zeros and
+// no guest aux / final-mix callback has been handed that buffer since). The guest's callbacks, their arguments
+// and their order are those of the stock path; in mode thread the samples they see are `delay` AX frames old.
+void CafeRuntime::set_ax_offload(axoff::Mode mode, uint32_t delay_frames, bool verify) {
+    ax_off_.reset();
+    ax_decode_reset_.fill(true);
+    if (mode == axoff::Mode::off) return;
+    ax_off_ = std::make_unique<AxOffloadState>();
+    ax_off_->mode = mode;
+    ax_off_->delay = std::clamp<uint32_t>(delay_frames, 1, axoff::kMaxDelay);
+    ax_off_->verify = verify;
+    ax_off_->owner = this;
+}
+
+axoff::Mode CafeRuntime::ax_offload_mode() const { return ax_off_ ? ax_off_->mode : axoff::Mode::off; }
+uint32_t CafeRuntime::ax_off_delay() const { return ax_off_ ? ax_off_->delay : 0; }
+bool CafeRuntime::ax_off_verify() const { return ax_off_ && ax_off_->verify; }
+
+CafeRuntime::AxOffloadStats CafeRuntime::ax_offload_stats() const {
+    AxOffloadStats stats;
+    if (!ax_off_) return stats;
+    const auto get = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
+    stats.frames = get(ax_off_->frames);
+    stats.waits = get(ax_off_->waits);
+    stats.wait_ns = get(ax_off_->wait_ns);
+    stats.mix_ns = get(ax_off_->mix_ns);
+    stats.planes_written = get(ax_off_->planes_written);
+    stats.planes_skipped = get(ax_off_->planes_skipped);
+    stats.fast_voices = get(ax_off_->fast_voices);
+    stats.slow_voices = get(ax_off_->slow_voices);
+    stats.verify_failures = get(ax_off_->verify_failures);
+    return stats;
+}
+
+uint64_t CafeRuntime::ax_voice_digest(bool decode_state) const {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    const auto add = [&](uint64_t value) {
+        hash ^= value;
+        hash *= 0x100000001B3ull;
+    };
+    for (const AxVoice& voice : ax_voices_) {
+        add(voice.acquired | voice.playing << 1 | voice.looping << 2 | voice.streaming << 3 |
+            voice.protected_state << 4);
+        add(voice.format);
+        add(voice.volume);
+        add(static_cast<uint16_t>(voice.volume_delta));
+        for (const uint32_t v : {voice.data, voice.sample_data, voice.loop_data, voice.end_data, voice.loop_offset,
+                                 voice.end_offset, voice.current_offset, voice.loop_count, voice.ratio,
+                                 voice.fraction})
+            add(v);
+        for (const int16_t v : voice.coefficients) add(static_cast<uint16_t>(v));
+        add(voice.loop_pred_scale);
+        for (const int16_t v : voice.loop_previous) add(static_cast<uint16_t>(v));
+        if (decode_state) {
+            add(voice.pred_scale);
+            for (const int16_t v : voice.previous) add(static_cast<uint16_t>(v));
+        }
+        for (const auto& device : voice.mix)
+            for (const auto& id : device)
+                for (const auto& channel : id)
+                    for (uint32_t bus = 0; bus < 4; ++bus) {
+                        add(channel.volume[bus]);
+                        add(static_cast<uint16_t>(channel.delta[bus]));
+                    }
+    }
+    return hash;
+}
+
+void CafeRuntime::ax_offload_sync() {
+    if (!ax_off_ || ax_off_->mode != axoff::Mode::thread) return;
+    auto& off = *ax_off_;
+    off.pipe.drain();
+    for (size_t index = 0; index < ax_voices_.size(); ++index) {
+        if (ax_decode_reset_[index]) continue;  // the guest's values are newer than the chain's
+        ax_voices_[index].previous = off.chain[index].previous;
+        ax_voices_[index].pred_scale = off.chain[index].pred_scale;
+        ax_decode_reset_[index] = true;  // equal now; the next snapshot reloads the chain from the voice
+    }
+}
+
+// AXInit / AXQuit / savestate load: mixes still in the pipeline belong to the old voices, and guest memory may
+// have been replaced.
+void CafeRuntime::ax_offload_restart() {
+    ax_decode_reset_.fill(true);
+    if (!ax_off_) return;
+    auto& off = *ax_off_;
+    if (off.mode == axoff::Mode::thread) off.pipe.drain();
+    off.valid_from = off.next_seq;
+    off.current = nullptr;
+    off.known_zero = 0;
+    off.guest_final = true;
+}
+
+// The stock advance_audio_voice without the capture diagnostics (mixer side).
+bool CafeRuntime::ax_advance_voice(const GuestMemory& memory, AxVoice& voice) {
+    const int16_t sample = ax_decode_sample(memory, voice);
+    voice.previous[1] = voice.previous[0];
+    voice.previous[0] = sample;
+    if (voice.current_offset ==
+        ax_relative_offset(voice.end_data, voice.end_offset, voice.sample_data, voice.format)) {
+        ++voice.loop_count;
+        if (!voice.looping) {
+            voice.playing = false;
+            return false;
+        }
+        voice.current_offset = voice.loop_offset;
+        voice.sample_data = voice.loop_data;
+        voice.pred_scale = voice.loop_pred_scale;
+        if (!voice.streaming) {
+            voice.previous = voice.loop_previous;
+        }
+        return true;
+    }
+    ++voice.current_offset;
+    if (voice.format == 0 && (voice.current_offset & 0xF) < 2) {
+        voice.pred_scale = memory.read8(voice.sample_data + voice.current_offset / 2, 0);
+        voice.current_offset += 2;
+    }
+    return true;
+}
+
+// Decode + resample + bus mix of one snapshot: the voice loop of mix_audio_frame on copies of the voices.
+void CafeRuntime::ax_run_mix_job(const GuestMemory& memory, AxMixJob& job, AxOffloadState& state) {
+    uint64_t touched = 0;
+    const uint32_t renderer = job.renderer_samples;
+    for (uint32_t entry = 0; entry < job.count; ++entry) {
+        AxVoice& voice = job.voices[entry].voice;
+        auto& chain = state.chain[job.voices[entry].index];
+        if (!job.voices[entry].reset) {
+            voice.previous = chain.previous;
+            voice.pred_scale = chain.pred_scale;
+        }
+        std::array<int64_t, kAxSamples> voice_samples;
+        uint32_t voice_sample_count = 0;
+        for (uint32_t sample_index = 0; sample_index < renderer && voice.playing; ++sample_index) {
+            const int16_t decoded = ax_decode_sample(memory, voice);
+            const int64_t sample = static_cast<int64_t>(decoded) * voice.volume / 0x8000;
+            voice_samples[sample_index] = sample;
+            ++voice_sample_count;
+            voice.volume = static_cast<uint16_t>(std::clamp<int32_t>(
+                static_cast<int32_t>(voice.volume) + voice.volume_delta, 0, UINT16_MAX));
+            voice.fraction += voice.ratio;
+            while (voice.fraction >= 0x10000 && voice.playing) {
+                voice.fraction -= 0x10000;
+                ax_advance_voice(memory, voice);
+            }
+        }
+        chain.previous = voice.previous;
+        chain.pred_scale = voice.pred_scale;
+        for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+            for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    auto& mix = voice.mix[device][id][channel];
+                    for (uint32_t bus = 0; bus < 4; ++bus) {
+                        auto& gain = mix.volume[bus];
+                        const int16_t delta = mix.delta[bus];
+                        if (gain == 0 && delta == 0) continue;
+                        const uint32_t plane = ax_plane_id(ax_slot(device, id), bus, channel);
+                        auto& output = state.accumulator[plane];
+                        if ((touched >> plane & 1) == 0) {
+                            output.fill(0);
+                            touched |= uint64_t{1} << plane;
+                        }
+                        for (uint32_t i = 0; i < voice_sample_count; ++i) {
+                            output[i] += voice_samples[i] * gain / 0x8000;
+                            gain = static_cast<uint16_t>(std::clamp<int32_t>(
+                                static_cast<int32_t>(gain) + delta, 0, UINT16_MAX));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    job.nonzero = 0;
+    for (uint32_t plane = 0; plane < kAxPlanes; ++plane) {
+        if ((touched >> plane & 1) == 0) continue;
+        const auto& input = state.accumulator[plane];
+        AxRaw& raw = job.raw[plane];
+        uint32_t any = 0;
+        for (uint32_t i = 0; i < kAxSamples; ++i) {
+            const auto value = static_cast<uint32_t>(
+                static_cast<int32_t>(std::clamp<int64_t>(input[i], INT32_MIN, INT32_MAX)));
+            any |= value;
+            raw[i] = NWII_BSWAP32(value);
+        }
+        if (any != 0) job.nonzero |= uint64_t{1} << plane;
+    }
+}
+
+// What one AX frame of the stock mix does to a playing voice, without its samples: offset, loop state, playing
+// flag, SRC fraction, volume and mix ramps. Closed form while the frame stays clear of the end / loop point
+// (returns true), sample by sample otherwise.
+bool CafeRuntime::ax_advance_voice_params(AxVoice& voice) {
+    const uint32_t renderer = audio_renderer_samples_;
+    uint32_t steps = 0;
+    bool fast = false;
+    if (voice.playing && voice.fraction < 0x10000 && voice.ratio < 0x80000000u &&
+        (voice.format != 0 || voice.sample_data != 0)) {
+        const uint64_t total = uint64_t{voice.fraction} + uint64_t{renderer} * voice.ratio;
+        const uint64_t advances = total >> 16;
+        const uint32_t end =
+            ax_relative_offset(voice.end_data, voice.end_offset, voice.sample_data, voice.format);
+        uint64_t first = voice.current_offset;
+        uint64_t last;
+        if (voice.format != 0) {
+            last = first + advances;
+        } else {
+            // ADPCM: 14 sample nibbles after 2 header nibbles in every 16
+            if (renderer != 0 && (first & 0xF) < 2) first += 2;
+            if ((first & 0xF) < 2) {
+                last = UINT64_MAX;  // no sample this frame and parked on a header: not a fast case
+            } else {
+                const uint64_t nibble = (first >> 4) * 14 + (first & 0xF) - 2 + advances;
+                last = (nibble / 14) * 16 + nibble % 14 + 2;
+            }
+        }
+        // the offsets compared with the end point this frame are first .. last - 1
+        if (last <= UINT32_MAX && (end < first || end >= last)) {
+            voice.current_offset = static_cast<uint32_t>(last);
+            voice.fraction = static_cast<uint32_t>(total & 0xFFFF);
+            steps = renderer;
+            fast = true;
+        }
+    }
+    if (!fast) {
+        for (uint32_t sample_index = 0; sample_index < renderer && voice.playing; ++sample_index) {
+            skip_audio_header(voice);  // decode_audio_sample's side effect
+            ++steps;
+            voice.fraction += voice.ratio;
+            while (voice.fraction >= 0x10000 && voice.playing) {
+                voice.fraction -= 0x10000;
+                advance_audio_voice_silent(voice);
+            }
+        }
+    }
+    // a constant delta clamps the same way in one step as in `steps`
+    voice.volume = static_cast<uint16_t>(std::clamp<int64_t>(
+        static_cast<int64_t>(voice.volume) + static_cast<int64_t>(voice.volume_delta) * steps, 0, UINT16_MAX));
+    for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+        for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+            for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                auto& mix = voice.mix[device][id][channel];
+                for (uint32_t bus = 0; bus < 4; ++bus) {
+                    if (mix.delta[bus] == 0) continue;
+                    mix.volume[bus] = static_cast<uint16_t>(std::clamp<int64_t>(
+                        static_cast<int64_t>(mix.volume[bus]) + static_cast<int64_t>(mix.delta[bus]) * steps, 0,
+                        UINT16_MAX));
+                }
+            }
+        }
+    }
+    return fast;
+}
+
+void CafeRuntime::ax_offload_begin() {
+    auto& off = *ax_off_;
+    const bool threaded = off.mode == axoff::Mode::thread;
+    const uint64_t seq = off.next_seq++;
+    AxMixJob& job = off.pipe.slot(seq);
+    job.renderer_samples = audio_renderer_samples_;
+    job.count = 0;
+    job.error = nullptr;
+    uint32_t fast = 0, slow = 0;
+    for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
+        auto& voice = ax_voices_[index];
+        if (!voice.acquired || !voice.playing) continue;
+        auto& entry = job.voices[job.count++];
+        entry.index = static_cast<uint8_t>(index);
+        entry.reset = !threaded || ax_decode_reset_[index];
+        entry.voice = voice;
+        ax_decode_reset_[index] = false;
+        (ax_advance_voice_params(voice) ? fast : slow) += 1;
+        const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
+        image_.memory.write32(address + 4, voice.playing, 0);
+        image_.memory.write32(address + 0x40,
+            ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
+    }
+    off.frames.fetch_add(1, std::memory_order_relaxed);
+    off.fast_voices.fetch_add(fast, std::memory_order_relaxed);
+    off.slow_voices.fetch_add(slow, std::memory_order_relaxed);
+
+    const AxMixJob* result = nullptr;
+    if (!threaded) {
+        const uint64_t t0 = ax_now_ns();
+        ax_run_mix_job(image_.memory, job, off);
+        off.mix_ns.fetch_add(ax_now_ns() - t0, std::memory_order_relaxed);
+        // same frame: the voices keep the ADPCM history the stock mix would have left
+        for (uint32_t entry = 0; entry < job.count; ++entry) {
+            auto& voice = ax_voices_[job.voices[entry].index];
+            voice.previous = job.voices[entry].voice.previous;
+            voice.pred_scale = job.voices[entry].voice.pred_scale;
+        }
+        result = &job;
+    } else {
+        if (!off.pipe.started()) off.pipe.start(&AxOffloadState::run, &off);
+        off.pipe.post();
+        if (seq >= off.valid_from + off.delay) {
+            const uint64_t want = seq - off.delay;
+            if (off.pipe.done() <= want) {
+                const uint64_t t0 = ax_now_ns();
+                if (off.pipe.wait(want)) off.waits.fetch_add(1, std::memory_order_relaxed);
+                off.wait_ns.fetch_add(ax_now_ns() - t0, std::memory_order_relaxed);
+            }
+            result = &off.pipe.slot(want);
+            if (result->error) {
+                // a guest fault in a sample read: raise it on the guest thread, as the stock mix would
+                const std::exception_ptr error = result->error;
+                off.current = nullptr;
+                std::rethrow_exception(error);
+            }
+        }
+    }
+    off.current = result;
+
+    uint32_t written = 0, skipped = 0;
+    for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+        for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+            const uint32_t slot = ax_slot(device, id);
+            for (uint32_t bus = 0; bus < 4; ++bus) {
+                const uint32_t base = bus == 0 ? kAxFinalMixData[device] : ax_aux_data(device, id, bus - 1);
+                if (bus != 0) {
+                    image_.memory.write32(base + kAxAuxInfo, kAxChannels[device], 0);
+                    image_.memory.write32(base + kAxAuxInfo + 4, audio_renderer_samples_, 0);
+                }
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    const uint32_t samples = ax_plane_address(device, id, bus, channel);
+                    if (bus != 0) image_.memory.write32(base + channel * 4, samples, 0);
+                    const uint32_t plane = ax_plane_id(slot, bus, channel);
+                    const uint64_t bit = uint64_t{1} << plane;
+                    if (result != nullptr && (result->nonzero & bit) != 0) {
+                        image_.memory.write_bytes(samples, ax_raw_bytes(result->raw[plane]), 0);
+                        off.known_zero &= ~bit;
+                        ++written;
+                    } else if ((off.known_zero & bit) != 0) {
+                        ++skipped;
+                        if (off.verify) ax_offload_verify_zero(samples);
+                    } else {
+                        image_.memory.write_bytes(samples, ax_raw_bytes(kAxZeroRaw), 0);
+                        off.known_zero |= bit;
+                        ++written;
+                    }
+                }
+            }
+        }
+    }
+    off.planes_written.fetch_add(written, std::memory_order_relaxed);
+    off.planes_skipped.fetch_add(skipped, std::memory_order_relaxed);
+    off.report_voices += job.count;
+    if (off.report_every != 0 && (seq + 1) % off.report_every == 0) {
+        // per AX frame since the last line (2000 AX frames = 6 s of sound)
+        const AxOffloadStats now = ax_offload_stats();
+        const AxOffloadStats& last = off.report_last;
+        const double n = static_cast<double>(off.report_every);
+        std::fprintf(stderr,
+            "nxaudio6: offload mode=%s delay=%u ax_frames=%llu voices/f=%.1f slow/f=%.2f planes_written/f=%.1f "
+            "skipped/f=%.1f waits=%llu wait_us/f=%.1f mix_us/f=%.1f verify_fail=%llu\n",
+            axoff::mode_name(off.mode), threaded ? off.delay : 0u, static_cast<unsigned long long>(now.frames),
+            static_cast<double>(off.report_voices) / n, static_cast<double>(now.slow_voices - last.slow_voices) / n,
+            static_cast<double>(now.planes_written - last.planes_written) / n,
+            static_cast<double>(now.planes_skipped - last.planes_skipped) / n,
+            static_cast<unsigned long long>(now.waits - last.waits),
+            static_cast<double>(now.wait_ns - last.wait_ns) / 1e3 / n,
+            static_cast<double>(now.mix_ns - last.mix_ns) / 1e3 / n,
+            static_cast<unsigned long long>(now.verify_failures));
+        off.report_last = now;
+        off.report_voices = 0;
+    }
+}
+
+void CafeRuntime::ax_offload_verify_zero(uint32_t samples) {
+    AxRaw raw;
+    image_.memory.read_bytes(samples, {reinterpret_cast<uint8_t*>(raw.data()), sizeof(raw)}, 0);
+    if (raw == kAxZeroRaw) return;
+    const uint64_t n = ax_off_->verify_failures.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8) std::fprintf(stderr, "nxaudio6: VERIFY-FAIL plane %08X is not zero (#%llu)\n", samples,
+                            static_cast<unsigned long long>(n + 1));
+}
+
+// A guest aux callback is about to get this buffer: its planes are the guest's from here on.
+void CafeRuntime::ax_offload_guest_aux(uint32_t data) {
+    for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+        for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+            for (uint32_t bus = 0; bus < 3; ++bus) {
+                if (ax_aux_data(device, id, bus) != data) continue;
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel)
+                    ax_off_->known_zero &= ~(uint64_t{1} << ax_plane_id(ax_slot(device, id), bus + 1, channel));
+            }
+        }
+    }
+}
+
+bool CafeRuntime::ax_offload_host_final() const { return !ax_off_->guest_final; }
+uint32_t CafeRuntime::ax_offload_final_count() const { return ax_off_->final_count; }
+const std::array<std::array<int32_t, 144>, 2>& CafeRuntime::ax_offload_final_planes() const {
+    return ax_off_->final_planes;
+}
+
+// finish_audio_device with the main plane taken from the mix result instead of guest memory (nothing writes it
+// between the begin stage and here), and nothing done for a channel that is silent with no aux return, or that
+// neither a guest final-mix callback nor the host capture will read.
+void CafeRuntime::ax_offload_finish(size_t device) {
+    auto& off = *ax_off_;
+    const auto configured = device_upsample_stages_.find(static_cast<uint32_t>(device));
+    const bool before_final = configured == device_upsample_stages_.end() || configured->second == 0;
+    const uint32_t count = before_final ? kAxSamples : audio_renderer_samples_;
+    image_.memory.write16(kAxFinalMixData[device] + 6, static_cast<uint16_t>(count), 0);
+    uint32_t written = 0, skipped = 0;
+    const bool observed = final_mix_callbacks_[device] != 0;  // guest code reads the buffer after this
+    for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+        const uint32_t slot = ax_slot(static_cast<uint32_t>(device), id);
+        const bool any_return = aux_processed_[slot][0] || aux_processed_[slot][1] || aux_processed_[slot][2];
+        for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+            const uint32_t plane = ax_plane_id(slot, 0, channel);
+            const uint64_t bit = uint64_t{1} << plane;
+            const bool main_nonzero = off.current != nullptr && (off.current->nonzero & bit) != 0;
+            const bool heard = device == 0 && channel < 2;
+            if (!observed && !heard) {
+                // no guest callback gets this buffer and the host captures only TV left / right: the plane keeps
+                // the begin-stage mix until capture clears it, a few host instructions from here
+                ++skipped;
+                continue;
+            }
+            if (!main_nonzero && !any_return) {
+                // zeros in, zeros out; the plane is zero in guest memory since the begin stage
+                if (heard) off.final_planes[channel].fill(0);
+                ++skipped;
+                continue;
+            }
+            const uint32_t main = ax_plane_address(static_cast<uint32_t>(device), id, 0, channel);
+            AxPlane output{};
+            if (main_nonzero) {
+                const AxRaw& raw = off.current->raw[plane];
+                for (uint32_t i = 0; i < kAxSamples; ++i) output[i] = static_cast<int32_t>(NWII_BSWAP32(raw[i]));
+            }
+            std::array<int32_t, kAxSamples> input{};
+            std::array<AxPlane, 3> returns{};
+            for (uint32_t bus = 0; bus < 3; ++bus) {
+                if (!aux_processed_[slot][bus]) continue;
+                const uint32_t samples = ax_aux_data(static_cast<uint32_t>(device), id, bus) +
+                    kAxSamplesOffset + channel * kAxSampleStride;
+                returns[bus] = read_ax_plane(image_.memory, samples, true);
+            }
+            for (uint32_t i = 0; i < audio_renderer_samples_; ++i) {
+                int64_t mixed = output[i];
+                for (uint32_t bus = 0; bus < 3; ++bus) {
+                    if (!aux_processed_[slot][bus]) continue;
+                    mixed += static_cast<int64_t>(returns[bus][i]) * aux_return_volume_[slot][bus] / 0x8000;
+                }
+                input[i] = static_cast<int32_t>(std::clamp<int64_t>(mixed, INT16_MIN, INT16_MAX));
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t position = i * audio_renderer_samples_;
+                const uint32_t index = position / count;
+                const uint32_t next = std::min(index + 1, static_cast<uint32_t>(audio_renderer_samples_ - 1));
+                const int64_t value = (static_cast<int64_t>(input[index]) * (count - position % count) +
+                    static_cast<int64_t>(input[next]) * (position % count)) / count;
+                output[i] = static_cast<int32_t>(value);
+            }
+            AxRaw raw;
+            uint32_t any = 0;
+            for (uint32_t i = 0; i < kAxSamples; ++i) {
+                any |= static_cast<uint32_t>(output[i]);
+                raw[i] = NWII_BSWAP32(static_cast<uint32_t>(output[i]));
+            }
+            if (any == 0 && (off.known_zero & bit) != 0) {
+                ++skipped;
+            } else {
+                image_.memory.write_bytes(main, ax_raw_bytes(raw), 0);
+                if (any == 0) off.known_zero |= bit;
+                else off.known_zero &= ~bit;
+                ++written;
+            }
+            if (heard) off.final_planes[channel] = output;
+        }
+    }
+    // a registered final-mix callback is guest code with this buffer in r3
+    if (final_mix_callbacks_[device] != 0) {
+        for (uint32_t id = 0; id < kAxDevices[device]; ++id)
+            for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel)
+                off.known_zero &= ~(uint64_t{1} << ax_plane_id(ax_slot(static_cast<uint32_t>(device), id), 0, channel));
+    }
+    if (device == 0) {
+        off.final_count = count;
+        off.guest_final = final_mix_callbacks_[0] != 0;
+    }
+    off.planes_written.fetch_add(written, std::memory_order_relaxed);
+    off.planes_skipped.fetch_add(skipped, std::memory_order_relaxed);
+}
+
+// capture_audio_frame's clear of the device's final-mix planes.
+void CafeRuntime::ax_offload_clear(size_t device) {
+    auto& off = *ax_off_;
+    uint32_t written = 0, skipped = 0;
+    for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+        for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+            const uint64_t bit = uint64_t{1} << ax_plane_id(ax_slot(static_cast<uint32_t>(device), id), 0, channel);
+            const uint32_t samples = ax_plane_address(static_cast<uint32_t>(device), id, 0, channel);
+            if ((off.known_zero & bit) != 0) {
+                ++skipped;
+                if (off.verify) ax_offload_verify_zero(samples);
+                continue;
+            }
+            image_.memory.write_bytes(samples, ax_raw_bytes(kAxZeroRaw), 0);
+            off.known_zero |= bit;
+            ++written;
+        }
+    }
+    if (device == 0) off.guest_final = true;  // the host copy is spent
+    off.planes_written.fetch_add(written, std::memory_order_relaxed);
+    off.planes_skipped.fetch_add(skipped, std::memory_order_relaxed);
+}
+
 bool CafeRuntime::audio_callback_current(AudioCallbackStage stage, uint32_t data,
                                          uint32_t function, uint32_t user_data) const {
     if (stage == AudioCallbackStage::aux) {
@@ -2320,11 +2945,15 @@ void CafeRuntime::begin_audio_callback(AudioCallbackStage stage, uint32_t data) 
             advance_audio_frame_silent();
             return;
         }
-        mix_audio_frame();
+        if (ax_off_) ax_offload_begin();
+        else mix_audio_frame();
     }
+    if (stage == AudioCallbackStage::aux && ax_off_) ax_offload_guest_aux(data);
     if (stage == AudioCallbackStage::final) {
         for (size_t device = 0; device < kAxFinalMixData.size(); ++device) {
-            if (kAxFinalMixData[device] == data) finish_audio_device(device);
+            if (kAxFinalMixData[device] != data) continue;
+            if (ax_off_) ax_offload_finish(device);
+            else finish_audio_device(device);
         }
     }
 }
@@ -2360,6 +2989,11 @@ void CafeRuntime::prepare_audio_frame(uint32_t data) {
             advance_audio_frame_silent();
             return;
         }
+        if (ax_off_) {
+            ax_offload_begin();
+            ax_offload_finish(0);
+            return;
+        }
         mix_audio_frame();
         finish_audio_device(0);
     }
@@ -2381,11 +3015,13 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
         auto& frame = audio_frames_[audio_write_];
         uint32_t nonzero_samples = 0;
         int32_t peak = 0;
-        const uint32_t count = image_.memory.read16(data + 6, 0);
+        // fable-L2: no guest final-mix callback touched the buffer, so the host copy of finish is what is there
+        const bool host_final = ax_off_ && ax_offload_host_final();
+        const uint32_t count = host_final ? ax_offload_final_count() : image_.memory.read16(data + 6, 0);
         const uint32_t input_count = count == 96 ? 96 : kAxSamples;
         if (audio_capture_)
             audio_capture_->planes("tv-postfinal", image_.memory, data + kAxSamplesOffset, input_count, input_count * 1000 / 3);
-        const std::array<AxPlane, 2> planes{
+        const std::array<AxPlane, 2> planes = host_final ? ax_offload_final_planes() : std::array<AxPlane, 2>{
             read_ax_plane(image_.memory, data + kAxSamplesOffset, audio_bulk_),
             read_ax_plane(image_.memory, data + kAxSamplesOffset + kAxSampleStride, audio_bulk_)};
         for (uint32_t index = 0; index < kAxSamples; ++index) {
@@ -2427,6 +3063,10 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
         }
     }
 
+    if (ax_off_) {
+        ax_offload_clear(device);
+        return;
+    }
     for (uint32_t slot = 0;
          slot < kAxChannels[device] * kAxDevices[device]; ++slot) {
         const uint32_t samples =
