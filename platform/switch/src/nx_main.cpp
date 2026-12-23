@@ -27,6 +27,7 @@
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
 #include "runtime/audio_cost.h"
+#include "runtime/audio_pace.h"
 #include "runtime/thread_role.h"
 #include <malloc.h>
 #include "nx/nx_present.h"
@@ -907,6 +908,19 @@ void run_title(void*) {
                     }
                     last_cost = now_cost;
                     last_cost_swap = sw;
+                }
+                {   // nxaudio3: adaptive device pacing (NWIIU_AUDIO_DEVICE_ADAPT=1) since the last beat
+                    auto& st = runtime::audiopace::adapt_stats();
+                    static uint64_t last_sw = 0, last_fr = 0;
+                    const uint64_t sw = st.swaps.load(std::memory_order_relaxed);
+                    const uint64_t fr = st.frames.load(std::memory_order_relaxed);
+                    if (sw > last_sw)
+                        nx::log("nxaudio3: adapt frames/swap=%.1f interval_est_ms=%u target_ms=%u queued_ms=%u swaps=%llu",
+                                static_cast<double>(fr - last_fr) / static_cast<double>(sw - last_sw),
+                                st.estimate_ms.load(std::memory_order_relaxed), st.target_ms.load(std::memory_order_relaxed),
+                                st.queued_ms.load(std::memory_order_relaxed), static_cast<unsigned long long>(sw));
+                    last_sw = sw;
+                    last_fr = fr;
                 }
                 nx::boot_markf("beat instr=%llu swaps=%llu", static_cast<unsigned long long>(executed),
                                static_cast<unsigned long long>(swaps()));
