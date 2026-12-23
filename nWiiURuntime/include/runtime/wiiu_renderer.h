@@ -2598,13 +2598,13 @@ private:
         const RtSnapshotShape target{source.format == HostFormat::rgba8,
                                      source.width, source.height,
                                      // NWIIU_RT_SCALE: a downscaled target is "scaled": CPU path
-                                     source.scale * source.down, source.levels};
+                                     static_cast<uint32_t>(source.scale * source.down), source.levels};
         auto snapshot = gpu_sample_copies_.find(key);
         std::optional<RtSnapshotShape> existing;
         if (snapshot != gpu_sample_copies_.end()) {
             const auto& t = snapshot->second;
             existing = RtSnapshotShape{t.format == HostFormat::rgba8, t.width,
-                                       t.height, t.scale * t.down, t.levels};
+                                       t.height, static_cast<uint32_t>(t.scale * t.down), t.levels};
         }
         if (!rt_snapshot_gpu_exact(true, target,
                                    existing ? &*existing : nullptr)) {
