@@ -31,7 +31,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
                                   src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/bpe_hook.cpp src/task_wait.cpp
-                                  src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
+                                  src/patch_guard.cpp src/block_chain.cpp src/pinned_args.cpp src/fault_access.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp src/sharc.cpp
@@ -112,6 +112,10 @@ add_test(NAME nx_granule_map_test COMMAND nx_granule_map_test)
 add_executable(nx_guest_window_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_guest_window_test.cpp)
 target_include_directories(nx_guest_window_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
 add_test(NAME nx_guest_window_test COMMAND nx_guest_window_test)
+# nxfault: the Horizon data-abort entry's fault-site search (nx/fault_entry_asm.h), same instructions on the host.
+add_executable(nx_fault_entry_test ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_fault_entry_test.cpp)
+target_include_directories(nx_fault_entry_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/switch/include)
+add_test(NAME nx_fault_entry_test COMMAND nx_fault_entry_test)
 
 # nxm1: host side of the deko3d shader route (SPIR-V -> deko3d GLSL -> uam), never part of a shipped app.
 add_library(nx_dk_glsl STATIC ${PROJECT_SOURCE_DIR}/platform/switch/tools/dk_glsl.cpp)
@@ -246,6 +250,24 @@ add_executable(memory_fast_test tests/memory_fast_test.cpp)
 target_link_libraries(memory_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_fast_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME memory_fast_test COMMAND memory_fast_test)
+# hotcold NWII_HOT_LAYOUT: the same differential suites through the one-test
+# inline accessors + cold miss calls (legacy, arena, fast, flat, callbacks).
+foreach(hl_test memory_fast_test memory_test)
+    add_executable(${hl_test}_hot_layout tests/${hl_test}.cpp)
+    target_link_libraries(${hl_test}_hot_layout PRIVATE nwiiu_runtime)
+    target_include_directories(${hl_test}_hot_layout PRIVATE ../nWiiUAnalyzer/tests)
+    target_compile_definitions(${hl_test}_hot_layout PRIVATE NWII_HOT_LAYOUT=1)
+    add_test(NAME ${hl_test}_hot_layout COMMAND ${hl_test}_hot_layout)
+endforeach()
+foreach(gmem_mode 1 2)
+    add_test(NAME memory_test_hot_layout_gmem_${gmem_mode} COMMAND memory_test_hot_layout)
+    set_tests_properties(memory_test_hot_layout_gmem_${gmem_mode} PROPERTIES ENVIRONMENT "NWIIU_GMEM_FAST=${gmem_mode}")
+endforeach()
+add_executable(memory_hot_layout_test tests/memory_hot_layout_test.cpp)
+target_link_libraries(memory_hot_layout_test PRIVATE nwiiu_runtime)
+target_include_directories(memory_hot_layout_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(memory_hot_layout_test PRIVATE NWII_HOT_LAYOUT=1)
+add_test(NAME memory_hot_layout_test COMMAND memory_hot_layout_test)
 foreach(gmem_mode arena 1)
     add_test(NAME memory_test_gmem_${gmem_mode} COMMAND memory_test)
     set_tests_properties(memory_test_gmem_${gmem_mode} PROPERTIES ENVIRONMENT "NWIIU_GMEM_FAST=${gmem_mode}")
@@ -271,6 +293,14 @@ add_executable(fallback_log_test tests/fallback_log_test.cpp)
 target_link_libraries(fallback_log_test PRIVATE nwiiu_runtime)
 target_include_directories(fallback_log_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME fallback_log_test COMMAND fallback_log_test)
+add_executable(chain_gate_hot_layout_test tests/chain_gate_test.cpp)
+target_link_libraries(chain_gate_hot_layout_test PRIVATE nwiiu_runtime)
+target_include_directories(chain_gate_hot_layout_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_gate_hot_layout_test PRIVATE NWII_HOT_LAYOUT=1)
+add_test(NAME chain_gate_hot_layout_test COMMAND chain_gate_hot_layout_test)
+add_test(NAME chain_gate_hot_layout_disable_test COMMAND chain_gate_hot_layout_test disable)
+set_tests_properties(chain_gate_hot_layout_disable_test PROPERTIES
+    ENVIRONMENT "NWIIU_DISABLE_LO=0x02000100;NWIIU_DISABLE_HI=0x02000200")
 add_executable(lean_import_test tests/lean_import_test.cpp)
 target_link_libraries(lean_import_test PRIVATE nwiiu_runtime)
 target_include_directories(lean_import_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1177,6 +1207,11 @@ add_executable(memory_commit_test tests/memory_commit_test.cpp)
 target_link_libraries(memory_commit_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_commit_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME memory_commit_test COMMAND memory_commit_test)
+# nxfault: fault-site table, unchecked access view over a Horizon-like arena (SIGBUS/SIGSEGV -> slow label), coherence.
+add_executable(fault_table_test tests/fault_table_test.cpp)
+target_link_libraries(fault_table_test PRIVATE nwiiu_runtime)
+target_include_directories(fault_table_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME fault_table_test COMMAND fault_table_test)
 add_executable(memory_bulk_test tests/memory_bulk_test.cpp)
 target_link_libraries(memory_bulk_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_bulk_test PRIVATE ../nWiiUAnalyzer/tests)

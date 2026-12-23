@@ -2,6 +2,7 @@
 
 #include "runtime/env_cache.h"
 #include "runtime/hot_inline.h"
+#include "runtime/hot_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -495,6 +496,14 @@ public:
     bool compare_exchange32(uint32_t address, uint32_t expected,
                             uint32_t desired, uint32_t pc);
 
+    // pinregs: the per-page attribute table for runtime/pinned_args.h (blocks
+    // generated with --pinned-args carry it, and table + kPinnedAttrBytes as
+    // the arena base, in registers). Always valid: the shared all-zero table
+    // when there is no arena, so the inline test fails and every access takes
+    // the ordinary accessor.
+    static constexpr uint32_t kPinnedAttrBytes = uint32_t{1} << 20;
+    uint8_t* pinned_attr() const { return fast_attr_; }
+
 private:
     static constexpr uint32_t kPageSize = 0x1000;
 
@@ -506,6 +515,9 @@ private:
     // clear drops them with the page bits). 8 = kFastExecute (memory.cpp).
     static constexpr uint8_t kSpanRead = 0x10;
     static constexpr uint8_t kSpanWrite = 0x20;
+    static_assert(kAttrBytes == kPinnedAttrBytes && kPageSize == 0x1000 &&
+                  kFastRead == 1 && kFastWrite == 2,
+                  "runtime/pinned_args.h repeats these values");
 
     bool arena_active() const { return arena_ != nullptr; }
     void touch_page(uint32_t page_index);
@@ -543,6 +555,18 @@ private:
     // flat_base_ is only set from a host mapping the guest may write through.
     uint8_t* mutable_flat() { return const_cast<uint8_t*>(flat_base_); }
 
+    // NWII_HOT_LAYOUT miss side: flat mapping first, then the *_slow path.
+    // Always built, so one runtime library serves both kinds of shard.
+public:
+    NWII_HL_COLD uint8_t read8_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD uint16_t read16_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD uint32_t read32_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD uint64_t read64_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD void write8_cold(uint32_t address, uint8_t value, uint32_t pc);
+    NWII_HL_COLD void write16_cold(uint32_t address, uint16_t value, uint32_t pc);
+    NWII_HL_COLD void write32_cold(uint32_t address, uint32_t value, uint32_t pc);
+    NWII_HL_COLD void write64_cold(uint32_t address, uint64_t value, uint32_t pc);
+private:
     uint8_t read8_slow(uint32_t address, uint32_t pc) const;
     uint16_t read16_slow(uint32_t address, uint32_t pc) const;
     uint32_t read32_slow(uint32_t address, uint32_t pc) const;

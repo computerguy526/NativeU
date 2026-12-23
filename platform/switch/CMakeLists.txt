@@ -60,7 +60,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_libs.cpp ${R}/dynamic_rpl.cpp ${R}/cafe_nfp.cpp ${R}/cafe_zlib.cpp ${R}/cafe_misc.cpp
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
-    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/flightrec.cpp
+    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/fault_access.cpp ${R}/flightrec.cpp
     ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
@@ -185,11 +185,53 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
     target_include_directories(yoshi_nx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx PRIVATE nwiiu_sdl_nx)
+    # nxfault: crt0's jump to libnx's exception entry goes through nx_fault_entry.cpp first (data aborts at fault
+    # sites of a --fault-access export resume at their slow path; everything else reaches libnx unchanged). Linked
+    # into every title NRO: without fault sites the table is empty and the wrapper only forwards.
+    # linked as an object of the executable: ld does not pull an archive member for a __wrap_ symbol (12-23 b1 link)
+    target_sources(yoshi_nx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp)
+    target_link_options(yoshi_nx PRIVATE -Wl,--wrap=__libnx_exception_entry)
+    # nxcode: an export made with `--hot-order ... --hot-tiers` carries hot_sections.ld (the hot parts of the profile's
+    # tier 0/1 blocks, hottest tier first). GNU ld --section-ordering-file places them at the start of .text; the
+    # NRO header (crt0) has to stay at offset 0, so it is listed first. -DNWIIU_NX_HOT_SECTIONS=OFF links without.
+    option(NWIIU_NX_HOT_SECTIONS "pack the export's hot_sections.ld tiers at the start of .text" ON)
+    if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
+            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n${nx_hot_sections}"
+            # The runtime goes right after the tiers: a recompiled block calls it on every guest access (no
+            # arena in an NRO), and from the front of a ~400 MB .text it would be out of CALL26 range at the end
+            # (every call through a long-branch stub: A run 1, ~1.7 MB of stubs, slower than the base).
+            "  *libnwiiu_runtime.a:*(.text.unlikely .text.unlikely.* .text.hot .text.hot.* .text .text.*)\n}\n")
+        # The hot/cold split moves every partitioned block's cold part (.text.unlikely) and every tier body to the
+        # front of a ~400 MB .text, so far more CALL26/JUMP26 branches need long-branch stubs. With the default stub
+        # group (~127 MB) GNU ld 2.46 placed some stubs out of reach ("relocation truncated to fit"); 32 MB groups
+        # link (17 min on the laptop vs 38 s for the base layout).
+        target_link_options(yoshi_nx PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld"
+            "-Wl,--stub-group-size=0x2000000")
+        set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        message(STATUS "nxcode: hot sections packed from ${NWIIU_NX_GENERATED}/hot_sections.ld")
+    else()
+        # nxfault: the exception-entry wrapper right after crt0 (see nx_fault_entry.cpp: no range veneer).
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
+            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n}\n")
+        target_link_options(yoshi_nx PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld")
+    endif()
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS
-        "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
+    # linked as an object of the executable: ld does not pull an archive member for a __wrap_ symbol (12-23 b1 link)
+    target_sources(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp)
+    target_link_options(yoshi_nx_interp PRIVATE -Wl,--wrap=__libnx_exception_entry)
+    # nxpin5: -DNWIIU_NX_CODEGEN_TAG=<tag> (the export's codegen flavour, e.g. tiers+pinned) goes on the boot features: line.
+    set(NWIIU_NX_CODEGEN_TAG "" CACHE STRING "codegen flavour named on the boot features: line (empty = not printed)")
+    set(nx_main_defs "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
+    if(NWIIU_NX_CODEGEN_TAG)
+        list(APPEND nx_main_defs "NWIIU_NX_CODEGEN_TAG=\"${NWIIU_NX_CODEGEN_TAG}\"")
+    endif()
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS "${nx_main_defs}")
     if(NWIIU_NX_HOT_O2)  # nxrcpu: WiiURenderer (header-only) is compiled here
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_OPTIONS "-O2")
     endif()

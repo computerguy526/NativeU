@@ -94,6 +94,76 @@ target_compile_definitions(chain_fast_test PRIVATE
 target_compile_options(chain_fast_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME chain_fast_test COMMAND chain_fast_test)
+# hotcold NWII_HOT_LAYOUT: the lean chained parity suite (fault at every
+# instruction index included) and the per-instruction suite, compiled with the
+# one-test accessors and the cold miss calls. Results must not change.
+add_executable(chain_lean_hot_layout_test tests/chain_test.cpp
+    tests/generated/chain_project_lean_fixture.cpp
+    tests/generated/batch_fault_fixture.cpp)
+target_link_libraries(chain_lean_hot_layout_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_lean_hot_layout_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_lean_hot_layout_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWII_HOT_LAYOUT=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_lean_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/batch_fault_fixture.cpp")
+target_compile_options(chain_lean_hot_layout_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_lean_hot_layout_test COMMAND chain_lean_hot_layout_test)
+add_executable(native_hot_layout_test tests/native_test.cpp tests/generated/native_fixture.cpp)
+target_link_libraries(native_hot_layout_test PRIVATE nwiiu_recomp)
+target_include_directories(native_hot_layout_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(native_hot_layout_test PRIVATE
+    NWII_HOT_LAYOUT=1
+    NWIIU_NATIVE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/native_fixture.cpp")
+target_compile_options(native_hot_layout_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME native_hot_layout_test COMMAND native_hot_layout_test)
+# pinregs: the same suite over --chain-blocks --batch-accounting --lean-guard
+# --pinned-args (runtime/pinned_args.h).
+add_executable(chain_pinned_test tests/chain_test.cpp
+    tests/generated/chain_project_pinned_fixture.cpp
+    tests/generated/pinned_fault_fixture.cpp)
+target_link_libraries(chain_pinned_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_pinned_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_pinned_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_PINNED=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_pinned_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/pinned_fault_fixture.cpp")
+target_compile_options(chain_pinned_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_pinned_test COMMAND chain_pinned_test)
+# nxcode: the pinned flavour over the Switch line's generator flags (--fast-guard --indirect-chain --lean-pc, no
+# --bail-miss): fallback blocks use the fast guard, pinned blocks tail-call pinned bodies through the indirect table.
+add_executable(chain_fast_pinned_test tests/chain_test.cpp
+    tests/generated/chain_project_fast_pinned_fixture.cpp
+    tests/generated/pinned_fast_fault_fixture.cpp)
+target_link_libraries(chain_fast_pinned_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_fast_pinned_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_fast_pinned_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_FAST=1
+    NWIIU_CHAIN_PINNED=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_fast_pinned_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/pinned_fast_fault_fixture.cpp")
+target_compile_options(chain_fast_pinned_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_fast_pinned_test COMMAND chain_fast_pinned_test)
+
+# nxfault: --fault-access (unchecked pinned-form accesses, data abort -> slow label) vs the checked pinned
+# form vs the interpreter, on a Horizon-like arena (uncommitted granules fault on this host too).
+add_executable(fault_access_test tests/fault_access_test.cpp tests/generated/fault_access_fixture.cpp)
+target_link_libraries(fault_access_test PRIVATE nwiiu_recomp)
+target_include_directories(fault_access_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(fault_access_test PRIVATE
+    NWIIU_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/fault_access_fixture.cpp")
+target_compile_options(fault_access_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fault_access_test COMMAND fault_access_test)
 
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)

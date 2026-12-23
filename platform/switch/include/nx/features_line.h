@@ -33,13 +33,17 @@ inline constexpr Word kWords[] = {
     {"target_fps", "NWIIU_NX_TARGET_FPS"},
     {"audio", "NWIIU_NX_AUDIO"},
     {"bench", "NWIIU_BENCH"},
+    {"pinned_entry", "NWIIU_PINNED_ENTRY"},
 };
 
 // "features: bpe leaf_import ring=1024 ... | off: uni_hash ..." ; a word is on when set and not "0"/"".
 // Splash is forced off by the shim in scripted runs (splash::scripted_run): shown as splash(off:scripted).
+// nxpin5: `codegen` = the build's codegen tag (-DNWIIU_NX_CODEGEN_TAG=..., e.g. "tiers" / "tiers+pinned"), printed first
+// as "codegen=<tag>" so a HW log names the NRO's code flavour; empty = not printed (line unchanged).
 template <class Get>
-std::string line(Get get) {
+std::string line(Get get, const char* codegen = "") {
     std::string on = "features:", off;
+    if (codegen && *codegen) { on += " codegen="; on += codegen; }
     const bool rig = splash::scripted_run(get);
     for (const Word& w : kWords) {
         const char* v = get(w.env);

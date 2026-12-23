@@ -11,6 +11,7 @@
 #include "runtime/pad_read_stats.h"
 #include "runtime/latte_shader.h"
 #include "runtime/gmem_census.h"
+#include "runtime/fault_table.h"
 #include "runtime/machine.h"
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
@@ -513,7 +514,11 @@ void run_title(void*) {
         std::unique_ptr<NxRenderer> scan_display;
         std::unique_ptr<runtime::WiiURenderer> gpu_display;
         {   // boot_markf holds 200 chars: print the line in <=180-char pieces
-            const std::string f = nwii::nx::features::line([](const char* k) { return static_cast<const char*>(std::getenv(k)); });
+#ifndef NWIIU_NX_CODEGEN_TAG
+#define NWIIU_NX_CODEGEN_TAG ""
+#endif
+            const std::string f = nwii::nx::features::line([](const char* k) { return static_cast<const char*>(std::getenv(k)); },
+                                                           NWIIU_NX_CODEGEN_TAG);
             for (size_t at = 0; at < f.size(); at += 180) nx::boot_markf("%s%s", at ? "features+ " : "", f.substr(at, 180).c_str());
         }
         nx::boot_markf("title: creating renderer (%s: deko3d device/queue/swapchain/memblocks)", gpu ? "gpu" : "scan");
@@ -912,6 +917,12 @@ void run_title(void*) {
                     if (++last_al % 2 == 0) nx::log("%s", al);
                 }
                 if (mb_mode != mb::Mode::off) memgov_line("beat");
+                if (const auto fs = runtime::fault::stats(); fs.sites != 0) {  // nxfault: unchecked-access aborts
+                    nx::log("nxfault: sites=%llu aborts=%llu misses=%llu slow_reads=%llu slow_writes=%llu backed=%llu",
+                            (unsigned long long)fs.sites, (unsigned long long)fs.hits, (unsigned long long)fs.misses,
+                            (unsigned long long)fs.slow_reads, (unsigned long long)fs.slow_writes,
+                            (unsigned long long)fs.touched);
+                }
                 {   // nxaudio: host AX mix-path time on the guest thread since the last beat (runtime/audio_cost.h)
                     static runtime::audiocost::Totals last_cost{};
                     static uint64_t last_cost_swap = 0;

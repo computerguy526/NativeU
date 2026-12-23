@@ -1,5 +1,6 @@
 #include "runtime/memory.h"
 #include "runtime/memory_commit.h"
+#include "runtime/fault_table.h"
 #include "runtime/memory_watch.h"
 #include "runtime/gmem_census.h"
 #include "runtime/env_cache.h"
@@ -15,7 +16,17 @@
 #include <sys/mman.h>
 
 namespace nwii::runtime {
+namespace fault {
+// nxfault (fault_table.h): an image with unchecked access sites was activated. Process-wide: the generated code
+// does not test pages any more, so every arena must keep "backed" == "touched" (see visit_bytes<FaultCommitted>).
+std::atomic<bool> g_fault_mode{false};
+bool fault_mode() { return g_fault_mode.load(std::memory_order_relaxed); }
+}  // namespace fault
 namespace {
+// nxfault: set while visit_bytes<FaultCommitted> marks the pages of a granule that was just backed (touch_page
+// must not commit again from inside).
+thread_local bool t_fault_marking = false;
+bool fault_on() { return fault::g_fault_mode.load(std::memory_order_relaxed); }
 // nxmem memory_commit.h: platform hook that backs arena ranges (Horizon). Default: none (Mac, Linux, tests).
 ArenaCommitHooks g_commit_hooks{};
 bool commit_on_touch() {
@@ -302,6 +313,8 @@ void GuestMemory::map(uint32_t address, uint32_t size,
     if (arena_ != nullptr && g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::map) {
         commit_guest(arena_, address, size);
     }
+    // nxfault: the marking needs the permissions below; done after the permission loop (fault_marked).
+    const bool fault_mark = fault_on() && arena_ != nullptr;
     if (page_perm_ != nullptr) {
         const uint8_t bits = (permissions.readable ? 1u : 0u) |
                              (permissions.writable ? 2u : 0u) |
@@ -334,6 +347,7 @@ void GuestMemory::map(uint32_t address, uint32_t size,
             }
         }
     }
+    if (fault_mark) visit_bytes(address, size, 0, fault::FaultMapped{});
     for (std::size_t copied = 0; copied < initial.size();) {
         const uint32_t current = address + static_cast<uint32_t>(copied);
         const auto count = std::min<std::size_t>(
@@ -341,6 +355,109 @@ void GuestMemory::map(uint32_t address, uint32_t size,
         std::copy_n(initial.data() + copied, count, page(current));
         copied += count;
     }
+}
+
+// nxfault: after map() in fault mode (called before the initial copy would be too early for the fast bits, so map()
+// calls it right after its permission loop). Backed pages of the new mapping get kTouched (+ fast bits):
+//   no commit hook (Mac/Linux arena, all backed)  -> every page of the mapping;
+//   policy map (committed whole by map())          -> the committed granules;
+//   policy touch                                   -> pages already backed (an earlier commit of their granule).
+template <>
+bool GuestMemory::visit_bytes<fault::FaultMapped>(uint32_t address, uint64_t size, uint32_t,
+                                                  fault::FaultMapped&&) const {
+    if (!fault_on() || arena_ == nullptr || size == 0) return false;
+    auto* self = const_cast<GuestMemory*>(this);
+    if (g_commit_hooks.commit == nullptr) {
+        const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+        for (uint64_t pg = address >> 12; pg <= last; ++pg) self->touch_page(static_cast<uint32_t>(pg));
+        return true;
+    }
+    if (g_commit_hooks.policy == ArenaCommitPolicy::map) {
+        return visit_bytes(address, size, 0, fault::FaultCommitted{});
+    }
+    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) != 0) self->touch_page(static_cast<uint32_t>(pg));
+    }
+    return true;
+}
+
+// nxfault: [address, address + size) was just backed by the commit hook, which backs whole granules
+// (ArenaCommitHooks::granule, aligned on the arena base = attribute table start). In fault mode every page of
+// those granules becomes touched: generated code may now write any of them directly, and a checked reader of an
+// untouched page would read zeros (page() == nullptr) instead of the written bytes.
+template <>
+bool GuestMemory::visit_bytes<fault::FaultCommitted>(uint32_t address, uint64_t size, uint32_t,
+                                                     fault::FaultCommitted&&) const {
+    if (!fault_on() || arena_ == nullptr || size == 0) return false;
+    auto* self = const_cast<GuestMemory*>(this);
+    uint64_t granule = g_commit_hooks.granule;
+    if (granule == 0 || (granule & (kPageSize - 1)) != 0) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "nxfault: commit hook without a granule size: assuming 2 MiB\n");
+        granule = uint64_t{2} << 20;
+    }
+    const uint64_t lo = (kAttrBytes + uint64_t{address}) / granule * granule;
+    const uint64_t hi = (kAttrBytes + uint64_t{address} + size + granule - 1) / granule * granule;
+    const uint64_t first = lo < kAttrBytes ? 0 : lo - kAttrBytes;
+    const uint64_t end = std::min<uint64_t>(hi - kAttrBytes, uint64_t{1} << 32);
+    const bool outer = t_fault_marking;
+    t_fault_marking = true;
+    for (uint64_t pg = first >> 12; pg < (end + kPageSize - 1) >> 12; ++pg) {
+        // Mapped pages again too: map() may have set their permissions after an earlier marking (fast bits).
+        if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) == 0 ||
+            page_perm_[pg].load(std::memory_order_relaxed) != 0)
+            self->touch_page(static_cast<uint32_t>(pg));
+    }
+    t_fault_marking = outer;
+    return true;
+}
+
+// nxfault slow read (fault_access.cpp fault_readN): the page of a mapped, readable guest address that nobody
+// backed yet is backed now (its whole granule, marked touched), so the next access from generated code is direct
+// instead of another abort. Without this a read of never-written memory would fault every time.
+template <>
+bool GuestMemory::visit_bytes<fault::FaultTouch>(uint32_t address, uint64_t size, uint32_t,
+                                                 fault::FaultTouch&&) const {
+    if (!fault_on() || arena_ == nullptr || size == 0 || uint64_t{address} + size > (uint64_t{1} << 32)) return false;
+    bool any = false;
+    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) != 0) continue;
+        const uint8_t perm = page_perm_[pg].load(std::memory_order_relaxed);
+        if (perm == 0) continue;  // not mapped at all: the checked accessor faults
+        const_cast<GuestMemory*>(this)->touch_page(static_cast<uint32_t>(pg));
+        any = true;
+    }
+    return any;
+}
+
+// nxfault: switch this memory to fault-mode coherence (fault_table.h activate). False = no arena (the paged store
+// cannot serve unchecked accesses at all).
+template <>
+bool GuestMemory::visit_bytes<fault::FaultActivate>(uint32_t, uint64_t, uint32_t, fault::FaultActivate&&) const {
+    if (arena_ == nullptr || external() || flat_base_ != nullptr) return false;
+    fault::g_fault_mode.store(true, std::memory_order_relaxed);
+    std::vector<Mapping> mappings;
+    {
+        const std::lock_guard map_lock(map_mutex_);
+        mappings = mappings_;
+    }
+    if (g_commit_hooks.commit == nullptr || g_commit_hooks.policy == ArenaCommitPolicy::map) {
+        for (const Mapping& m : mappings) visit_bytes(m.address, m.size, 0, fault::FaultMapped{});
+        return true;
+    }
+    // Policy touch: every granule holding a touched page is backed; mark the rest of it.
+    uint64_t granule = g_commit_hooks.granule != 0 ? g_commit_hooks.granule : uint64_t{2} << 20;
+    for (uint64_t pg = 0; pg < (uint64_t{1} << 20); ++pg) {
+        if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) == 0) continue;
+        visit_bytes(static_cast<uint32_t>(pg << 12), kPageSize, 0, fault::FaultCommitted{});
+        const uint64_t next = ((kAttrBytes + (pg << 12)) / granule + 1) * granule;  // first page of the next granule
+        if (next <= kAttrBytes) continue;
+        pg = std::max<uint64_t>(pg, ((next - kAttrBytes) >> 12) - 1);
+    }
+    return true;
 }
 
 uint64_t GuestMemory::mapped_bytes() const {
@@ -430,6 +547,7 @@ void GuestMemory::validate_slow(uint32_t address, uint32_t width, uint32_t pc,
     // nxmem: the caller dereferences the arena next; back the bytes first (policy touch).
     if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
         commit_guest(arena_, address, width);
+        if (fault_on()) visit_bytes(address, width, 0, fault::FaultCommitted{});  // nxfault
     }
 }
 
@@ -479,6 +597,7 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
             // nxmem: the range is valid and the caller dereferences the arena next (policy touch: back it).
             if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
                 commit_guest(arena_, address, size);
+                if (fault_on()) visit_bytes(address, size, 0, fault::FaultCommitted{});  // nxfault
             }
             return;
         }
@@ -516,6 +635,13 @@ template <>
 bool GuestMemory::visit_bytes<WatchPages>(uint32_t address, uint64_t size, uint32_t, WatchPages&&) const {
     if (arena_ == nullptr || flat_base_ != nullptr || external() || size == 0 ||
         uint64_t{address} + size > (uint64_t{1} << 32)) {
+        return false;
+    }
+    // nxfault: generated code of a fault build never tests a page, so a watch would silently miss its accesses.
+    if (fault_on()) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "nxfault: page watches refused (fault-codegen image: unchecked accesses)\n");
         return false;
     }
     const uint64_t last = (uint64_t{address} + size - 1) >> 12;
@@ -574,8 +700,9 @@ int GuestMemory::miss_class(uint32_t address, uint32_t width, bool write) const 
 
 void GuestMemory::touch_page(uint32_t page_index) {
     // nxmem: a touched page is dereferenced through the arena from now on (fast bits, page()): back it first.
-    if (commit_on_touch() && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0) {
+    if (commit_on_touch() && !t_fault_marking && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0) {
         commit_guest(arena_, uint64_t{page_index} << 12, kPageSize);
+        if (fault_on()) visit_bytes(page_index << 12, kPageSize, 0, fault::FaultCommitted{});  // nxfault
     }
     uint8_t bits = kTouched;
     if (fast_bits_ && (arena_[page_index] & kWatchPage) == 0) {
@@ -726,6 +853,69 @@ void GuestMemory::trace_sync_write(uint32_t address, uint32_t width,
                      pc, address, width,
                      static_cast<unsigned long long>(value));
     }
+}
+
+// hotcold NWII_HOT_LAYOUT: miss side of the one-test inline accessors.
+uint8_t GuestMemory::read8_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        return flat_base_[address];
+    }
+    return read8_slow(address, pc);
+}
+void GuestMemory::write8_cold(uint32_t address, uint8_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        mutable_flat()[address] = value;
+        return;
+    }
+    write8_slow(address, value, pc);
+}
+uint16_t GuestMemory::read16_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        uint16_t raw;
+        std::memcpy(&raw, flat_base_ + address, sizeof raw);
+        return NWII_BSWAP16(raw);
+    }
+    return read16_slow(address, pc);
+}
+void GuestMemory::write16_cold(uint32_t address, uint16_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        const uint16_t raw = NWII_BSWAP16(value);
+        std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+        return;
+    }
+    write16_slow(address, value, pc);
+}
+uint32_t GuestMemory::read32_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        uint32_t raw;
+        std::memcpy(&raw, flat_base_ + address, sizeof raw);
+        return NWII_BSWAP32(raw);
+    }
+    return read32_slow(address, pc);
+}
+void GuestMemory::write32_cold(uint32_t address, uint32_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        const uint32_t raw = NWII_BSWAP32(value);
+        std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+        return;
+    }
+    write32_slow(address, value, pc);
+}
+uint64_t GuestMemory::read64_cold(uint32_t address, uint32_t pc) const {
+    if (flat_base_ != nullptr) {
+        uint64_t raw;
+        std::memcpy(&raw, flat_base_ + address, sizeof raw);
+        return NWII_BSWAP64(raw);
+    }
+    return read64_slow(address, pc);
+}
+void GuestMemory::write64_cold(uint32_t address, uint64_t value, uint32_t pc) {
+    if (flat_base_ != nullptr) {
+        const uint64_t raw = NWII_BSWAP64(value);
+        std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+        return;
+    }
+    write64_slow(address, value, pc);
 }
 
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
