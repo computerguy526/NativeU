@@ -234,8 +234,13 @@ void test_checked_in_color_splash_profile_loads() {
     // (NWIIU_HLE_LZ11; pmload added the single-file .lz loader's two copies) and
     // the task-manager worker rows (nxtaskwait, NWIIU_REWRITES=taskmgr_wait).
     // Parameter lists survive the TOML intact.
-    test::require(config.hle_hooks.size() == 5 &&
-                      config.hle_hooks.at(0x025E210Cu) ==
+    // pmbest7: + the two NW4F leaf rows (NWIIU_HLE_LEAF), found by leaf::scan over the EU .text.
+    test::require(config.hle_hooks.size() == 7 &&
+                      config.hle_hooks.at(0x026A1178u) == "ResDicFind(tail=026A1244)" &&
+                      config.hle_hooks.at(0x026A253Cu) ==
+                          "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=026A254C)",
+                  "color splash names the NW4F leaf rows");
+    test::require(config.hle_hooks.at(0x025E210Cu) ==
                           "TaskWait(rewrite=taskmgr_wait,idle=[[[r31]+14]]&b[[r31]+77],"
                           "key=[r31]+3C,timeout_us=50000,expect=819F0000)" &&
                       config.hle_hooks.at(0x025E2684u) ==

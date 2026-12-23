@@ -30,6 +30,12 @@ lean_guard      = true
 # (025E2684, after the quit store, before each worker join) wakes them. NWIIU_REWRITES=taskmgr_wait.
 "025E210C" = "TaskWait(rewrite=taskmgr_wait,idle=[[[r31]+14]]&b[[r31]+77],key=[r31]+3C,timeout_us=50000,expect=819F0000)"
 "025E2684" = "TaskSignal(rewrite=taskmgr_wait,key=r29+3C,expect=847F0004)"
+# pmbest7 2026-12-23: NW4F leaf hooks (runtime/leaf_hooks.h, installed only with NWIIU_HLE_LEAF=1; =verify compares
+# every register at the exit). Rows printed by leaf::scan() over the EU main.rpx .text (base 02000020): the string
+# dictionary (Patricia trie) lookup and the g3d u16 index copy; both install only when the guest words match the
+# NW4F pattern (else `LEAF-HLE NOT installed`). The 783 strlen loops in this executable are not listed (no profile yet).
+"026A1178" = "ResDicFind(tail=026A1244)"
+"026A253C" = "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=026A254C)"
 
 [shader_scan]
 containers = ["nw4f_bfsha", "gfd", "rpx_gfd"]
