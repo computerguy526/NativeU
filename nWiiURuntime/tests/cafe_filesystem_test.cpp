@@ -3,6 +3,7 @@
 #include "runtime/executor.h"
 #include "runtime/fs_read_bulk.h"
 #include "test_support.h"
+#include "cpak_test_util.h"
 #ifdef NWIIU_HAVE_ZSTD
 #include "wua_test_util.h"
 #endif
@@ -1150,9 +1151,8 @@ void test_early_init_gate() {
                   "FSInit after shutdown initialises again");
 }
 
-#ifdef NWIIU_HAVE_ZSTD
-// Runs the same guest-visible operations on a folder title and on a .wua of the
-// same files and returns a transcript; the two must be identical.
+// Runs the same guest-visible operations on a folder title and on a .wua (or a
+// content pack) of the same files and returns a transcript; the two must be identical.
 std::string fs_transcript(const std::filesystem::path& title, const TempTree& tree) {
     std::string log;
     Fixture fixture(title, tree.save);
@@ -1228,6 +1228,45 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
     return log;
 }
 
+// nxcpak: a title whose content/ is a content pack (content.cpak + parts, no loose content/) is guest-visible
+// identical to the folder, including reads across the 64 KiB window, seeks, listings, chdir, misses, NotDir.
+std::string cpak_pattern(size_t n, uint32_t seed) {
+    std::string s(n, '\0');
+    for (size_t i = 0; i < n; ++i) { seed = seed * 1103515245u + 12345u; s[i] = char(seed >> 16); }
+    return s;
+}
+void test_cpak_backend_matches_folder() {
+    TempTree tree;
+    TempTree::write(tree.content / "Common" / "big.bin", cpak_pattern(150000, 7));
+    const auto packed = tree.root / "packed";
+    std::filesystem::create_directories(packed);
+    test::require(cpak_test::pack(tree.content, packed / "content.cpak", 100000) == 2, "pack spans two parts");
+    const auto folder_log = fs_transcript(tree.title, tree);
+    const auto pack_log = fs_transcript(packed, tree);
+    test::require(folder_log.find("read total=150000") != std::string::npos, "transcript really reads the big file");
+    test::require(folder_log == pack_log, "content pack is guest-visible identical to a folder\nFOLDER:\n" +
+                                              folder_log + "PACK:\n" + pack_log);
+    {
+        Fixture fixture(packed, tree.save);
+        const auto s = fixture.filesystem.resolve_stats();
+        test::require(s.probes == 0 && s.dir_listings == 0, "no host metadata calls for packed content");
+    }
+    // negative control: one byte differs -> the transcript differs
+    auto bytes = cpak_pattern(150000, 7);
+    bytes[100000] = static_cast<char>(bytes[100000] ^ 1);
+    TempTree::write(tree.content / "Common" / "big.bin", bytes);
+    cpak_test::pack(tree.content, packed / "content.cpak", 100000);
+    test::require(fs_transcript(packed, tree) != folder_log, "transcript detects a one-byte difference");
+    // a pack beside loose content wins; NWIIU_FS_CPAK=0 serves the loose files again
+    cpak_test::pack(tree.content, tree.title / "content.cpak", 100000);
+    TempTree::write(tree.content / "Common" / "big.bin", cpak_pattern(150000, 7));
+    test::require(fs_transcript(tree.title, tree) != folder_log, "pack wins over loose files");
+    setenv("NWIIU_FS_CPAK", "0", 1);
+    test::require(fs_transcript(tree.title, tree) == folder_log, "NWIIU_FS_CPAK=0 falls back to loose files");
+    unsetenv("NWIIU_FS_CPAK");
+}
+
+#ifdef NWIIU_HAVE_ZSTD
 void test_wua_backend_matches_folder() {
     TempTree tree;
     TempTree::write(tree.content / "Common" / "big.bin", wua_test::pattern(150000, 7));
@@ -1338,6 +1377,7 @@ int main() {
     test_exact_imports_and_end_to_end_io();
     nwii::runtime::fsbulk::override_mode() = -1;
     test_bulk_read_multi_chunk();
+    test_cpak_backend_matches_folder();
 #ifdef NWIIU_HAVE_ZSTD
     test_wua_backend_matches_folder();
 #endif

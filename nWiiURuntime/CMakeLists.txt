@@ -32,7 +32,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
                                   src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/bpe_hook.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
-                                  src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/pipeline_list.cpp src/lz.cpp
+                                  src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp src/sharc.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
@@ -596,6 +596,9 @@ target_link_libraries(cafe_save_transaction_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_save_transaction_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_save_transaction_test COMMAND cafe_save_transaction_test)
 
+add_executable(content_pack_test tests/content_pack_test.cpp)
+target_link_libraries(content_pack_test PRIVATE nwiiu_runtime)
+add_test(NAME content_pack_test COMMAND content_pack_test)
 add_executable(cafe_filesystem_test tests/cafe_filesystem_test.cpp)
 target_link_libraries(cafe_filesystem_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_filesystem_test PRIVATE ../nWiiUAnalyzer/tests)

@@ -6,6 +6,7 @@
 #include "runtime/fs_read_ahead.h"
 #include "runtime/load_block.h"
 #include "runtime/cafe_filesystem.h"
+#include "runtime/content_pack.h"
 #include "runtime/cafe_title_locale.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
@@ -228,6 +229,20 @@ constexpr uint32_t kDirectoryEntrySize = 0x164;
 
 uint32_t as_guest(int32_t value) { return static_cast<uint32_t>(value); }
 
+// nxcpak: content served from a content pack (runtime/content_pack.h) instead of loose files. The pack is keyed by
+// the filesystem's content root; nullptr = loose files. cpak_relative: the pack path of a host path under the root.
+cpak::Pack* content_pack(const std::filesystem::path& content_root) {
+    return cpak::for_root(content_root.native());
+}
+std::optional<std::string> cpak_relative(const std::filesystem::path& content_root,
+                                         const std::filesystem::path& path) {
+    const auto relative = path.lexically_relative(content_root);
+    if (relative.empty() || *relative.begin() == "..") {
+        return std::nullopt;
+    }
+    return relative == "." ? std::string{} : relative.generic_string();
+}
+
 bool is_drive_path(std::string_view path) {
     return path.size() >= 2 &&
            ((path[0] >= 'A' && path[0] <= 'Z') ||
@@ -252,6 +267,10 @@ CafeFilesystem::CafeFilesystem(
             throw std::runtime_error("cannot open .wua: " + error);
         }
         content_root_ = canonical_root(title_root) / "content";
+    }
+    // nxcpak: <title>/content.cpak (+ .000 parts) serves content/ from a few big files (NWIIU_FS_CPAK=0 off).
+    if (!wua_ && !title_root.empty()) {
+        cpak::attach(content_root_.native(), content_root_.parent_path());
     }
     // csshaderlist S2: the renderer's first-launch scan reads the dump's shaders.
     if (!title_root.empty()) {
@@ -594,6 +613,21 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
         if (wua_) {
             return resolve_wua(name, detail);
         }
+        if (auto* pack = content_pack(content_root_)) {
+            if (invalid_relative(name)) {
+                detail = kErrorInvalidPath;
+                return std::nullopt;
+            }
+            std::string canonical;
+            const auto node = pack->find(name, &canonical);
+            if (!node) {
+                detail = pack->miss_reason(name) == cpak::Miss::NotDir ? kErrorNotDir : kErrorNotFound;
+                return std::nullopt;
+            }
+            detail = kErrorOk;
+            return ResolvedPath{canonical.empty() ? content_root_ : content_root_ / canonical, false,
+                                !node->is_dir};
+        }
         bool regular = false;
         if (auto path = resolve_under(content_root_, name, allow_missing, detail, &regular)) {
             return ResolvedPath{std::move(*path), false, regular};
@@ -843,6 +877,32 @@ void CafeFilesystem::write_stat(uint32_t address,
             abi::write_u32(memory_, address, 0x14, wua_size, pc);
             return;
         }
+        if (auto* pack = content_pack(content_root_)) {
+            if (const auto relative = cpak_relative(content_root_, path)) {
+                const auto node = pack->find(*relative);
+                uint32_t flags = 0;
+                uint32_t size = 0;
+                if (node) {
+                    flags = node->is_dir ? kStatDirectory : kStatFile;
+                    size = static_cast<uint32_t>(std::min<uint64_t>(
+                        node->size, std::numeric_limits<uint32_t>::max()));
+                    if (!node->is_dir && !g_stat_raw_lz && path.extension() == ".lz" &&
+                        path.filename().string().ends_with(".bfres.lz")) {
+                        if (auto buf = pack->open_stream(node->file)) {
+                            std::istream in(buf.get());
+                            if (const auto decoded = pmcs_bfres_lz_size(in)) {
+                                size = *decoded;
+                            }
+                        }
+                    }
+                }
+                abi::write_u32(memory_, address, 0x00, flags, pc);
+                abi::write_u32(memory_, address, 0x04, node && node->is_dir ? 0555U : 0444U, pc);
+                abi::write_u32(memory_, address, 0x10, size, pc);
+                abi::write_u32(memory_, address, 0x14, size, pc);
+                return;
+            }
+        }
     }
     std::error_code error;
     // nxload: read-only content stats repeat (FSGetStat then FSGetStatFile,
@@ -978,6 +1038,28 @@ CafeFilesystem::snapshot_directory_uncached(const std::filesystem::path& path,
             }
             detail = kErrorOk;
             return entries;
+        }
+        if (auto* pack = content_pack(content_root_)) {
+            if (const auto relative = cpak_relative(content_root_, path)) {
+                const auto* listing = pack->list(*relative);
+                if (!listing) {
+                    detail = pack->find(*relative) ? kErrorNotDir : kErrorNotFound;
+                    return std::nullopt;
+                }
+                std::vector<DirectoryEntry> entries;
+                entries.reserve(listing->size());
+                for (const auto& item : *listing) {
+                    DirectoryEntry entry;
+                    entry.name = item.name.substr(0, 255);
+                    entry.flags = item.is_dir ? kStatDirectory : kStatFile;
+                    entry.mode = item.is_dir ? 0555U : 0444U;
+                    entry.size = static_cast<uint32_t>(std::min<uint64_t>(
+                        item.size, std::numeric_limits<uint32_t>::max()));
+                    entries.push_back(std::move(entry));
+                }
+                detail = kErrorOk;
+                return entries;
+            }
         }
     }
     std::error_code error;
@@ -1262,6 +1344,42 @@ int32_t CafeFilesystem::open_file(
             static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
             return success(client);
         }
+        if (auto* pack = content_pack(content_root_)) {
+            if (const auto relative = cpak_relative(content_root_, resolved->path)) {
+                const auto node = pack->find(*relative);
+                if (!node) {
+                    return finish(client, kErrorNotFound, error_mask);
+                }
+                if (node->is_dir) {
+                    return finish(client, kErrorNotFile, error_mask);
+                }
+                File file;
+                file.client = client;
+                file.path = resolved->path;
+                file.read = true;
+                file.wua_buf = pack->open_stream(node->file);  // the pack's buffer rides in the .wua slot
+                if (!file.wua_buf) {
+                    return finish(client, kErrorNotFound, error_mask);
+                }
+                if (!guest_path.ends_with(".lz") &&
+                    file.path.filename().string().ends_with(".bfres.lz")) {
+                    std::istream in(file.wua_buf.get());
+                    if (auto decoded = decode_pmcs_bfres_lz(in)) {
+                        file.decoded_contents = std::move(*decoded);
+                    }
+                    in.clear();
+                    in.seekg(0);
+                }
+                const auto pack_handle = allocate_handle();
+                if (pack_handle == 0) {
+                    return finish(client, kErrorOutOfResources, error_mask);
+                }
+                abi::write_u32(memory_, output_handle, 0, pack_handle, pc);
+                const auto stored = files_.emplace(pack_handle, std::move(file)).first;
+                static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
+                return success(client);
+            }
+        }
     }
     std::error_code error;
     // nxload: resolve_under already lstat'ed the final component (plain file,
@@ -1534,6 +1652,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         std::error_code error;
         if (const auto wua_rel = wua_relative(resolved->path)) {
             const auto node = wua_->find(*wua_rel);
+            if (!node || !node->is_dir) {
+                return finish(client, kErrorNotDir, mask);
+            }
+        } else if (auto* pack = content_pack(content_root_);
+                   pack && cpak_relative(content_root_, resolved->path)) {
+            const auto node = pack->find(*cpak_relative(content_root_, resolved->path));
             if (!node || !node->is_dir) {
                 return finish(client, kErrorNotDir, mask);
             }
@@ -2564,6 +2688,14 @@ void CafeFilesystem::state_io(state::Archive& ar) {
                 if (!file.wua_buf)
                     throw state::StateError("save state: cannot re-open " + *relative +
                                             " in the title archive (another title?)");
+                auto stored = files_.emplace(h, std::move(file)).first;
+                static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
+                continue;
+            }
+            if (auto* pack = content_pack(content_root_)) {
+                const auto node = pack->find(where);
+                if (!node || node->is_dir || !(file.wua_buf = pack->open_stream(node->file)))
+                    throw state::StateError("save state: cannot re-open " + where + " in the content pack");
                 auto stored = files_.emplace(h, std::move(file)).first;
                 static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
                 continue;
