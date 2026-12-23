@@ -31,6 +31,7 @@
 #include "nx/dk_count.h"
 #include "nx/bind_shadow.h"
 #include "nx/uniform_hash.h"
+#include "nx/uniform_zero_ring.h"
 #include <switch.h>
 #include <sys/stat.h>
 
@@ -78,6 +79,14 @@ const bool g_nolock = nx_env_on("NWIIU_NX_NOLOCK");
 // uncached stores), each chunk's written range cleaned to memory (dkMemBlockFlushCpuCache) before the submit.
 const bool g_uniform_hash = nx_env_on("NWIIU_NX_UNIFORM_HASH");
 const bool g_uniform_cached = nx_env_on("NWIIU_NX_UNIFORM_CACHED");
+// nxrcpu2 (default off): NWIIU_NX_UNIFORM_ZERO_RING=1 = uniform chunks kept zero outside what the CPU wrote since the
+// command buffer's last acquire (nx/uniform_zero_ring.h): pushes skip the sparse hole and the zero padding, acquire
+// re-zeroes the recorded ranges. Counters in the 'nxrcpu2: zring' log line (every 4096 acquires).
+const bool g_zero_ring = nx_env_on("NWIIU_NX_UNIFORM_ZERO_RING");
+struct ZringStats {
+    std::atomic<uint64_t> acquires{0}, zeroed{0}, hole_skipped{0}, pad_skipped{0}, hole_written{0}, fresh_chunks{0};
+};
+ZringStats g_zring;
 
 void set_error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void set_error(const char* fmt, ...) {
@@ -335,6 +344,7 @@ struct SDL_GPUCommandBuffer {
     std::vector<uint32_t> uniform_used;  // nxrender R2c: bytes written per chunk since acquire (cache clean range)
     size_t uniform_index{0};
     uint32_t uniform_cursor{0};
+    nwii::nx::zring::Dirty uni_dirty;  // nxrcpu2 NWIIU_NX_UNIFORM_ZERO_RING: ranges written since acquire
     SDL_GPUGraphicsPipeline* pipeline{};
     bool in_pass{false};
     bool in_compute{false};  // nxpic: a compute pass is open (compute pushes bind at once)
@@ -487,6 +497,10 @@ uint8_t* uniform_alloc(SDL_GPUCommandBuffer* cb, uint32_t size, DkGpuAddr& gpu) 
         Pool& pool = g_uniform_cached ? cb->device->host_cached : cb->device->host;
         Alloc a = pool.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
         if (!a) return nullptr;
+        if (g_zero_ring) {  // nxrcpu2: a new chunk starts all zero (pool memory may hold an earlier owner's bytes)
+            std::memset(a.cpu(), 0, kUniformChunk);
+            g_zring.fresh_chunks.fetch_add(1, std::memory_order_relaxed);
+        }
         cb->uniform_mem.push_back(a);
         cb->uniform_used.push_back(0);
     }
@@ -539,9 +553,10 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     DkGpuAddr gpu{};
     uint8_t* cpu = uniform_alloc(cb, size, gpu);
     if (cpu == nullptr) return false;
-    std::memcpy(cpu, data, length);
     const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip, trimmed);
-    if (zero_to > length) std::memset(cpu + length, 0, zero_to - length);
+    const auto saved = nwii::nx::zring::write_plain(cpu, uint32_t(cb->uniform_index), cb->uniform_cursor - size, data,
+                                                    length, zero_to, g_zero_ring, &cb->uni_dirty);
+    if (saved.pad != 0) g_zring.pad_skipped.fetch_add(saved.pad, std::memory_order_relaxed);
     if (g_uniform_skip && g_uniform_hash) {
         cb->uni_hash.record(uint32_t(stage), slot, h, length);
     } else {
@@ -578,14 +593,19 @@ bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t sl
     DkGpuAddr gpu{};
     uint8_t* cpu = uniform_alloc(cb, size, gpu);
     if (cpu == nullptr) return false;
-    std::memcpy(cpu, head, head_bytes);
-    if (l.zero_to > l.zero_from) std::memset(cpu + l.zero_from, 0, l.zero_to - l.zero_from);
-    if (l.tail_len != 0) std::memcpy(cpu + l.tail_at, tail, l.tail_len);
     const uint32_t end = l.tail_len != 0 ? l.tail_at + l.tail_len : head_bytes;
     // nxface (best4 merge): a trimmed sparse push also zeroes the whole bound range (same stale-ring rule as uniform_push).
     const bool trimmed = g_uniform_trim && l.length < head_bytes + hole_bytes + tail_bytes;
     const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(std::max(end, l.length), size, g_uniform_skip, trimmed);
-    if (zero_to > end && end >= l.length) std::memset(cpu + end, 0, zero_to - end);
+    // nxrcpu2: head, hole zeros, tail, padding zeros (or, NWIIU_NX_UNIFORM_ZERO_RING, head + tail into a zero slot)
+    const auto saved = nwii::nx::zring::write_sparse(cpu, uint32_t(cb->uniform_index), cb->uniform_cursor - size, l,
+                                                     head, head_bytes, tail, end, zero_to, g_zero_ring, &cb->uni_dirty);
+    if (g_zero_ring) {
+        g_zring.hole_skipped.fetch_add(saved.hole, std::memory_order_relaxed);
+        g_zring.pad_skipped.fetch_add(saved.pad, std::memory_order_relaxed);
+    } else {
+        g_zring.hole_written.fetch_add(l.zero_to - l.zero_from, std::memory_order_relaxed);
+    }
     cb->uni_shadow.forget(uint32_t(stage), slot);
     cb->uni_hash.record(uint32_t(stage), slot, h, l.length);
     uniform_bind(cb, stage, slot, gpu, size);
@@ -1373,6 +1393,20 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     cb->uniform_index = 0;
     cb->uniform_cursor = 0;
     std::fill(cb->uniform_used.begin(), cb->uniform_used.end(), 0u);
+    if (g_zero_ring) {  // nxrcpu2: this buffer's fence has passed (or it was never submitted): zero what it wrote
+        const uint64_t z = cb->uni_dirty.clear(cb->uniform_mem.size(), [cb](uint32_t chunk, uint32_t off, uint32_t len) {
+            std::memset(cb->uniform_mem[chunk].cpu() + off, 0, len);
+        });
+        g_zring.zeroed.fetch_add(z, std::memory_order_relaxed);
+    }
+    if (const uint64_t n = g_zring.acquires.fetch_add(1, std::memory_order_relaxed) + 1; n % 4096 == 0)
+        nwii::nx::log("nxrcpu2: zring on=%d acquires=%llu zeroed_kb=%llu hole_skipped_kb=%llu pad_skipped_kb=%llu "
+                      "hole_written_kb=%llu fresh_chunks=%llu",
+                      g_zero_ring ? 1 : 0, (unsigned long long)n, (unsigned long long)(g_zring.zeroed.load() >> 10),
+                      (unsigned long long)(g_zring.hole_skipped.load() >> 10),
+                      (unsigned long long)(g_zring.pad_skipped.load() >> 10),
+                      (unsigned long long)(g_zring.hole_written.load() >> 10),
+                      (unsigned long long)g_zring.fresh_chunks.load());
     cb->pipeline = nullptr;
     cb->in_pass = false;
     cb->in_compute = false;
