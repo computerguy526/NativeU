@@ -158,4 +158,20 @@ struct CodeMemPiece {
     uint64_t bytes;
 };
 
+// nxwin-s1 (PPSSPP MemArenaHorizon): virtmemFindCodeMemory does not skip the kernel's stack region (ASLR-placed),
+// and svcMapProcessCodeMemory refuses a range that overlaps it. A 4 GiB+ window is likely to cross it, and a test map
+// of the first granule does not prove the rest. Check the whole candidate against the regions it must not touch.
+struct VaRegion { uint64_t base{0}, size{0}; };
+inline bool va_overlap(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
+    if (a_size == 0 || b_size == 0) return false;
+    return a < b + b_size && b < a + a_size;
+}
+// Index of the first region the candidate overlaps, or -1 when it is clear of all of them.
+inline int window_conflict(uint64_t base, uint64_t size, const VaRegion* regions, int n) {
+    for (int i = 0; i < n; ++i)
+        if (va_overlap(base, size, regions[i].base, regions[i].size)) return i;
+    return -1;
+}
+inline constexpr int kWindowFindTries = 16;
+
 }  // namespace nwii::nx

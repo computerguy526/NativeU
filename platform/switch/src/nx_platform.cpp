@@ -109,7 +109,15 @@ bool map_codemem(uintptr_t address, uint64_t size) {
     if (R_FAILED(rc)) {
         g_window.slab->give_back(src, size);
         g_window.last_rc = rc;
-        g_window.commit_failures.fetch_add(1, std::memory_order_relaxed);
+        // nxwin-s1: a refused commit after the test map (region overlap, kernel limits): one clear line with the
+        // region map, so a later fault in this range is explained (the access then takes the FATAL path).
+        if (g_window.commit_failures.fetch_add(1, std::memory_order_relaxed) == 0 && !g_window.pieces.empty())
+            boot_markf("window: COMMIT REFUSED %p +%lu KiB rc=0x%x (window %p +%lu MiB; stack %p +%lu MiB, alias %p)",
+                       reinterpret_cast<void*>(address), static_cast<unsigned long>(size >> 10), rc,
+                       reinterpret_cast<void*>(g_window.base), static_cast<unsigned long>(g_window.size >> 20),
+                       reinterpret_cast<void*>(info(InfoType_StackRegionAddress)),
+                       static_cast<unsigned long>(info(InfoType_StackRegionSize) >> 20),
+                       reinterpret_cast<void*>(info(InfoType_AliasRegionAddress)));
         return false;
     }
     g_window.pieces.push_back({address, reinterpret_cast<u64>(src), size});
@@ -184,14 +192,32 @@ void* reserve_codemem(uint64_t bytes) {
         log("nxmem: no own process handle (%s): no code-memory window", how);
         return nullptr;
     }
+    // nxwin-s1: the kernel refuses code-memory maps that overlap the stack region (and the window must not touch
+    // alias/heap either); virtmemFindCodeMemory does not skip the stack region. Re-find on overlap, bounded.
+    const VaRegion keep_out[3] = {{info(InfoType_StackRegionAddress), info(InfoType_StackRegionSize)},
+                                  {info(InfoType_AliasRegionAddress), info(InfoType_AliasRegionSize)},
+                                  {info(InfoType_HeapRegionAddress), info(InfoType_HeapRegionSize)}};
+    static const char* const kKeepOutName[3] = {"stack", "alias", "heap"};
+    VirtmemReservation* skipped[kWindowFindTries] = {};
+    int n_skipped = 0, tries = 0;
+    void* found = nullptr;
     virtmemLock();
-    // One granule of slack so the window starts 2 MiB aligned (large-page friendly); 64 KiB guard either side.
-    void* found = virtmemFindCodeMemory(bytes + kGranule, 0x10000);
-    if (found != nullptr) {
-        found = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(found) + kGranule - 1) & ~(kGranule - 1));
-        g_window.reservation = virtmemAddReservation(found, bytes);
+    for (; tries < kWindowFindTries; ++tries) {
+        // One granule of slack so the window starts 2 MiB aligned (large-page friendly); 64 KiB guard either side.
+        void* cand = virtmemFindCodeMemory(bytes + kGranule, 0x10000);
+        if (cand == nullptr) break;
+        void* aligned = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(cand) + kGranule - 1) & ~(kGranule - 1));
+        const int c = window_conflict(reinterpret_cast<uint64_t>(aligned), bytes, keep_out, 3);
+        if (c < 0) { found = aligned; break; }
+        log("nxmem: window candidate %p +%lu MiB overlaps the %s region %p +%lu MiB: re-find", aligned, bytes >> 20,
+            kKeepOutName[c], reinterpret_cast<void*>(keep_out[c].base), static_cast<unsigned long>(keep_out[c].size >> 20));
+        skipped[n_skipped++] = virtmemAddReservation(cand, bytes + kGranule);  // hide it from the next find
+        if (skipped[n_skipped - 1] == nullptr) { --n_skipped; break; }
     }
+    if (found != nullptr) g_window.reservation = virtmemAddReservation(found, bytes);
+    for (int i = 0; i < n_skipped; ++i) virtmemRemoveReservation(skipped[i]);
     virtmemUnlock();
+    if (tries > 0) boot_markf("window: codemem: %d candidate(s) skipped (stack/alias/heap overlap)", tries);
     if (found == nullptr || g_window.reservation == nullptr) {
         boot_mark("window: codemem: no free code-region range for the window", true);
         log("nxmem: virtmemFindCodeMemory(%lu MiB) failed", bytes >> 20);
