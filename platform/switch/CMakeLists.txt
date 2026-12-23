@@ -109,6 +109,16 @@ else()
 endif()
 target_include_directories(nwiiu_runtime PRIVATE ${NX_ZSTD_INCLUDE})
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer nwiiu_wua_vfs ${DEKO3D_LIB} ${NX_ZSTD_LIB})
+# pmnx: .wua titles read in place on the Switch too (zarchive over the same libzstd): exFAT cards and Ryujinx runs
+# keep one archive instead of 8000+ loose files (FAT32 still needs the loose dump: files > 4 GiB). Same PUBLIC define
+# as the Mac build (cmake/NwiiuWua.cmake): wua_vfs.h's Archive layout depends on it.
+set(NX_ZA ${NU}/nWiiURuntime/third_party/zarchive)
+add_library(nwiiu_zarchive STATIC ${NX_ZA}/src/zarchivereader.cpp ${NX_ZA}/src/sha_256.c)
+target_include_directories(nwiiu_zarchive SYSTEM PUBLIC ${NX_ZA}/include ${NX_ZA}/src)
+target_include_directories(nwiiu_zarchive SYSTEM PRIVATE ${NX_ZSTD_INCLUDE})
+target_link_libraries(nwiiu_zarchive PUBLIC ${NX_ZSTD_LIB})
+target_link_libraries(nwiiu_wua_vfs PUBLIC nwiiu_zarchive)
+target_compile_definitions(nwiiu_wua_vfs PUBLIC NWIIU_HAVE_ZSTD=1)
 
 if(NWIIU_NX_SDL3_INCLUDE)
     add_library(nwiiu_sdl_nx STATIC
