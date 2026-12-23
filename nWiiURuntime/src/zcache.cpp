@@ -1,4 +1,5 @@
 #include "runtime/thread_role.h"
+#include "runtime/fs_replace.h"
 #include "runtime/zcache.h"
 #include "runtime/nxpak.h"
 
@@ -218,7 +219,7 @@ bool write_atomic(const std::filesystem::path& p, const std::vector<uint8_t>& by
         }
     }
     if (ok) {
-        std::filesystem::rename(tmp, p, ec);
+        ::nwii::runtime::fsx::replace(tmp, p, ec);
         ok = !ec;
     }
     if (!ok) std::filesystem::remove(tmp, ec);
