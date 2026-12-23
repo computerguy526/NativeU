@@ -191,6 +191,26 @@ target_compile_options(lean_pc2_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME lean_pc2_test COMMAND lean_pc2_test)
 
+# nxfault: --fault-access (unchecked pinned-form accesses, data abort -> slow label) vs the checked pinned
+# form vs the interpreter, on a Horizon-like arena (uncommitted granules fault on this host too).
+add_executable(fault_access_test tests/fault_access_test.cpp tests/generated/fault_access_fixture.cpp)
+target_link_libraries(fault_access_test PRIVATE nwiiu_recomp)
+target_include_directories(fault_access_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(fault_access_test PRIVATE
+    NWIIU_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/fault_access_fixture.cpp")
+target_compile_options(fault_access_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fault_access_test COMMAND fault_access_test)
+# best7p: the same cases with --lean-pc2 + --psq-gqr0 on top of --fault-access (pinned line combo).
+add_executable(fault_access_combo_test tests/fault_access_test.cpp tests/generated/fault_access_combo_fixture.cpp)
+target_link_libraries(fault_access_combo_test PRIVATE nwiiu_recomp)
+target_include_directories(fault_access_combo_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(fault_access_combo_test PRIVATE NWIIU_FAULT_COMBO=1
+    NWIIU_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/fault_access_combo_fixture.cpp")
+target_compile_options(fault_access_combo_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fault_access_combo_test COMMAND fault_access_combo_test)
+
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
 target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWiiURuntime/tests)

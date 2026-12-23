@@ -82,6 +82,7 @@ using Ctx = CPUContext;
 #undef NWII_PPC_NOPC_REINCLUDE
 #pragma pop_macro("inline")
 #undef NWII_PPC_INL_REINCLUDE
+#undef NWII_PPC_NOPC_REINCLUDE
 } // namespace nwii::runtime::ppc::nopc
 #endif // NWII_PPC_NOPC_H
 
@@ -100,5 +101,26 @@ using Ctx = CPUContext;
 #undef NWII_PPC_NOPC_REINCLUDE
 #pragma pop_macro("inline")
 #undef NWII_PPC_INL_REINCLUDE
+#undef NWII_PPC_NOPC_REINCLUDE
 } // namespace nwii::runtime::pin::ppc::nopc
+#endif
+
+#if defined(NWII_FAULT_ACCESS_INCLUDED) && !defined(NWII_FAULT_NOPC_DEFINED)
+#define NWII_FAULT_NOPC_DEFINED 1
+// best7p: --lean-pc2 over --fault-access. pinned_codegen.h retargets the
+// fault flavour at nwii::runtime::pin::fault::ppc::, so pc2 text names this
+// namespace: pinned context through PcView, the fault memory view.
+namespace nwii::runtime::pin::fault::ppc::nopc {
+using CPUContext = ::nwii::runtime::PcView<::nwii::runtime::pin::CPUContextView>;
+using Ctx = CPUContext;
+using GuestMemory = ::nwii::runtime::pin::fault::GuestMemoryView;
+#define NWII_PPC_INL_REINCLUDE 1
+#define NWII_PPC_NOPC_REINCLUDE 1
+#pragma push_macro("inline")
+#define inline inline __attribute__((always_inline))
+#include "runtime/ppc_semantics_inl.h"
+#pragma pop_macro("inline")
+#undef NWII_PPC_INL_REINCLUDE
+#undef NWII_PPC_NOPC_REINCLUDE
+} // namespace nwii::runtime::pin::fault::ppc::nopc
 #endif

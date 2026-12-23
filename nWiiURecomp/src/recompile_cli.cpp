@@ -273,6 +273,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::string_view hot_order_path;
     bool hot_tiers = false;
     bool pinned_args = false;
+    bool fault_access = false;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -334,6 +335,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             hot_order_path = arguments[index];
         } else if (arguments[index] == "--pinned-args") {
             pinned_args = true;
+        } else if (arguments[index] == "--fault-access") {
+            fault_access = true;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -370,7 +373,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -414,6 +417,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             throw std::runtime_error("--hot-tiers needs --hot-order");
         }
         project_options.pinned_args = pinned_args;
+        project_options.fault_access = fault_access;
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -481,6 +485,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.psq_gqr0 ? " psq-gqr0=on" : "")
              << (project_options.hot_layout ? " hot-layout=on" : "")
              << (project_options.pinned_args ? " pinned-args=on" : "")
+             << (project_options.fault_access ? " fault-access=on" : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");

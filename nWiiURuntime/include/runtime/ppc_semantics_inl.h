@@ -1930,7 +1930,7 @@ template <bool W>
 NWII_COLD_PATH void psq_st_miss(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t address) {
     psq_st(cpu, memory, frs, 0, W, 0, static_cast<int32_t>(address));
 }
-#else
+#elif !defined(NWII_PPC_NOPC_REINCLUDE)  // lean-pc2 keeps psq sites as emitted: no PcView copy needed
 template <bool W>
 NWII_FORCE_INLINE void psq_l_miss(CPUContext& cpu, GuestMemory&, uint32_t frt, uint32_t address) {
     ::nwii::runtime::ppc::psq_l_miss<W>(cpu.real, ::nwii::runtime::pin::memory_object(), frt, address);

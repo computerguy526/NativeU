@@ -79,9 +79,11 @@ inline std::string multiword(uint32_t word) {
 }
 
 // The plain body text, retargeted at the helpers built over the views.
-inline std::string retarget(std::string body) {
+// `fault` (nxfault --fault-access): the helpers over the unchecked fault
+// memory view of runtime/fault_access.h instead.
+inline std::string retarget(std::string body, bool fault = false) {
     constexpr std::string_view from = "nwii::runtime::ppc::";
-    constexpr std::string_view to = "nwii::runtime::pin::ppc::";
+    const std::string_view to = fault ? "nwii::runtime::pin::fault::ppc::" : "nwii::runtime::pin::ppc::";
     for (size_t at = 0; (at = body.find(from, at)) != std::string::npos;
          at += to.size())
         body.replace(at, from.size(), to);
@@ -100,15 +102,19 @@ inline std::string declaration(std::string_view plain) {
 // pinned body, which is the code that runs in chains.
 // `body` (nxcode --hot-tiers): the name the pinned body is emitted under
 // (nwii_t<tier>_<symbol>_p; symbol(plain) is then an alias); empty = symbol(plain).
+// `fault` (nxfault --fault-access): the pinned form's memory is the
+// unchecked view of runtime/fault_access.h.
 inline std::string head(std::string_view plain, bool pinned_form,
-                        std::string_view mark = {}, const std::string& body = {}) {
+                        std::string_view mark = {}, const std::string& body = {},
+                        bool fault = false) {
     std::string text = "\nextern \"C\" " + std::string(mark) + "NWII_PIN_CC void " +
                        (body.empty() ? symbol(plain) : body) +
                        "(NWII_PIN_PARAMS) {\n";
     if (pinned_form) {
         text += "    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,\n"
                 "        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};\n"
-                "    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n";
+                + std::string(fault ? "    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n"
+                                    : "    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n");
     } else {
         text += "    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;\n"
                 "    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();\n"

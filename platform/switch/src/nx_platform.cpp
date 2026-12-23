@@ -181,6 +181,8 @@ void install_commit_hooks() {
     nwii::runtime::ArenaCommitHooks hooks;
     hooks.commit = arena_commit_hook;
     hooks.policy = g_window.on_touch ? nwii::runtime::ArenaCommitPolicy::touch : nwii::runtime::ArenaCommitPolicy::map;
+    // nxfault: commit_range backs whole granules of the window (= arena base), read by fault mode only.
+    hooks.granule = g_window.map ? g_window.map->granule_bytes() : kGranule;
     nwii::runtime::set_arena_commit_hooks(hooks);
 }
 

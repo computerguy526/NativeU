@@ -1461,7 +1461,12 @@ std::string generate_native(
     const bool pin_form = pin_abi && !paired && regions.empty() &&
                           spans.empty() && copy_edge.empty() &&
                           pinned::pin_safe(instructions, psq_gqr0);
+    if (options != nullptr && options->fault_access && !pin_abi)
+        throw std::invalid_argument("--fault-access needs --pinned-args");
+    // nxfault --fault-access: pinned-form bodies over the unchecked memory view.
+    const bool fault_form = pin_form && options->fault_access;
     if (pin_abi) output << "#include \"runtime/pinned_args.h\"\n";
+    if (fault_form) output << "#include \"runtime/fault_access.h\"\n";
     if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
     if (collect) output << "#include \"runtime/native_edges.h\"\n";
     const bool hot_block = options != nullptr && options->hot_blocks.contains(start_address);
@@ -1521,7 +1526,7 @@ std::string generate_native(
     if (pin_abi)
         output << pinned::head(name, pin_form,
                                hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "",
-                               tiered ? body_name + "_p" : std::string{});
+                               tiered ? body_name + "_p" : std::string{}, fault_form);
     else
     output << "\n"
               "extern \"C\" "
@@ -1602,7 +1607,7 @@ std::string generate_native(
                                         "): " + error.what());
         }
     });
-    output << (pin_form ? pinned::retarget(body.str()) : body.str());
+    output << (pin_form ? pinned::retarget(body.str(), fault_form) : body.str());
     if (batch) {
         // Anything thrown inside the body (GuestFault from a memory slow path,
         // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of
