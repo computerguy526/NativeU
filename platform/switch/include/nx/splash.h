@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdlib>
 #include <vector>
@@ -150,6 +151,16 @@ struct Stall {
         return Act::pass;
     }
 };
+
+// ---- start gate (sp_init in nx_sdl_render.cpp) ----
+// NWIIU_SPLASH=1, not a scripted rig run (scripted_run: EXIT_SWAP>0 / PAD_SCRIPT / NX_FAKE_HID; BENCH alone is passive),
+// and only once per process: SDL_CreateRenderer runs again for a second window (the GamePad popup), and a second start
+// would assign over the running tick std::thread (std::terminate).
+inline bool should_start(bool already_started, const char* splash, bool scripted) {
+    if (already_started) return false;
+    if (splash == nullptr || std::strcmp(splash, "1") != 0) return false;
+    return !scripted;
+}
 
 // ---- spinner: 12 spokes in the bottom-right corner, one bright head with a fading tail ----
 inline void draw_spinner(uint8_t* rgba, uint32_t w, uint32_t h, uint32_t frame) {
