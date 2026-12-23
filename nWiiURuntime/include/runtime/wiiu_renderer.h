@@ -81,6 +81,7 @@
 #include "runtime/shader_cache.h"
 #include "runtime/spirv_lease.h"
 #include "runtime/tex_budget.h"
+#include "runtime/mem_budget.h"
 #include "runtime/first_launch.h"
 #include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
@@ -2349,6 +2350,10 @@ private:
             const char* v = std::getenv("NWIIU_TEX_BUDGET_AGE");
             return v != nullptr && v[0] != '\0' ? std::strtoull(v, nullptr, 10) : uint64_t{120};
         }();
+        // nxmembudget NWIIU_MEMBUDGET: publish the decoded-texture bytes every 30 swaps and serve the governor's
+        // trim request at the next swap (render thread; releases go through the GPU's deferred release, so a
+        // texture a submit in flight still reads is freed after its fence).
+        if (membudget::env_mode() != membudget::Mode::off) membudget_sweep();
         if (budget == 0 || swap_count_ % 30 != 0) return;
         std::vector<texbudget::Entry> entries;
         std::vector<TextureKey> keys;
@@ -2368,6 +2373,46 @@ private:
             gpu_texture_used_.erase(keys[id]);
             ++tex_budget_evicted_;
         }
+    }
+    uint64_t gpu_texture_bytes(const WiiUGpu::Texture& tex) const {
+        const uint64_t scale = tex.scale ? tex.scale : 1u;
+        uint64_t bytes = uint64_t{tex.width} * tex.height * scale * scale * WiiUGpu::texel_bytes(tex.format);
+        if (tex.levels > 1) bytes += bytes / 3;
+        return bytes;
+    }
+    void membudget_sweep() {
+        auto& req = membudget::textures();
+        if (!req.pending() && swap_count_ % 30 != 0) return;
+        uint64_t total = 0;
+        for (const auto& [key, tex] : gpu_textures_) total += gpu_texture_bytes(tex);
+        uint64_t want = 0;
+        membudget::Level level = membudget::Level::ok;
+        if (req.take(want, level)) {
+            std::vector<membudget::Candidate> cands;
+            std::vector<TextureKey> keys;
+            cands.reserve(gpu_textures_.size());
+            keys.reserve(gpu_textures_.size());
+            for (const auto& [key, tex] : gpu_textures_) {
+                const auto used = gpu_texture_used_.find(key);
+                // textures sampled this swap or last are excluded by min_age (>= 2); fences are the GPU's job
+                cands.push_back({keys.size(), gpu_texture_bytes(tex),
+                                 used != gpu_texture_used_.end() ? used->second : 0, 0, false});
+                keys.push_back(key);
+            }
+            const auto victims =
+                membudget::pick_lru(std::move(cands), want, swap_count_, membudget::min_age_for(level, 120), 0);
+            uint64_t released = 0;
+            for (const uint64_t id : victims) {
+                if (const auto f = gpu_textures_.find(keys[id]); f != gpu_textures_.end())
+                    released += gpu_texture_bytes(f->second);
+                tex_preload_release(keys[id]);
+                gpu_texture_used_.erase(keys[id]);
+                ++tex_budget_evicted_;
+            }
+            req.report_released(released);
+            total -= std::min(total, released);
+        }
+        req.publish_bytes(total);
     }
     void tex_preload_sweep() {
         if (tex_preload_adopted_.empty() || swap_count_ % texpreload::kAdoptedSweepEvery != 0) return;

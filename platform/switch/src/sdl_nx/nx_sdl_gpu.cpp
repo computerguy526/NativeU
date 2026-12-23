@@ -233,6 +233,8 @@ struct SDL_GPUDevice {
     nwii::nx::submit::Ring<SDL_GPUCommandBuffer*> ring;
     int open_cmdbufs{0};
     std::vector<SDL_GPUCommandBuffer*> idle_cmdbufs;
+    std::vector<SDL_GPUCommandBuffer*> all_cmdbufs;               // nxmembudget census
+    std::vector<SDL_GPUTransferBuffer*> live_transfers;           // nxmembudget census + spare trim
     std::unordered_map<uint64_t, SDL_GPUShader*> shaders;  // by code hash + stage
     std::string dksh_dir;
     filediag::OpenStats dksh_opens;  // nxshade: loose DKSH open times (hardware FAT lookups)
@@ -516,6 +518,90 @@ NxGpuStats nx_sdl_gpu_stats() {
     return s;
 }
 
+NxGpuMemStats nx_sdl_gpu_mem_stats() {
+    NX_LOCK;
+    NxGpuMemStats m;
+    if (!g_device) return m;
+    auto* d = g_device;
+    m.cmdbufs = d->all_cmdbufs.size();
+    m.idle_cmdbufs = d->idle_cmdbufs.size();
+    const auto sum = [](const std::vector<Alloc>& v) {
+        uint64_t b = 0;
+        for (const auto& a : v) b += a.size;
+        return b;
+    };
+    for (auto* cb : d->all_cmdbufs) {
+        m.cmd_bytes += sum(cb->cmd_mem);
+        m.uniform_bytes += sum(cb->uniform_mem);
+    }
+    for (auto* cb : d->idle_cmdbufs) {
+        m.idle_cmd_bytes += sum(cb->cmd_mem);
+        m.idle_uniform_bytes += sum(cb->uniform_mem);
+    }
+    m.transfers = d->live_transfers.size();
+    for (auto* t : d->live_transfers) {
+        m.transfer_bytes += t->mem.size;
+        m.spares += t->spares.size();
+        for (const auto& sp : t->spares) {
+            m.spare_bytes += sp.mem.size;
+            if (d->ring.done(sp.serial)) m.idle_spare_bytes += sp.mem.size;
+        }
+    }
+    m.image_reserved = d->images.reserved();
+    m.buffer_reserved = d->buffers.reserved();
+    m.host_reserved = d->host.reserved();
+    m.code_reserved = d->code.reserved();
+    return m;
+}
+
+uint64_t nx_sdl_trim_spares(uint64_t want) {
+    NX_LOCK;
+    if (!g_device) return 0;
+    auto* d = g_device;
+    run_deferred(d);  // retire finished submits first so their serials count as done
+    const uint64_t before = d->host.reserved();
+    uint64_t picked = 0;
+    for (auto* t : d->live_transfers) {
+        if (picked >= want) break;
+        auto& sp = t->spares;
+        for (size_t i = 0; i < sp.size() && picked < want;) {
+            if (d->ring.done(sp[i].serial)) {  // no submit in flight reads it; spares are never named by open cmdbufs
+                picked += sp[i].mem.size;
+                d->host.release(sp[i].mem);
+                sp.erase(sp.begin() + long(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+    const uint64_t after = d->host.reserved();
+    return before > after ? before - after : 0;
+}
+
+uint64_t nx_sdl_trim_rings(uint64_t want, unsigned keep_uniform_chunks) {
+    NX_LOCK;
+    if (!g_device) return 0;
+    auto* d = g_device;
+    run_deferred(d);
+    const uint64_t before = d->host.reserved();
+    uint64_t picked = 0;
+    for (auto* cb : d->idle_cmdbufs) {  // retired (fence passed) or cancelled: nothing reads their memory
+        if (picked >= want) break;
+        while (cb->uniform_mem.size() > keep_uniform_chunks) {
+            picked += cb->uniform_mem.back().size;
+            d->host.release(cb->uniform_mem.back());
+            cb->uniform_mem.pop_back();
+        }
+        while (cb->cmd_mem.size() > 1) {  // dkCmdBufClear dropped them; acquire re-adds chunk 0 and grows again
+            picked += cb->cmd_mem.back().size;
+            d->host.release(cb->cmd_mem.back());
+            cb->cmd_mem.pop_back();
+        }
+    }
+    const uint64_t after = d->host.reserved();
+    return before > after ? before - after : 0;
+}
+
 // ---------------------------------------------------------------- device
 extern "C" {
 
@@ -739,12 +825,17 @@ SDL_GPUTransferBuffer* SDL_CreateGPUTransferBuffer(SDL_GPUDevice* d, const SDL_G
         delete t;
         return nullptr;
     }
+    d->live_transfers.push_back(t);
     return t;
 }
 
 void SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t) {
     NX_LOCK;
     if (!t) return;
+    if (auto it = std::find(d->live_transfers.begin(), d->live_transfers.end(), t); it != d->live_transfers.end()) {
+        *it = d->live_transfers.back();
+        d->live_transfers.pop_back();
+    }
     d->ring.defer([d, t] {
         d->host.release(t->mem);
         for (auto& sp : t->spares) d->host.release(sp.mem);
@@ -1138,6 +1229,7 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
         maker.userData = cb;
         maker.cbAddMem = cmd_add_mem;
         cb->cmd = dkCmdBufCreate(&maker);
+        d->all_cmdbufs.push_back(cb);
     }
     cb->cmd_used = 0;
     cb->uniform_index = 0;

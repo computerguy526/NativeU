@@ -13,6 +13,8 @@
 #include "runtime/machine.h"
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
+#include "runtime/mem_budget.h"
+#include <thread>
 
 #include <array>
 #include "nx/bench.h"
@@ -49,7 +51,62 @@ void register_recompiled_blocks(nwii::runtime::Executor& executor);
 // profile_target() / profile_hooks(), cut from the generated main.cpp at configure time.
 #include "nx_profile.inc"
 
+extern "C" char* fake_heap_start;  // libnx: the heap hbloader / the loader gave us (fixed for the process)
+extern "C" char* fake_heap_end;
+
 namespace {
+// nxmembudget (NWIIU_MEMBUDGET=census|1, runtime/mem_budget.h): headroom = libnx heap capacity - malloc arena
+// + free bytes inside the arena. The svcGetInfo "free" on the boot lines is NOT memory we can use: hbloader /
+// the NRO loader already moved every free byte into our heap, so it stays constant (3 MiB HW, 534 MiB Ryujinx).
+// A small thread samples every 250 ms and steps the governor (it never logs: log() from a side thread faulted
+// in _write_r, nxfix2); the guest loop's beat logs its numbers.
+struct MemGov {
+    std::atomic<bool> stop{false};
+    std::thread th;
+    std::atomic<uint64_t> cap{0}, arena{0}, inuse{0}, fordblks{0}, headroom{0}, min_headroom{~uint64_t{0}};
+    std::atomic<uint64_t> min_at_swap{0}, steps{0}, trim_steps{0}, last_freed{0};
+    static uint64_t heap_cap() {
+        return fake_heap_end > fake_heap_start ? static_cast<uint64_t>(fake_heap_end - fake_heap_start) : 0;
+    }
+    uint64_t sample() {
+        const struct mallinfo mi = mallinfo();
+        const uint64_t c = heap_cap(), a = static_cast<unsigned>(mi.arena), f = static_cast<unsigned>(mi.fordblks);
+        cap.store(c, std::memory_order_relaxed);
+        arena.store(a, std::memory_order_relaxed);
+        inuse.store(static_cast<unsigned>(mi.uordblks), std::memory_order_relaxed);
+        fordblks.store(f, std::memory_order_relaxed);
+        const uint64_t h = (c > a ? c - a : 0) + f;
+        headroom.store(h, std::memory_order_relaxed);
+        return h;
+    }
+    template <class SwapFn>
+    void start(SwapFn swaps_now) {
+        th = std::thread([this, swaps_now] {
+            auto& g = nwii::runtime::membudget::global();
+            const uint64_t t0 = armGetSystemTick();
+            while (!stop.load(std::memory_order_relaxed)) {
+                const uint64_t h = sample();
+                if (h < min_headroom.load(std::memory_order_relaxed)) {
+                    min_headroom.store(h, std::memory_order_relaxed);
+                    min_at_swap.store(swaps_now(), std::memory_order_relaxed);
+                }
+                const uint64_t ms = armTicksToNs(armGetSystemTick() - t0) / 1'000'000ull + 1;
+                const auto st = g.step(h, ms);
+                steps.fetch_add(1, std::memory_order_relaxed);
+                if (st.trimmed) {
+                    trim_steps.fetch_add(1, std::memory_order_relaxed);
+                    last_freed.store(st.freed, std::memory_order_relaxed);
+                }
+                svcSleepThread(250'000'000ll);
+            }
+        });
+    }
+    ~MemGov() {
+        stop.store(true);
+        if (th.joinable()) th.join();
+    }
+};
+
 // nxslow: CPU clock words (nx/clock_plan.h). Session-wide rate via clkrst (pcv before 8.0.0), restored at exit;
 // boot-time boost mode via appletSetCpuBoostMode. Main thread + guest-loop thread only, no locking needed beyond
 // the one-writer pattern (the loop thread owns it once the title runs).
@@ -338,6 +395,20 @@ void run_title(void*) {
         nx::log("nxm1: rpx loaded; making execution image");
         nx::boot_mark("title: rpx loaded; making execution image");
         auto image = runtime::make_execution_image(rpx);
+        if (runtime::membudget::env_mode() != runtime::membudget::Mode::off) {
+            // nxmembudget: the parsed RPX (decompressed sections, relocations, symbols) is not used after the
+            // execution image is made; govern mode drops it (census only reports what it holds).
+            uint64_t held = 0;
+            for (const auto& sec : rpx.sections) held += sec.data.capacity();
+            held += rpx.relocations.capacity() * sizeof(rpx.relocations[0]) + rpx.symbols.capacity() * sizeof(rpx.symbols[0]);
+            const unsigned before = static_cast<unsigned>(mallinfo().uordblks);
+            if (runtime::membudget::env_mode() == runtime::membudget::Mode::govern) rpx = {};
+            const unsigned after = static_cast<unsigned>(mallinfo().uordblks);
+            nx::log("nxmb: parsed rpx holds ~%.1f MiB (sections+relocs+symbols); %s (heap in use %.1f -> %.1f MiB)",
+                    double(held) / 1048576.0,
+                    runtime::membudget::env_mode() == runtime::membudget::Mode::govern ? "released" : "kept (census)",
+                    double(before) / 1048576.0, double(after) / 1048576.0);
+        }
         nx::boot_mark("title: execution image made; creating Machine (guest memory mmap/window)");
         runtime::Machine machine(image, options.title_root, options.save_root, options.shared_font, profile_hooks());
         nx::boot_mark("title: Machine ready; registering recompiled blocks", true);
@@ -415,6 +486,68 @@ void run_title(void*) {
         struct ShutdownGuard {
             ~ShutdownGuard() { nx::watchdog_stop(); nx::prof_stop(); }
         } shutdown_guard;
+        // nxmembudget: sources (census) + trimmers (govern), sampler thread; stopped before `machine` dies
+        namespace mb = runtime::membudget;
+        const mb::Mode mb_mode = mb::env_mode();
+        MemGov memgov;
+        if (mb_mode != mb::Mode::off) {
+            auto& g = mb::global();
+            g.set_mode(mb_mode);
+            g.set_thresholds(mb::thresholds_from(std::getenv("NWIIU_MEMBUDGET_LEVELS")));
+            const runtime::GuestMemory* gm = &image.memory;
+            // paged store: resident 4 KiB pages + the page table (8 MiB) and permission bytes (1 MiB)
+            g.add_source("guest", [gm] { return gm->resident_bytes() + (uint64_t{9} << 20); });
+            g.add_source("tex", [] { return mb::textures().bytes(); });
+            g.add_source("dk_img", [] { return nx_sdl_gpu_mem_stats().image_reserved; });
+            g.add_source("dk_buf", [] { return nx_sdl_gpu_mem_stats().buffer_reserved; });
+            g.add_source("dk_code", [] { return nx_sdl_gpu_mem_stats().code_reserved; });
+            g.add_source("host_rings", [] { const auto m = nx_sdl_gpu_mem_stats(); return m.cmd_bytes + m.uniform_bytes; });
+            g.add_source("host_xfer", [] { const auto m = nx_sdl_gpu_mem_stats(); return m.transfer_bytes + m.spare_bytes; });
+            g.add_source("host_other", [] {
+                const auto m = nx_sdl_gpu_mem_stats();
+                const uint64_t known = m.cmd_bytes + m.uniform_bytes + m.transfer_bytes + m.spare_bytes;
+                return m.host_reserved > known ? m.host_reserved - known : 0;
+            });
+            // trim order: cold staging -> re-loadable textures -> idle upload/command rings
+            g.add_trimmer("spares", mb::Level::low, [](uint64_t want, mb::Level) { return nx_sdl_trim_spares(want); });
+            g.add_trimmer("tex", mb::Level::low, [](uint64_t want, mb::Level level) {
+                const uint64_t have = mb::textures().bytes();
+                if (have == 0) return uint64_t{0};
+                mb::textures().post(want, level);  // the render thread evicts at its next swap
+                return std::min(want, have);
+            });
+            g.add_trimmer("rings", mb::Level::mid, [](uint64_t want, mb::Level level) {
+                return nx_sdl_trim_rings(want, level == mb::Level::high ? 0u : 1u);
+            });
+            memgov.sample();
+            nx::log("nxmb: mode=%s heap cap=%llu MiB arena=%llu MiB headroom=%llu MiB levels=%llu/%llu/%llu MiB hyst=%llu",
+                    mb_mode == mb::Mode::govern ? "govern" : "census",
+                    static_cast<unsigned long long>(memgov.cap.load() >> 20), static_cast<unsigned long long>(memgov.arena.load() >> 20),
+                    static_cast<unsigned long long>(memgov.headroom.load() >> 20),
+                    static_cast<unsigned long long>(g.thresholds().low >> 20), static_cast<unsigned long long>(g.thresholds().mid >> 20),
+                    static_cast<unsigned long long>(g.thresholds().high >> 20),
+                    static_cast<unsigned long long>(g.thresholds().hysteresis >> 20));
+            memgov.start([&swaps] { return swaps(); });
+        }
+        auto memgov_line = [&](const char* why) {
+            auto& g = mb::global();
+            const uint64_t inuse = memgov.inuse.load();
+            const uint64_t mh = memgov.min_headroom.load();
+            const std::string census = g.census_line();
+            const auto sum_at = census.rfind("sum=");
+            const double sum_mib = sum_at == std::string::npos ? 0.0 : std::atof(census.c_str() + sum_at + 4);
+            nx::log("nxmb: %s swap=%llu level=%s headroom=%llu min=%llu@%llu cap=%llu arena=%llu inuse=%llu free_in_arena=%llu | %s "
+                    "other=%.1f | %s tex_released=%.1f",
+                    why, static_cast<unsigned long long>(swaps()), mb::level_name(g.level()),
+                    static_cast<unsigned long long>(memgov.headroom.load() >> 20),
+                    static_cast<unsigned long long>(mh == ~uint64_t{0} ? 0 : mh >> 20),
+                    static_cast<unsigned long long>(memgov.min_at_swap.load()),
+                    static_cast<unsigned long long>(memgov.cap.load() >> 20), static_cast<unsigned long long>(memgov.arena.load() >> 20),
+                    static_cast<unsigned long long>(inuse >> 20), static_cast<unsigned long long>(memgov.fordblks.load() >> 20),
+                    census.c_str(), double(inuse) / 1048576.0 - sum_mib, g.trim_line().c_str(),
+                    double(mb::textures().released()) / 1048576.0);
+        };
+        // (memgov is declared after `machine`: its destructor joins the sampler before the guest memory goes)
         nx::boot_mark("title: entering main loop (first guest run)");
         uint64_t boot_loops = 0, boot_last_swap = 0;
         while (appletMainLoop()) {
@@ -431,6 +564,15 @@ void run_title(void*) {
                 nx::watchdog_beat("capture", 0);
                 capture.step();
                 nx::watchdog_beat("loop-tail", 0);
+            }
+            if (mb_mode != mb::Mode::off) {  // nxmembudget: a level change is logged at once (not only on the beat)
+                static mb::Level logged = mb::Level::ok;
+                if (const mb::Level now = mb::global().level(); now != logged) {
+                    logged = now;
+                    memgov_line("level");
+                    nx::boot_markf("nxmb: level %s headroom=%llu MiB", mb::level_name(now),
+                                   static_cast<unsigned long long>(memgov.headroom.load() >> 20));
+                }
             }
             if (const uint64_t sw = swaps(); sw != boot_last_swap) {
                 // every crossed breadcrumb point, even when several swaps pass in one loop iteration
@@ -637,6 +779,7 @@ void run_title(void*) {
                     static uint64_t last_al = 0;
                     if (++last_al % 2 == 0) nx::log("%s", al);
                 }
+                if (mb_mode != mb::Mode::off) memgov_line("beat");
                 nx::boot_markf("beat instr=%llu swaps=%llu", static_cast<unsigned long long>(executed),
                                static_cast<unsigned long long>(swaps()));
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
