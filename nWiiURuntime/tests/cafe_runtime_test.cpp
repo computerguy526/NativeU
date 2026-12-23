@@ -1050,6 +1050,50 @@ void test_final_mix_capture_interleaves_guest_stereo() {
         "AX final mix capture interleaves stereo and clears guest buffers");
 }
 
+// best5d regression (HW 12-23 Yoshi 5c: title A press -> "invalid AX voice" at address 0): AX voice calls with a
+// NULL voice return 0 and do not stop the guest; real voices keep working; a bogus non-NULL voice still faults.
+void test_ax_null_voice_calls_are_ignored() {
+    constexpr uint32_t acquire = 0xC0001040, set_state = 0xC0001044, loop_count = 0xC0001048,
+                       free_voice = 0xC000104C, set_ve = 0xC0001050, count = 0xC0001054;
+    auto image = make_image();
+    image.memory.map(0x01000000, 0x20000, {true, true, false});
+    image.imports.emplace(acquire, nwii::runtime::ImportTarget{"snd_core", "AXAcquireVoiceEx"});
+    image.imports.emplace(set_state, nwii::runtime::ImportTarget{"snd_core", "AXSetVoiceState"});
+    image.imports.emplace(loop_count, nwii::runtime::ImportTarget{"snd_core", "AXGetVoiceLoopCount"});
+    image.imports.emplace(free_voice, nwii::runtime::ImportTarget{"snd_core", "AXFreeVoice"});
+    image.imports.emplace(set_ve, nwii::runtime::ImportTarget{"snd_core", "AXSetVoiceVe"});
+    image.imports.emplace(count, nwii::runtime::ImportTarget{"snd_core", "AXGetNumVoices"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    CPUContext cpu;
+    cpu.lr = kReturn;
+    const auto call = [&](uint32_t function, std::initializer_list<uint32_t> arguments, StopCategory* out = nullptr) {
+        std::fill(cpu.gpr.begin() + 3, cpu.gpr.end(), 0);
+        std::copy(arguments.begin(), arguments.end(), cpu.gpr.begin() + 3);
+        cpu.pc = function;
+        const auto stop = executor.run(cpu, cpu.instruction_count + 1);
+        if (out) *out = stop.category;
+        else test::require(stop.category == StopCategory::instruction_budget, "AX call returns");
+        return cpu.gpr[3];
+    };
+    test::require(call(set_state, {0, 0}) == 0 && call(loop_count, {0}) == 0 && call(free_voice, {0}) == 0 &&
+                      call(set_ve, {0, kData}) == 0,
+                  "AX voice calls on a NULL voice return 0 without stopping");
+    test::require(cafe.ax_null_voice_calls() == 4, "NULL voice calls are counted");
+    const uint32_t voice = call(acquire, {31, 0, 0});
+    test::require(voice != 0, "a real voice still comes back");
+    call(set_state, {voice, 1});
+    test::require(call(count, {}) == 1, "the real voice plays");
+    StopCategory bogus{};
+    call(set_state, {voice + 4, 1}, &bogus);
+    test::require(bogus != StopCategory::instruction_budget, "a non-NULL invalid voice still faults");
+    test::require(CafeRuntime::is_ax_voice_call("AXSetVoiceState") && CafeRuntime::is_ax_voice_call("AXFreeVoice") &&
+                      !CafeRuntime::is_ax_voice_call("AXAcquireVoiceEx") &&
+                      !CafeRuntime::is_ax_voice_call("AXGetNumVoices"),
+                  "voice-call classification");
+}
+
 void test_ax_voice_mixes_pcm16_into_final_output() {
     for (bool bulk : {false, true}) {
     constexpr uint32_t acquire = 0xC0001040;
@@ -1413,6 +1457,7 @@ int main(int argc, char** argv) {
     test_vpad_stick_normalization();
     test_final_mix_capture_interleaves_guest_stereo();
     test_ax_voice_mixes_pcm16_into_final_output();
+    test_ax_null_voice_calls_are_ignored();
     test_ax_streaming_loop_preserves_current_buffer();
     test_ax_silent_advances_like_mix();
 }

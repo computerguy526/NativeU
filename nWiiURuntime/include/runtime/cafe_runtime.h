@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <string_view>
 #include <mutex>
 #include <map>
 #include <memory>
@@ -32,6 +33,15 @@ public:
     }
     void register_handler(std::string module, std::string symbol,
                           HleHandler handler);
+    // best5d: AX voice calls made with a NULL voice (ignored, return 0) - see is_ax_voice_call.
+    uint64_t ax_null_voice_calls() const { return ax_null_voice_calls_.load(std::memory_order_relaxed); }
+    // snd_core functions whose first argument is an AXVoice* (not acquire / global queries).
+    static bool is_ax_voice_call(std::string_view symbol) {
+        return symbol.starts_with("AXSetVoice") || symbol.starts_with("AXGetVoice") ||
+               symbol.starts_with("AXCheckVoice") || symbol.starts_with("AXIsVoice") ||
+               symbol == "AXVoiceBegin" || symbol == "AXVoiceEnd" || symbol == "AXVoiceIsProtected" ||
+               symbol == "AXFreeVoice";
+    }
     void register_imports(Executor& executor,
                           const std::map<uint32_t, uint32_t>& guest_imports = {}) const;
     void service_audio_frame();
@@ -165,6 +175,7 @@ private:
     uint64_t audio_silent_frames_{};
     std::atomic<bool> audio_profile_{};
     std::shared_ptr<AxCapture> audio_capture_;
+    std::atomic<uint64_t> ax_null_voice_calls_{0};  // best5d
     std::array<AxVoice, 96> ax_voices_{};
     std::array<std::array<int16_t, kAudioFrameSamples>, 256> audio_frames_{};  // nxaudio3: 64 -> 256 (768 ms; adaptive pacing queues up to 250 per swap)
     size_t audio_read_{};
