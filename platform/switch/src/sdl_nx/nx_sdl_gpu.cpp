@@ -1201,7 +1201,7 @@ static void pws_log(const char* why) {
                   static_cast<unsigned long long>(st.wait_us / 1000), static_cast<unsigned long long>(st.bytes));
 }
 
-void nx_sdl_gpu_prewarm_stats(const char* why) {
+extern "C++" void nx_sdl_gpu_prewarm_stats(const char* why) {
     if (g_prewarm_stats) pws_log(why);
 }
 
