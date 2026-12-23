@@ -16,6 +16,13 @@
 //     the oldest blocked waiter has waited longer than the starvation bound (default 1 ms,
 //     NWIIU_GATE_STARVE_US), unlock hands the lock directly to it (the lock never becomes free, so nobody
 //     can barge). A waiter therefore waits at most ~starve bound + one hold per thread ahead of it.
+//   - Wake spin (fable-L4, NWIIU_GATE_WAKE_SPIN_US, default 0 = off): a woken head waiter that finds the lock
+//     taken again spins up to that long for the next release before it waits again. hw40: the Cafe 0+2 worker
+//     blocked ~150 times per frame for ~246 us each (44 ms/f), far above the main worker's 12 us mean hold:
+//     the main worker re-takes the gate (4400 acquisitions/f) during the waiter's wake-up latency, so the
+//     waiter went back to sleep again and again until the 1 ms starvation hand-off. Only the head spins (FIFO
+//     among blocked waiters is unchanged); it holds no mutex while spinning and re-checks a direct hand-off
+//     under m_ before it waits, so the no-lost-wakeup argument above still holds.
 // Satisfies Lockable (lock / try_lock / unlock), so std::condition_variable_any works on it.
 // Header only and free of platform code: unit tested on the host (tests/gate_handoff_test.cpp).
 
@@ -32,6 +39,7 @@ struct Config {
     uint32_t spin_ns = 30'000;     // spin budget before blocking
     uint32_t starve_ns = 1'000'000;  // oldest blocked waiter older than this -> direct hand-off at unlock
     uint32_t safety_ms = 0;        // 0 = wait without a timeout (tests); >0 = bounded waits, counted as timeouts
+    uint32_t wake_spin_ns = 0;     // fable-L4: woken head waiter spins this long before it waits again (0 = off)
 };
 
 inline uint32_t env_u32(const char* name, uint32_t fallback, uint32_t lo, uint32_t hi) {
@@ -46,11 +54,13 @@ inline uint32_t env_u32(const char* name, uint32_t fallback, uint32_t lo, uint32
 // NWIIU_GATE_SPIN_US (1..2000, default 30), NWIIU_GATE_STARVE_US (50..100000, default 1000).
 // NWIIU_GATE_SAFETY_MS (0..1000, default 20): a blocked waiter re-checks after this long even without a notify
 // (belt and braces on the console; every expiry that finds the lock free is counted as `lost` in the census).
+// NWIIU_GATE_WAKE_SPIN_US (0..2000, default 0 = off): spin of a woken head waiter before it waits again.
 inline Config config_from_env() {
     Config c;
     c.spin_ns = env_u32("NWIIU_GATE_SPIN_US", 30, 1, 2000) * 1000u;
     c.starve_ns = env_u32("NWIIU_GATE_STARVE_US", 1000, 50, 100000) * 1000u;
     c.safety_ms = env_u32("NWIIU_GATE_SAFETY_MS", 20, 0, 1000);
+    c.wake_spin_ns = env_u32("NWIIU_GATE_WAKE_SPIN_US", 0, 0, 2000) * 1000u;
     return c;
 }
 
@@ -62,6 +72,8 @@ struct Stats {
     std::atomic<uint64_t> handoffs{};  // direct hand-offs (starvation bound hit)
     std::atomic<uint64_t> wakeups{};   // notifies sent by unlock
     std::atomic<uint64_t> lost{};      // safety-timeout expiries that found the lock free (should stay 0)
+    std::atomic<uint64_t> rewaits{};   // the woken head waiter found the lock taken again (barged)
+    std::atomic<uint64_t> wake_spun{}; // acquisitions by the wake spin (NWIIU_GATE_WAKE_SPIN_US)
 };
 
 inline uint64_t mono_ns() {
@@ -136,11 +148,27 @@ private:
         }
     }
 
+    // The head blocked waiter takes a free lock even with its own starvation flag up (as in block()).
+    bool spin_as_head(uint32_t budget_ns) {
+        const uint64_t t0 = mono_ns();
+        for (uint32_t turn = 1;; ++turn) {
+#if defined(__aarch64__)
+            asm volatile("yield");
+#elif defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+            if (!locked_.load(std::memory_order_relaxed) && !locked_.exchange(true, std::memory_order_acquire))
+                return true;
+            if ((turn & 31) == 0 && mono_ns() - t0 >= budget_ns) return false;
+        }
+    }
+
     void block() {
         const uint64_t t0 = mono_ns();
         std::unique_lock<std::mutex> g(m_);
         const uint64_t ticket = tail_++;
         waiters_.fetch_add(1, std::memory_order_seq_cst);
+        bool woken = false;  // the previous turn of this loop came back from a wait
         for (;;) {
             if (granted_ == ticket) {  // direct hand-off: locked_ is still true and now ours
                 granted_ = kNone;
@@ -152,6 +180,26 @@ private:
                 !locked_.exchange(true, std::memory_order_acquire)) {
                 handoff_wanted_.store(false, std::memory_order_relaxed);
                 break;
+            }
+            if (woken) {
+                woken = false;
+                // Wake spin: the lock was re-taken while this (head) waiter woke up. The holder's hold is
+                // usually far shorter than another sleep + wake-up, so wait for the next release right here.
+                // No mutex is held while spinning; a direct hand-off made meanwhile is seen at the loop top.
+                if (ticket == head_) stats_.rewaits.fetch_add(1, std::memory_order_relaxed);
+                if (cfg_.wake_spin_ns != 0 && ticket == head_) {
+                    g.unlock();
+                    const bool got = spin_as_head(cfg_.wake_spin_ns);
+                    g.lock();
+                    if (got) {
+                        handoff_wanted_.store(false, std::memory_order_relaxed);
+                        stats_.wake_spun.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    // Not acquired: m_ was released meanwhile, so re-check the hand-off and the lock under m_
+                    // (loop top) before waiting; `woken` is false now, so this cannot spin twice in a row.
+                    continue;
+                }
             }
             const bool head = ticket == head_;
             if (head && cfg_.starve_ns != 0 && !handoff_wanted_.load(std::memory_order_relaxed) &&
@@ -168,6 +216,7 @@ private:
                        head && !locked_.load(std::memory_order_relaxed)) {
                 stats_.lost.fetch_add(1, std::memory_order_relaxed);
             }
+            woken = true;
         }
         ++head_;
         waiters_.fetch_sub(1, std::memory_order_seq_cst);
