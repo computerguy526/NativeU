@@ -26,6 +26,10 @@
 //   NWIIU_STATE_FORCE=1           try to load a state whose schema is not known to be readable
 //                                 (the section markers still stop a misread; boot load exits 3)
 //   NWIIU_STATE_SCHEMA_DUMP=<file>  write this build's schema, one line per field (diff two builds)
+//   NWIIU_STATE_STREAM=1          (default off) load: decompress the file straight into guest pages
+//                                 instead of file + whole payload in memory first (a Yoshi level state
+//                                 is ~185 MB + ~690 MB that way; streamed: 1 MiB + the non-memory rest).
+//                                 Meant for the Switch build; same result as the default path.
 // After a load every derived host cache is invalidated (restore_epoch(),
 // on_restore() callbacks, write generations) and parked pollers are woken.
 
