@@ -51,6 +51,7 @@ struct SDL_AudioStream {
     nwii::nx::audio::Ring ring{8192};  // ~170 ms
     std::atomic<float> gain{1.0f};
     std::atomic<bool> running{false};
+    std::atomic<bool> pump_done{true};   // nxfix2: DestroyAudioStream waits for the pump to leave
     std::atomic<uint64_t> buffers_played{0};
     bool live{false};
 };
@@ -58,6 +59,7 @@ namespace {
 constexpr uint32_t kOutFrames = 1024;
 constexpr uint32_t kOutBuffers = 3;
 void audio_pump(SDL_AudioStream* s) {
+    struct Done { SDL_AudioStream* s; ~Done() { s->pump_done.store(true, std::memory_order_release); } } done{s};
     nwii::runtime::threadrole::apply(nwii::runtime::threadrole::Role::audio);
     constexpr size_t bytes = kOutFrames * 4;  // already 0x1000 aligned
     AudioOutBuffer bufs[kOutBuffers]{};
@@ -267,11 +269,14 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpe
     if (R_FAILED(rc)) return &stream;
     stream.live = true;
     stream.running = true;
+    stream.pump_done = false;
     std::thread(audio_pump, &stream).detach();
     return &stream;
 }
 void SDL_DestroyAudioStream(SDL_AudioStream* s) {
-    if (s != nullptr) s->running = false;  // the pump ends at its next release (the process is ending)
+    if (s == nullptr) return;
+    s->running = false;  // the pump ends at its next release (<= 100 ms); wait for it, bounded
+    for (int i = 0; i < 60 && !s->pump_done.load(std::memory_order_acquire); ++i) svcSleepThread(50'000'000ll);
 }
 bool SDL_ResumeAudioStreamDevice(SDL_AudioStream*) { return true; }
 bool SDL_PutAudioStreamData(SDL_AudioStream* s, const void* data, int bytes) {

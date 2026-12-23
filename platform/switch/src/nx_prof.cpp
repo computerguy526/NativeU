@@ -138,7 +138,17 @@ void prof_start() {
     }
 }
 
+void prof_stop() {
+    if (g_prof == nullptr || !g_prof->started) return;
+    g_prof->stop.store(true);
+    threadWaitForExit(&g_prof->thread);
+    threadClose(&g_prof->thread);
+    g_prof->started = false;  // the Profiler object is leaked on purpose (g_prof stays valid for prof_swap)
+    g_prof->every = 0xFFFFFFFFu;
+}
+
 void prof_swap(uint64_t swap) {
+    if (g_prof != nullptr && !g_prof->started) return;
     static uint64_t last_window = 0;  // the caller may skip present counts: a window per crossed multiple
     if (g_prof == nullptr || swap / g_prof->every <= last_window) return;
     last_window = swap / g_prof->every;

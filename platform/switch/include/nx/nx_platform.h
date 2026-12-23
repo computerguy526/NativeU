@@ -82,15 +82,18 @@ void sd_model_report(const char* when);
 // per present asks for a prof.tsv window every NWIIU_NX_PROF_EVERY swaps.
 void prof_start();
 void prof_swap(uint64_t swap);
+void prof_stop();  // nxfix2: stop + join the profiler thread
 void alloc_track_dump(int top_sites);
 // nxpadref: fflush + fsync of yoshi_log, stderr, stdout and every registered file (bench.csv); the sync thread calls
 // it once a second and the applet focus hook on HOME (nx_watchdog.cpp). register_sync_file(nullptr) is a no-op.
 void log_sync();
 // nxproxy: called once the sync thread runs; from then on log() only buffers (nx/log_policy.h).
 void log_sync_thread_started();
+void log_sync_thread_stopped();  // nxboot3: ordered shutdown joined the sync thread
 void register_sync_file(std::FILE* f);
 // nxpadref: watchdog + overlay updater + sync thread (nx/watchdog.h). machine = const runtime::Machine*.
 void watchdog_start(const void* machine);
+void watchdog_stop();  // nxfix2: stop + join the watchdog/sync threads (call before the Machine is destroyed)
 void watchdog_beat(const char* stage, uint64_t executed);
 
 }  // namespace nwii::nx

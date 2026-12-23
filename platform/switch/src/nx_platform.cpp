@@ -336,6 +336,7 @@ namespace {
 std::atomic<bool> g_log_sync_thread_on{false};
 }  // namespace
 void log_sync_thread_started() { g_log_sync_thread_on.store(true, std::memory_order_relaxed); }
+void log_sync_thread_stopped() { g_log_sync_thread_on.store(false, std::memory_order_relaxed); }
 
 static bool g_echo = false;
 static UsbLogQueue* g_usb_queue = nullptr;  // never freed: the writer thread may be blocked in usbCommsWrite at exit

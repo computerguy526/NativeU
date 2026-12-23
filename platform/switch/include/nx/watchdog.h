@@ -9,6 +9,7 @@
 // The decision logic below is pure and unit tested (nx_watchdog_test).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -57,6 +58,19 @@ struct Detector {
 inline uint64_t stall_ms_from(const char* v) {
     if (v == nullptr || *v == '\0') return 3000;
     return std::strtoull(v, nullptr, 10);
+}
+
+// nxfix2: sleep `ns` in slices of `slice_ns` via sleep(ns); false as soon as `stop` is set (the caller returns, so
+// the thread can be joined within one slice). Pure: sleep is injected.
+template <class Stop, class Sleep>
+inline bool sleep_unless_stopped(const Stop& stop, int64_t ns, int64_t slice_ns, Sleep sleep) {
+    while (ns > 0) {
+        if (stop.load(std::memory_order_acquire)) return false;
+        const int64_t step = ns < slice_ns ? ns : slice_ns;
+        sleep(step);
+        ns -= step;
+    }
+    return !stop.load(std::memory_order_acquire);
 }
 
 }  // namespace nwii::nx::watchdog

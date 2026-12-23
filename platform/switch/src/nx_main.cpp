@@ -411,6 +411,10 @@ void run_title(void*) {
             nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
         }
         nx::watchdog_start(&machine);
+        // nxfix2: runs before `machine` is destroyed (declared after it): no host thread may touch it past this point.
+        struct ShutdownGuard {
+            ~ShutdownGuard() { nx::watchdog_stop(); nx::prof_stop(); }
+        } shutdown_guard;
         nx::boot_mark("title: entering main loop (first guest run)");
         uint64_t boot_loops = 0, boot_last_swap = 0;
         while (appletMainLoop()) {

@@ -28,6 +28,13 @@ std::atomic<uint64_t> g_executed{0};
 const runtime::Machine* g_machine = nullptr;
 Thread g_wd_thread, g_sync_thread;
 bool g_started = false;
+std::atomic<bool> g_stop{false};
+bool g_wd_running = false, g_sync_running = false, g_hooked = false;
+
+// Sleep up to `ns` in 25 ms slices; false = shutdown was requested (the thread must return).
+bool sleep_unless_stopped(int64_t ns) {
+    return watchdog::sleep_unless_stopped(g_stop, ns, 25'000'000ll, [](int64_t n) { svcSleepThread(n); });
+}
 
 uint64_t now_ms() { return armTicksToNs(armGetSystemTick()) / 1'000'000ull; }
 
@@ -131,8 +138,7 @@ void update_overlay(const watchdog::Detector& d, uint64_t t, uint64_t presents) 
 void wd_main(void* arg) {
     auto* d = static_cast<watchdog::Detector*>(arg);
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
-    for (;;) {
-        svcSleepThread(250'000'000ll);
+    while (sleep_unless_stopped(250'000'000ll)) {
         const uint64_t t = now_ms();
         const uint64_t presents = nx_sdl_presents();
         const auto ev = d->step(t, presents);
@@ -146,8 +152,7 @@ void wd_main(void* arg) {
 
 void sync_main(void*) {
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
-    for (;;) {
-        svcSleepThread(1'000'000'000ll);
+    while (sleep_unless_stopped(1'000'000'000ll)) {
         log_sync();
     }
 }
@@ -173,11 +178,13 @@ void watchdog_start(const void* machine) {
     g_started = true;
     g_machine = static_cast<const runtime::Machine*>(machine);
     g_stage_tick.store(armGetSystemTick());
+    g_stop.store(false);
     appletHook(&g_hook_cookie, applet_hook, nullptr);
+    g_hooked = true;
     // Sync thread: below the audio pump, above workers/loaders; sleeps 1 s between syncs.
-    if (R_SUCCEEDED(threadCreate(&g_sync_thread, sync_main, nullptr, nullptr, 0x8000, 0x2D, 2)) &&
-        R_SUCCEEDED(threadStart(&g_sync_thread)))
-        log_sync_thread_started();
+    if (R_SUCCEEDED(threadCreate(&g_sync_thread, sync_main, nullptr, nullptr, 0x8000, 0x2D, 2)))
+        g_sync_running = R_SUCCEEDED(threadStart(&g_sync_thread));
+    if (g_sync_running) log_sync_thread_started();
     auto* d = new watchdog::Detector;
     d->stall_ms = watchdog::stall_ms_from(std::getenv("NWIIU_NX_WATCHDOG_MS"));
     if (d->stall_ms == 0 && !overlay::enabled()) {
@@ -185,9 +192,23 @@ void watchdog_start(const void* machine) {
         return;
     }
     const Result rc = threadCreate(&g_wd_thread, wd_main, d, nullptr, 0x10000, 0x2A, 2);
-    if (R_SUCCEEDED(rc)) threadStart(&g_wd_thread);
+    if (R_SUCCEEDED(rc)) g_wd_running = R_SUCCEEDED(threadStart(&g_wd_thread));
     log("nxpadref: watchdog stall_ms=%llu overlay=%d log sync 1 s rc=0x%x", static_cast<unsigned long long>(d->stall_ms),
         overlay::enabled() ? 1 : 0, rc);
+}
+
+// nxfix2: ordered shutdown. The watchdog thread dereferences the Machine (a stack object of run_title); after
+// run_title returned it faulted ("nx: FATAL exception desc=0x101", exit 134 in Ryujinx). Stop + join both threads
+// before the Machine dies, then commit the logs once more. Idempotent.
+void watchdog_stop() {
+    g_stop.store(true, std::memory_order_release);
+    if (g_wd_running) { threadWaitForExit(&g_wd_thread); threadClose(&g_wd_thread); g_wd_running = false; }
+    if (g_sync_running) { threadWaitForExit(&g_sync_thread); threadClose(&g_sync_thread); g_sync_running = false; }
+    log_sync_thread_stopped();  // nxboot3: log()/boot_mark go back to committing themselves
+    g_machine = nullptr;
+    if (g_hooked) { appletUnhook(&g_hook_cookie); g_hooked = false; }
+    g_started = false;
+    log_sync();
 }
 
 }  // namespace nwii::nx
