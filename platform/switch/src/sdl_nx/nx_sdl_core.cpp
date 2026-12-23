@@ -73,7 +73,6 @@ void audio_pump(SDL_AudioStream* s) {
         armDCacheFlush(mem, bytes);
         audoutAppendAudioOutBuffer(&bufs[i]);
     }
-    uint64_t last_log = armGetSystemTick();
     while (s->running.load(std::memory_order_relaxed)) {
         AudioOutBuffer* released = nullptr;
         u32 count = 0;
@@ -82,18 +81,21 @@ void audio_pump(SDL_AudioStream* s) {
         armDCacheFlush(released->buffer, bytes);
         audoutAppendAudioOutBuffer(released);
         s->buffers_played.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t now = armGetSystemTick();
-        if (now - last_log >= armGetSystemTickFreq() * 10) {
-            last_log = now;
-            nwii::nx::log("nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu dropped_ms=%llu queued_ms=%u",
-                          static_cast<unsigned long long>(s->buffers_played.load()),
-                          static_cast<unsigned long long>(s->ring.underruns()),
-                          static_cast<unsigned long long>(s->ring.silent_frames() / 48),
-                          static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48);
-        }
     }
 }
+SDL_AudioStream* g_audio_stream = nullptr;  // the pump's stream (static in SDL_OpenAudioDeviceStream)
 }  // namespace
+
+bool nx_sdl_audio_line(char* out, unsigned n) {
+    SDL_AudioStream* s = g_audio_stream;
+    if (s == nullptr || !s->live) return false;
+    std::snprintf(out, n, "nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu dropped_ms=%llu queued_ms=%u",
+                  static_cast<unsigned long long>(s->buffers_played.load()),
+                  static_cast<unsigned long long>(s->ring.underruns()),
+                  static_cast<unsigned long long>(s->ring.silent_frames() / 48),
+                  static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48);
+    return true;
+}
 
 extern "C" {
 
@@ -267,6 +269,7 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpe
     nwii::nx::log("nxbest3: audout init rc=0x%x rate=%u channels=%u format=%d", rc, audoutGetSampleRate(),
                   audoutGetChannelCount(), static_cast<int>(audoutGetPcmFormat()));
     if (R_FAILED(rc)) return &stream;
+    g_audio_stream = &stream;
     stream.live = true;
     stream.running = true;
     stream.pump_done = false;

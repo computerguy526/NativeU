@@ -48,6 +48,9 @@ NxPadActivity nx_sdl_pad_activity();
 
 // SDL_RenderPresent count and the last presented window picture (RGBA8 1280x720), for the self-capture.
 uint64_t nx_sdl_presents();
+// nxfix2: audout pump counters (the pump thread must not log: log() from it faulted in _write_r on hardware-like Ryujinx).
+// Writes one log-ready line into out and returns true when the pump is live; false = audio off.
+bool nx_sdl_audio_line(char* out, unsigned n);
 bool nx_sdl_read_back(std::vector<uint8_t>& out);
 // nxpresent counters: scan copies recorded, flushed (readback + soft draw), presented straight from the GPU, readbacks.
 void nx_sdl_present_counts(uint64_t* deferred, uint64_t* flushed, uint64_t* direct, uint64_t* readbacks);

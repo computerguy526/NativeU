@@ -633,6 +633,10 @@ void run_title(void*) {
                     last_dump_heap = static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20;
                     nx::alloc_track_dump(8);
                 }
+                if (char al[200]; nx_sdl_audio_line(al, sizeof al)) {  // nxfix2: logged here, not from the pump thread
+                    static uint64_t last_al = 0;
+                    if (++last_al % 2 == 0) nx::log("%s", al);
+                }
                 nx::boot_markf("beat instr=%llu swaps=%llu", static_cast<unsigned long long>(executed),
                                static_cast<unsigned long long>(swaps()));
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
