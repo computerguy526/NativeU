@@ -84,8 +84,10 @@ int main() {
         uint64_t t = 0, p = 0;
         for (int i = 0; i < 10; ++i) f.tick(t += 33, false, ++p);  // 30 fps: no boost
         CHECK(!f.boosted && f.calls == 0);
-        f.tick(t += 100, false, p); CHECK(!f.boosted);  // 133 ms: under the gap
-        f.tick(t += 200, false, p); CHECK(f.boosted && f.b.gap_boosts == 1);  // 333 ms without a present: stall
+        CHECK(f.b.stall_threshold() == kBoostGapMs);   // 33 ms frames: the floor (1000 ms) rules
+        f.tick(t += 400, false, p); CHECK(!f.boosted);  // 433 ms: under the gap
+        f.tick(t += 500, false, p); CHECK(!f.boosted);  // 933 ms: still under
+        f.tick(t += 200, false, p); CHECK(f.boosted && f.b.gap_boosts == 1);  // 1133 ms without a present: stall
         f.tick(t += 5000, false, p); CHECK(f.boosted);  // long guest-bound load
         // the device steps this from a 50 ms timer thread (no presents needed to evaluate): a stall is seen
         // within one tick of crossing the gap
@@ -104,11 +106,11 @@ int main() {
         for (int i = 0; i < 10; ++i) f.tick(t += 200, false, ++p);
         CHECK(!f.boosted);
         // several presents inside one 100 ms step count as several normal presents
-        f.tick(t += 400, false, p); CHECK(f.boosted);
-        f.tick(t += 100, false, p += 4); CHECK(f.boosted);   // one gap of 500 ms -> cadence 0 first
+        f.tick(t += 1200, false, p); CHECK(f.boosted);
+        f.tick(t += 100, false, p += 4); CHECK(f.boosted);   // one gap of 1300 ms -> cadence 0 first
         f.tick(t += 100, false, p += 4); CHECK(!f.boosted);  // 4 more quick ones: normal
         // cap + cooldown still apply to a stall
-        f.tick(t += 400, false, p); CHECK(f.boosted);
+        f.tick(t += 1200, false, p); CHECK(f.boosted);
         const uint64_t on_at = t;
         f.tick(on_at + kBoostMaxMs, false, p); CHECK(!f.boosted && f.b.caps == 1);
         f.tick(on_at + kBoostMaxMs + 1000, false, p); CHECK(!f.boosted);  // cooldown while still stalled
@@ -119,6 +121,26 @@ int main() {
         CHECK(g.boosted && g.b.gap_boosts == 0);
         Fake h; h.b.enabled = true; t = 0; p = 0;
         h.tick(t += 33, false, ++p); h.tick(t += 5000, false, p); CHECK(!h.boosted);
+        // HW 12-23 regression: a steady slow scene (title at ~3.5 fps, 285 ms frames, polled every 50 ms by the
+        // timer thread) never boosts - a 250 ms gap rule kept FastLoad (GPU at minimum) on and halved its fps
+        {
+            Fake s; s.b.enabled = true; s.b.gap_mode = true; uint64_t st = 0, sp = 0;
+            for (int i = 0; i < 60; ++i) {
+                for (int k = 0; k < 5; ++k) s.tick(st += 50, false, sp);  // 250 ms of polls without a present
+                s.tick(st += 35, false, ++sp);                             // the 285 ms frame lands
+            }
+            CHECK(!s.boosted && s.calls == 0 && s.b.gap_boosts == 0);
+            CHECK(s.b.median_interval() == 285 && s.b.stall_threshold() == 4 * 285);
+            for (int k = 0; k < 28; ++k) s.tick(st += 50, false, sp);    // 1400 ms with no frame: a real stall
+            CHECK(s.boosted && s.b.gap_boosts == 1);
+        }
+        {   // very slow steady frames (600 ms): the threshold rises to 4x the median (2400 ms)
+            Fake s; s.b.enabled = true; s.b.gap_mode = true; uint64_t st = 0, sp = 0;
+            for (int i = 0; i < 20; ++i) s.tick(st += 600, false, ++sp);
+            CHECK(s.b.stall_threshold() == 2400);
+            s.tick(st += 1500, false, sp); CHECK(!s.boosted);
+            s.tick(st += 1000, false, sp); CHECK(s.boosted);
+        }
         // no present seen yet (before the renderer): gap mode waits for the first present (boot rule covers it)
         Fake k; k.b.enabled = true; k.b.gap_mode = true;
         k.tick(10000, false, 0); CHECK(!k.boosted);
