@@ -98,10 +98,11 @@ void audio_pump_entry(void* arg) { audio_pump(static_cast<SDL_AudioStream*>(arg)
 bool nx_sdl_audio_line(char* out, unsigned n) {
     SDL_AudioStream* s = g_audio_stream;
     if (s == nullptr || !s->live) return false;
-    std::snprintf(out, n, "nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu dropped_ms=%llu queued_ms=%u",
+    std::snprintf(out, n, "nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu concealed_ms=%llu dropped_ms=%llu queued_ms=%u",
                   static_cast<unsigned long long>(s->buffers_played.load()),
                   static_cast<unsigned long long>(s->ring.underruns()),
                   static_cast<unsigned long long>(s->ring.silent_frames() / 48),
+                  static_cast<unsigned long long>(s->ring.concealed_frames() / 48),
                   static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48);
     return true;
 }
@@ -278,6 +279,11 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpe
     nwii::nx::log("nxbest3: audout init rc=0x%x rate=%u channels=%u format=%d", rc, audoutGetSampleRate(),
                   audoutGetChannelCount(), static_cast<int>(audoutGetPcmFormat()));
     if (R_FAILED(rc)) return &stream;
+    {   // nxaudio2: underrun concealment (repeat recent audio instead of silence); NWIIU_NX_AUDIO_CONCEAL=0 turns it off
+        const char* cv = std::getenv("NWIIU_NX_AUDIO_CONCEAL");
+        stream.ring.set_conceal(cv == nullptr || cv[0] != '0');
+        nwii::nx::log("nxaudio2: underrun concealment %s", stream.ring.conceal() ? "on" : "off");
+    }
     stream.running = true;
     stream.pump_done = false;
     rc = threadCreate(&g_pump_thread, audio_pump_entry, &stream, nullptr, kPumpStack, kPumpPrio, -2);
