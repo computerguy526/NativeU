@@ -3,6 +3,7 @@
 //  * the guest's 4 GiB + 1 MiB arena is a reserved range in the alias region (39-bit address space);
 //  * granules of 2 MiB are backed with svcMapPhysicalMemory, on first touch from the libnx exception
 //    handler (lazy) or on request (eager); the libnx heap is capped so physical memory stays free for this.
+#include "nx/env_overlay.h"
 #include "nx/nx_platform.h"
 #include "nx/log_policy.h"
 #include "nx/boot_log.h"
@@ -488,6 +489,11 @@ void boot_markf(const char* fmt, ...) {
     boot_mark(buffer);
 }
 
+extern "C" {
+extern int __system_argc;
+extern char** __system_argv;
+}
+
 int load_env_file(const char* path) {
     FILE* file = std::fopen(path, "r");
     if (file == nullptr) return -1;
@@ -514,6 +520,16 @@ int g_early_env_lines = -2;
 __attribute__((constructor(101))) void nx_early_env() {
     boot_mark("ctor101: sdmc mounted, libnx init done (first user code)", true);
     g_early_env_lines = load_env_file("/switch/nxport-yoshi/env.txt");
+    // nxbest4: a variant NRO in its own folder (own hbmenu entry) adds <its folder>/env.txt on top (overlay keys win).
+    // hbloader passes argv[0] = the NRO path; libnx builds __system_argv in __libnx_init before the constructors run.
+    {
+        const char* argv0 = (__system_argc > 0 && __system_argv != nullptr) ? __system_argv[0] : nullptr;
+        const std::string ov = nwii::nx::envov::overlay_path(argv0, "/switch/nxport-yoshi");
+        if (!ov.empty()) {
+            const int n = load_env_file(ov.c_str());
+            boot_markf("ctor101: env overlay %s keys=%d (argv0=%s)", ov.c_str(), n, argv0);
+        }
+    }
     // nxm2b: bring-up defaults fill only names env.txt left unset (nx/env_defaults.h)
     apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
                        [](const char* n, const char* v) { setenv(n, v, 0); });
