@@ -37,6 +37,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -855,10 +856,38 @@ void run_title(void*) {
         g_exit_code = 2;
     }
 }
+
+// nxaudio: an early process end used to leave no text (libstdc++'s terminate message goes to the buffered
+// stderr.txt and abort() never flushes it). These marks reach the boot log + svcOutputDebugString (Ryujinx log).
+std::atomic<bool> g_nxdone{false};
+void on_terminate() {
+    if (std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            nx::boot_markf("FATAL std::terminate: exception escaped a thread/noexcept: %s", x.what());
+        } catch (...) {
+            nx::boot_mark("FATAL std::terminate: non-std exception escaped", true);
+        }
+    } else {
+        nx::boot_mark("FATAL std::terminate without an exception (joinable std::thread destroyed?)", true);
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+void on_early_exit() {
+    if (!g_nxdone.load()) nx::boot_mark("FATAL exit() called before NXDONE", true);
+}
+extern "C" void on_sigabrt(int) {
+    if (!g_nxdone.load()) nx::boot_mark("FATAL abort() before NXDONE", true);
+}
 }  // namespace
 
 int main(int, char**) {
     nx::boot_mark("main: entered (static constructors done)");
+    std::set_terminate(on_terminate);
+    std::signal(SIGABRT, on_sigabrt);
+    std::atexit(on_early_exit);
     mkdir("sdmc:/nxport", 0777);
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
@@ -928,6 +957,7 @@ int main(int, char**) {
     }
     nx::boot_mark("main: guest thread started");
     threadWaitForExit(&thread);
+    g_nxdone = true;  // nxaudio: a normal end from here on (no early-exit mark)
     threadClose(&thread);
     clocks_stop();  // nxslow: the stock clock back before the process ends
     gpu_boost_stop();
