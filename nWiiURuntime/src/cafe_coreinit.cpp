@@ -182,10 +182,21 @@ namespace {
 YieldPark* yield_park() {
     static YieldPark* park = []() -> YieldPark* {
         const char* us = std::getenv("NWIIU_YIELD_PARK");
-        if (us == nullptr || std::atoi(us) <= 0) return nullptr;
+        // nxpark NWIIU_YIELD_PARK_EVENT=1: event-driven park (yield_park.h), timeout NWIIU_YIELD_PARK_EVENT_MS
+        // (default 3 ms); turns the policy on by itself.
+        const bool event = envparse::flag(std::getenv("NWIIU_YIELD_PARK_EVENT"));
+        if (!event && (us == nullptr || std::atoi(us) <= 0)) return nullptr;
         YieldPark::Config config;
-        config.park_ticks = static_cast<uint64_t>(std::atoi(us)) *
-                            (abi::kBusClockSpeed / 4) / 1'000'000ull;
+        config.event = event;
+        if (event) {
+            double ms = 3.0;
+            if (const char* v = std::getenv("NWIIU_YIELD_PARK_EVENT_MS"); v != nullptr && std::atof(v) > 0) ms = std::atof(v);
+            config.park_ticks = static_cast<uint64_t>(ms * static_cast<double>(abi::kBusClockSpeed / 4) / 1000.0);
+            us = "event";
+        } else {
+            config.park_ticks = static_cast<uint64_t>(std::atoi(us)) *
+                                (abi::kBusClockSpeed / 4) / 1'000'000ull;
+        }
         if (const char* v = std::getenv("NWIIU_YIELD_PARK_STREAK")) config.streak = std::max(1, std::atoi(v));
         if (const char* v = std::getenv("NWIIU_YIELD_PARK_MAX_INS")) config.max_instructions = std::strtoull(v, nullptr, 10);
         std::fprintf(stderr, "YIELD-PARK on us=%s ticks=%llu streak=%u max_ins=%llu\n", us,
@@ -200,6 +211,79 @@ YieldPark* yield_park() {
 YieldPark::Stats yield_park_global_stats() {
     const YieldPark* park = yield_park();
     return park != nullptr ? park->stats() : YieldPark::Stats{};
+}
+
+// nxpark NWIIU_SUSPEND_WAIT=1 (runtime/suspend_wait.h): _MS fallback timeout (default 2), _STREAK.
+SuspendWait* CafeCoreinit::suspend_wait() {
+    static SuspendWait* wait = []() -> SuspendWait* {
+        if (!envparse::flag(std::getenv("NWIIU_SUSPEND_WAIT"))) return nullptr;
+        SuspendWait::Config config;
+        double ms = 2.0;
+        if (const char* v = std::getenv("NWIIU_SUSPEND_WAIT_MS"); v != nullptr && std::atof(v) > 0) ms = std::atof(v);
+        config.timeout_ticks = static_cast<uint64_t>(ms * static_cast<double>(abi::kBusClockSpeed / 4) / 1000.0);
+        if (const char* v = std::getenv("NWIIU_SUSPEND_WAIT_STREAK")) config.streak = std::max(1, std::atoi(v));
+        std::fprintf(stderr, "SUSPEND-WAIT on ms=%.2f ticks=%llu streak=%u\n", ms,
+                     static_cast<unsigned long long>(config.timeout_ticks), config.streak);
+        return new SuspendWait(config);
+    }();
+    return wait;
+}
+
+bool CafeCoreinit::park_events_wanted() {
+    return envparse::flag(std::getenv("NWIIU_YIELD_PARK_EVENT")) ||
+           envparse::flag(std::getenv("NWIIU_SUSPEND_WAIT"));
+}
+
+void CafeCoreinit::park_event(uint32_t thread) {
+    if (machine_ == nullptr) return;
+    if (auto* park = yield_park(); park != nullptr && park->config().event) {
+        for (const uint32_t t : park->on_event()) {
+            if (machine_->is_waiting_on(t, YieldPark::kWaitObject)) {
+                machine_->wake_thread(t);
+                park->count_event_wake();
+            }
+        }
+    }
+    if (auto* wait = suspend_wait(); thread != 0 && wait != nullptr) {
+        for (const uint32_t t : wait->on_change(thread)) {
+            if (machine_->is_waiting_on(t, SuspendWait::kWaitObject)) machine_->wake_thread(t);
+        }
+    }
+}
+
+void CafeCoreinit::park_release_all() {
+    if (machine_ == nullptr) return;
+    if (auto* park = yield_park(); park != nullptr) {
+        for (const uint32_t t : park->release_all()) {
+            if (machine_->is_waiting_on(t, YieldPark::kWaitObject)) {
+                machine_->wake_thread(t);
+                park->count_event_wake();
+            }
+        }
+    }
+    if (auto* wait = suspend_wait(); wait != nullptr) {
+        for (const uint32_t t : wait->release_all()) {
+            if (machine_->is_waiting_on(t, SuspendWait::kWaitObject)) machine_->wake_thread(t);
+        }
+    }
+}
+
+bool CafeCoreinit::suspend_wait_poll(CPUContext& cpu, uint32_t target, bool suspended) {
+    auto* wait = suspend_wait();
+    if (wait == nullptr || machine_ == nullptr) return false;
+    if (!wait->on_poll(machine_->current_thread_address(), target, cpu.lr, cpu.instruction_count,
+                                suspended)) {
+        return false;
+    }
+    cpu.pc = cpu.lr;
+    machine_->sleep_current_on(SuspendWait::kWaitObject, wait->config().timeout_ticks);
+    if ((wait->stats().parks & 0x3FFFu) == 0) {
+        const auto& st = wait->stats();
+        std::fprintf(stderr, "SUSPEND-WAIT polls=%llu parks=%llu change_wakes=%llu timeouts=%llu\n",
+                     static_cast<unsigned long long>(st.polls), static_cast<unsigned long long>(st.parks),
+                     static_cast<unsigned long long>(st.change_wakes), static_cast<unsigned long long>(st.timeouts));
+    }
+    return true;
 }
 
 CafeCoreinit::CafeCoreinit(

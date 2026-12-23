@@ -19,6 +19,15 @@
 //
 // Pure bookkeeping here (unit-tested without a Machine); the coreinit HLE
 // calls on_yield / on_lock / on_unlock and does the sleep / wake.
+//
+// nxpark (2026-12-23) event mode (Config::event, NWIIU_YIELD_PARK_EVENT=1): the
+// park is event-driven. Besides the mutex wake above, every parked yielder
+// wakes on any guest event it could be polling for (a semaphore / event /
+// condition / message release, a thread wake-up / suspend / resume / exit,
+// an FS async completion: on_event()); the timeout is only a bounded
+// fallback for plain-memory flags (a few ms, not 200 us). A thread that was
+// parked re-parks on its first empty poll after waking (no new streak), so a
+// timeout costs one poll, not `streak` polls.
 
 #include <algorithm>
 #include <array>
@@ -34,9 +43,11 @@ public:
         uint32_t streak = 8;               // consecutive empty polls before parking
         uint64_t max_instructions = 4000;  // own instructions between yields that still count as empty
         uint64_t park_ticks = 0;           // timeout (guest timer ticks)
+        bool event = false;                // nxpark: wake on any guest event; re-park without a new streak
     };
     struct Stats {
         uint64_t parks = 0, early_wakes = 0, yields = 0;
+        uint64_t event_wakes = 0;  // nxpark: threads woken by on_event / release_all
     };
     static constexpr uint32_t kWaitObject = 0xFFFF5950u;  // sentinel, never a guest address
 
@@ -54,15 +65,19 @@ public:
                            instructions >= r.instructions &&
                            instructions - r.instructions <= config_.max_instructions;
         r.streak = empty ? r.streak + 1 : 0;
+        // nxpark event mode: still the same empty poll after a wake -> straight back to sleep.
+        if (config_.event && r.rearm && empty && !released_) r.streak = config_.streak;
+        r.rearm = false;
         r.seen = true;
         r.lr = lr;
         r.instructions = instructions;
         r.wait = r.cur;
         r.cur_n = 0;
         r.cur = {};
-        if (r.streak < config_.streak) return false;
+        if (r.streak < config_.streak || released_) return false;
         r.streak = 0;
         r.parked = true;
+        r.rearm = config_.event;
         ++stats_.parks;
         return true;
     }
@@ -90,6 +105,34 @@ public:
         return wake;
     }
 
+    // nxpark event mode: a guest event happened (see the header comment). Every
+    // parked thread is unparked and returned (the caller wakes those still
+    // asleep on kWaitObject). Off (empty) unless Config::event.
+    std::vector<uint32_t> on_event() {
+        std::vector<uint32_t> wake;
+        if (!config_.event || parked_count() == 0) return wake;
+        for (auto& [address, r] : threads_) {
+            if (!r.parked) continue;
+            r.parked = false;
+            wake.push_back(address);
+        }
+        return wake;
+    }
+    // Shutdown: unpark everything and never park again (every mode).
+    std::vector<uint32_t> release_all() {
+        released_ = true;
+        std::vector<uint32_t> wake;
+        for (auto& [address, r] : threads_) {
+            if (!r.parked) continue;
+            r.parked = false;
+            r.rearm = false;
+            wake.push_back(address);
+        }
+        return wake;
+    }
+    bool released() const { return released_; }
+    void count_event_wake() { ++stats_.event_wakes; }
+
     // A thread the policy parked was woken or retired elsewhere.
     void forget(uint32_t thread) { threads_.erase(thread); }
     bool parked(uint32_t thread) const {
@@ -104,7 +147,7 @@ public:
 
 private:
     struct Record {
-        bool seen = false, parked = false;
+        bool seen = false, parked = false, rearm = false;
         uint32_t lr = 0, streak = 0, cur_n = 0;
         uint64_t instructions = 0;
         std::array<uint32_t, 4> cur{};   // mutexes locked since the last yield (0 = none)
@@ -112,6 +155,7 @@ private:
     };
     Config config_;
     Stats stats_;
+    bool released_ = false;
     std::unordered_map<uint32_t, Record> threads_;
 };
 

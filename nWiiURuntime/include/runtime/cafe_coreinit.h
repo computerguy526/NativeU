@@ -8,6 +8,7 @@
 #include "runtime/executor.h"
 #include "runtime/heap_chunks.h"
 #include "runtime/legacy_si.h"
+#include "runtime/suspend_wait.h"
 
 #include <array>
 #include <cstdint>
@@ -79,6 +80,20 @@ public:
     // tphd-hle: non-blocking OSSendMessage from the host (FS async results).
     // False when the queue is full. Faults on a queue that was never inited.
     bool post_message(uint32_t queue, uint32_t message, uint32_t pc);
+
+    // nxpark (runtime/yield_park.h event mode, runtime/suspend_wait.h). A guest event that may end a parked
+    // poll; `thread` != 0: that thread's suspend / run state may have changed (also wakes OSIsThreadSuspended
+    // waiters on it). Called with the HLE gate held.
+    void park_event(uint32_t thread);
+    // Shutdown: wake every parked poller (yield park + suspend wait); nothing parks afterwards.
+    void park_release_all();
+    // OSIsThreadSuspended(target) answered `suspended` (already in r3): true = the caller was parked
+    // (pc = lr, the HLE reschedules). Always false with NWIIU_SUSPEND_WAIT off.
+    bool suspend_wait_poll(CPUContext& cpu, uint32_t target, bool suspended);
+    // NWIIU_YIELD_PARK_EVENT or NWIIU_SUSPEND_WAIT set (read at handler registration).
+    static bool park_events_wanted();
+    // The process-wide NWIIU_SUSPEND_WAIT policy (null = off; read once per process, like NWIIU_YIELD_PARK).
+    static SuspendWait* suspend_wait();
 
     void install_base_heaps(uint32_t mem1, uint32_t fg, uint32_t mem2) {
         mem1_base_ = mem1;
