@@ -10,6 +10,9 @@
 #include "runtime/host_pc_sample.h"
 #include "runtime/hle_time_profile.h"
 #include "runtime/lean_import.h"
+#include "runtime/leaf_imports.h"
+#include "runtime/gate_cost.h"
+#include "runtime/startup_trace.h"
 #include "runtime/patch_bypass.h"
 #include "runtime/pc_log.h"
 #include "runtime/fallback_log.h"
@@ -278,10 +281,18 @@ void Executor::register_hle(uint32_t address, HleHandler handler) {
 // two map lookups. Both maps only grow (entries are never erased, std::map
 // nodes never move), so a slot stays valid while both sizes are unchanged;
 // any registration invalidates every slot, misses included.
+namespace {
+// One per host thread, shared by lookup_import_cached and the lean import path
+// (which also reads the binding's leaf class).
+thread_local ImportCache<1024, 2> t_import_cache;
+thread_local uint64_t t_leaf_import_calls = 0;
+} // namespace
+
+uint64_t leaf_import_calls() { return t_leaf_import_calls; }
+
 void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
                                     const HleHandler*& handler) const {
-    static thread_local ImportCache<1024, 2> cache;
-    const auto* binding = cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_);
+    const auto* binding = t_import_cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_);
     import = binding ? binding->target : nullptr;
     handler = binding ? binding->handler : nullptr;
 }
@@ -1382,11 +1393,25 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     // One import call. True = handled and returned through lr (keep going);
     // false = not handled here (nothing was touched) or the action ends the
     // slice (t_lean_import_pending set, cpu.pc still the import).
-    const auto lean_import_call = [this](CPUContext& cpu) -> bool {
+    const bool imports = lean_import_enabled() && !trace_enabled_ &&
+                         lean_import_diag_clear();
+    // nximport: gate-free leaf imports need the import cache (the binding
+    // carries the class) and no handler wrapper that records shared state.
+    const bool leaf_imports = imports && leafimport::enabled() &&
+                              !startup_trace::enabled();
+    const auto lean_import_call = [this, leaf_imports](CPUContext& cpu) -> bool {
         const ImportTarget* import_target = nullptr;
         const HleHandler* import_handler = nullptr;
+        bool gate_free = false;
         if (gx2lean::on(gx2lean::kImport)) {
-            lookup_import_cached(cpu.pc, import_target, import_handler);
+            const auto* binding = t_import_cache.lookup(
+                cpu.pc, image_.imports, hle_handlers_, import_cache_id_);
+            if (binding != nullptr) {
+                import_target = binding->target;
+                import_handler = binding->handler;
+                gate_free = binding->leaf == leafimport::Kind::gate_free &&
+                            leaf_imports;
+            }
         } else if (const auto import = image_.imports.find(cpu.pc);
                    import != image_.imports.end()) {
             import_target = &import->second;
@@ -1401,7 +1426,13 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         cpu.current_instruction.reset();
         ++t_lean_import_calls;
         HleAction action;
-        {
+        if (gate_free) {
+            // nximport NWIIU_LEAF_IMPORT (leaf_imports.h): no gate-protected
+            // state, never blocks or reschedules: call it without the HLE gate.
+            ++t_leaf_import_calls;
+            if (gatecost::on()) gatecost::note_leaf();
+            action = (*import_handler)(cpu, image_.memory);
+        } else {
             struct Gate {
                 HleGate* gate;
                 explicit Gate(HleGate* g) : gate(g) {
@@ -1426,8 +1457,6 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         cpu.pc = cpu.lr;
         return true;
     };
-    const bool imports = lean_import_enabled() && !trace_enabled_ &&
-                         lean_import_diag_clear();
     const bool causes = g_exit_causes_on;
     bool after_import = false;
     while (cpu.running) {

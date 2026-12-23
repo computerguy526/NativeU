@@ -21,6 +21,8 @@ struct Totals {
     std::array<std::atomic<uint64_t>, kSlots> contended{};
     std::atomic<uint64_t> main_wait_ns{};
     std::atomic<uint64_t> idle_rounds{};
+    // nximport: HLE calls that skipped the gate (NWIIU_LEAF_IMPORT gate-free leaf imports), per slot.
+    std::array<std::atomic<uint64_t>, kSlots> leaf{};
 };
 
 bool on();
@@ -30,7 +32,8 @@ extern thread_local uint32_t t_slot;
 extern thread_local bool t_main;
 void note_acquired(uint64_t wait_ns, bool contended);
 void note_released();
-// " c0=wait:<ms>,hold:<ms>,acq:<n>,cont:<n> ... main_wait=<ms> idle=<n>" per frame over `frames`; resets the totals.
+void note_leaf();  // nximport: one gate-free leaf import on this thread's slot
+// " c0=wait:<ms>,hold:<ms>,acq:<n>,cont:<n>,leaf:<n> ... main_wait=<ms> idle=<n>" per frame over `frames`; resets the totals.
 std::string take_line(uint64_t frames);
 
 }  // namespace nwii::runtime::gatecost
