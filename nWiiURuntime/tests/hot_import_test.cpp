@@ -22,6 +22,7 @@
 #include "runtime/machine.h"
 #include "runtime/task_wait.h"
 #include "runtime/yield_park.h"
+#include "runtime/write_gen.h"
 #include "test_support.h"
 
 #include <array>
@@ -254,6 +255,26 @@ void test_copy_differential(GmemMode mode, const char* label) {
     std::printf("%s copy differential: %u completed, %u declined, %u faulting rounds\n", label, completed, declined,
                 faults);
     test::require(completed > 2000 && faults > 50, std::string(label) + ": the fast path ran, faults covered");
+}
+
+// pmcs13: a completed fast copy bumps the destination's write generation (nxgen), on the paged store and the arena,
+// as the gated handler does: a stale texture / shader keyed on the old generation would otherwise stay resident.
+void test_copy_write_gen(GmemMode mode, const char* label) {
+    namespace wgen = nwii::runtime::wgen;
+    wgen::Map* map = wgen::activate();
+    auto image = make_image(mode);
+    Machine machine(image);
+    fill_pattern(image.memory, 7);
+    auto& cpu = machine.main_context();
+    const uint32_t dst = kRw + 0x2100, src = kRw + 0x10, count = 64;
+    const uint32_t before = map->range_gen(dst, count);
+    cpu.pc = imp("memcpy");
+    cpu.lr = kRet;
+    cpu.gpr[3] = dst;
+    cpu.gpr[4] = src;
+    cpu.gpr[5] = count;
+    test::require(machine.coreinit().hot_copy(cpu, image.memory), std::string(label) + ": write-gen copy completes");
+    test::require(map->range_gen(dst, count) > before, std::string(label) + ": fast copy bumps the write generation");
 }
 
 // A main-thread program of import calls (native blocks, lean import path) inside Machine::run, so handlers see a
@@ -602,6 +623,8 @@ int main(int argc, char** argv) {
     hot::set_mask_for_test(hot::kAll);
     test_copy_differential(GmemMode::legacy, "paged");
     test_copy_differential(GmemMode::fast, "arena");
+    test_copy_write_gen(GmemMode::legacy, "paged");
+    test_copy_write_gen(GmemMode::fast, "arena");
     test_display_lists();
     test_fast_mutex();
     std::printf("hot_import_test mode %u: ok\n", g_mode);

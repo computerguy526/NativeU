@@ -3327,6 +3327,8 @@ bool CafeCoreinit::hot_copy(CPUContext& cpu, GuestMemory& memory) {
     memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
     memory.validate_range(destination, count, cpu.pc, MemoryAccess::write);
     if (count == 0 || paged_bulk_move(memory, destination, source, count, cpu.pc)) {
+        // pmcs13: the gated handler bumps the write generation after its paged move (nxgen); so does the fast path.
+        if (count != 0) wgen::note_write(destination, count, wgen::kSrcMemWrite);
         cpu.gpr[3] = destination;
         return true;
     }
