@@ -199,11 +199,12 @@ void load_boost_step(uint64_t draws_total) {
     const Result rc = appletSetCpuBoostMode(d > 0 ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
     g_lboost.applied(d, R_SUCCEEDED(rc), now);
     g_boost_hold = g_lboost.on;
-    nwii::nx::boot_markf("LOAD-BOOST %s%s swap=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu%s",
+    nwii::nx::boot_markf("LOAD-BOOST %s%s swap=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu thr=%llums%s",
                          d > 0 ? "on" : "off", d > 0 ? (load_open ? " (load)" : g_lboost.gap_stall(now) ? " (gap)" : " (boot)") : "",
                          static_cast<unsigned long long>(nx_sdl_presents()),
                          static_cast<unsigned long long>(now), rc, static_cast<unsigned long long>(draws_total),
                          static_cast<unsigned long long>(g_lboost.transitions), static_cast<unsigned long long>(g_lboost.caps),
+                         static_cast<unsigned long long>(g_lboost.stall_threshold()),
                          g_lboost.enabled ? "" : " (giving up: call keeps failing)");
 }
 void load_boost_applet_hook(AppletHookType type, void*) {
@@ -1013,7 +1014,7 @@ int main(int, char**) {
             g_boost.requested = false;  // the load boost covers the boot too
             appletHook(&g_boost_cookie, load_boost_applet_hook, nullptr);
             g_boost_hooked = true;
-            nx::boot_markf("LOAD-BOOST armed (mode %d, gap %llu ms, cap %llu s, cooldown %llu s; hos>=7.0: %d)", lb,
+            nx::boot_markf("LOAD-BOOST armed (mode %d, gap >= %llu ms and 4x median frame, cap %llu s, cooldown %llu s; hos>=7.0: %d)", lb,
                            static_cast<unsigned long long>(g_lboost.gap_ms),
                            static_cast<unsigned long long>(nwii::nx::clockplan::kBoostMaxMs / 1000),
                            static_cast<unsigned long long>(nwii::nx::clockplan::kBoostCooldownMs / 1000),
