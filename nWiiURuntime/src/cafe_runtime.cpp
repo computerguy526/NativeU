@@ -2528,6 +2528,21 @@ void CafeRuntime::queue_audio_samples(uint32_t samples) {
 
 void CafeRuntime::register_handler(std::string module, std::string symbol,
                                    HleHandler handler) {
+    // best5d (HW 12-23 crash on the title's first A press with sound on: "STOP guest_fault: invalid AX voice",
+    // address 0): an AX voice call with a NULL voice is ignored and returns 0 instead of stopping the title. The game
+    // keeps a NULL handle when a voice could not be had (our pool never steals a lower-priority voice as AX does).
+    // Logged (first 16) with the caller and counted; a non-NULL invalid/unacquired voice still faults.
+    if ((module == "snd_core" || module == "sndcore2") && is_ax_voice_call(symbol)) {
+        handler = [this, name = symbol, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] != 0) return inner(cpu, memory);
+            const uint64_t n = ax_null_voice_calls_.fetch_add(1, std::memory_order_relaxed);
+            if (n < 16)
+                std::fprintf(stderr, "AX-NULL-VOICE %s lr=%08X r4=%08X (ignored, #%llu)\n", name.c_str(), cpu.lr,
+                             cpu.gpr[4], static_cast<unsigned long long>(n + 1));
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        };
+    }
     if (NWII_CACHED_GETENV("NWIIU_MUSIC_TRACE") != nullptr &&
         (module == "snd_core" || module == "sndcore2") &&
         (symbol == "AXRegisterAuxCallback" || symbol == "AXSetAuxReturnVolume" ||
