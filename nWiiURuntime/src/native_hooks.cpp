@@ -129,6 +129,8 @@ struct LeafPending {
     uint64_t count = 0;
     uint32_t mem_n = 0;
     std::array<uint32_t, 2> mem_at{}, mem_value{};
+    uint32_t copy_dst = 0;           // U16CopyLoop: the halfwords the guest must have stored
+    std::vector<uint16_t> copy;
 };
 struct HookState {
     std::mutex mutex;
@@ -615,7 +617,9 @@ void leaf_hook(CPUContext& cpu, GuestMemory& memory) {
     if (o.cr0_set) pending.cr[0] = o.cr0;
     pending.xer = o.ca_clear ? (cpu.xer & ~(uint32_t{1} << 29)) : cpu.xer;
     pending.lr = o.lr_set ? o.lr : cpu.lr;
-    pending.ctr = cpu.ctr;
+    pending.ctr = o.ctr_set ? o.ctr : cpu.ctr;
+    pending.copy_dst = o.copy_dst;
+    pending.copy = o.copy;
     pending.pc = o.pc;
     pending.count = cpu.instruction_count + o.count;
     pending.mem_n = o.mem_n;
@@ -679,6 +683,13 @@ void leaf_exit_check(CPUContext& cpu, GuestMemory& memory) {
         for (uint32_t i = 0; i < want.mem_n && mem_ok; ++i) {
             try {
                 mem_ok = memory.read32(want.mem_at[i], exit) == want.mem_value[i];
+            } catch (const GuestFault&) {
+                mem_ok = false;
+            }
+        }
+        for (size_t i = 0; i < want.copy.size() && mem_ok; ++i) {
+            try {
+                mem_ok = memory.read16(want.copy_dst + static_cast<uint32_t>(2 * i), exit) == want.copy[i];
             } catch (const GuestFault&) {
                 mem_ok = false;
             }
@@ -852,7 +863,7 @@ struct NamedHook {
 };
 
 // Sorted by name so native_hook_names() can hand out a view of it directly.
-constexpr std::array<NamedHook, 8> kNativeHooks{{
+constexpr std::array<NamedHook, 9> kNativeHooks{{
     {"BpeLoop", &bpe_loop},
     {"CheatReg", &cheat_reg},
     {"ExpHeapAddrLoop", &leaf_hook},
@@ -860,6 +871,7 @@ constexpr std::array<NamedHook, 8> kNativeHooks{{
     {"Lz11Loop", &lz11_loop},
     {"ResDicFind", &leaf_hook},
     {"StrlenLoop", &leaf_hook},
+    {"U16CopyLoop", &leaf_hook},
     {"Yaz0Decode", &yaz0_decode},
 }};
 } // namespace
@@ -989,6 +1001,11 @@ std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
         const leaf::Params p = leaf::parse(spec);  // validate even when off
         const int mode = leaf::mode();
         if (mode == 0) {
+            return patches;
+        }
+        if (!leaf::verify_pattern(p, impl_->memory, address)) {
+            std::fprintf(stderr, "LEAF-HLE NOT installed at=%08X: guest code is not the pattern of %.*s\n",
+                         address, static_cast<int>(spec.size()), spec.data());
             return patches;
         }
         {
