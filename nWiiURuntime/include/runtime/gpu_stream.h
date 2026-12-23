@@ -186,6 +186,7 @@ struct DrawRec {
     // backend payload (arena offsets etc.), opaque to the planner
     uint32_t vb_first{}, vb_count{};
     uint32_t index_offset{};
+    void* index_buffer{};            // nxrender R3: resident index buffer (null = transient batch buffer)
     uint32_t fragment_uniform{};
     uint32_t sub_first{}, sub_count{};
 };

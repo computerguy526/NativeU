@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/executor.h"
 #include "runtime/cafe_proc_ui.h"
 #include "runtime/cafe_padscore.h"
@@ -34,10 +36,20 @@ public:
                           const std::map<uint32_t, uint32_t>& guest_imports = {}) const;
     void service_audio_frame();
     void service_audio_clock(uint64_t monotonic_ns);
+    // nxbest3 NWIIU_AUDIO_DEVICE_CLOCK (runtime/audio_pace.h): queue exactly `frames` AX frames.
+    void service_audio_frames(uint32_t frames);
     void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }
     bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
     void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }
     void set_audio_aux_enabled(bool enabled) { audio_aux_enabled_ = enabled; }
+    // nxbest3 NWIIU_AX_SILENT (default = NWIIU_MUTE): nobody hears the AX output, so per AX frame only the
+    // guest frame callbacks run and the voices advance (offset / playing / loop state the guest reads, exactly as
+    // the mix would move them); no sample decode, bus mix, aux/final-mix callbacks, final-mix upsample or host
+    // capture. pop_audio_frame() then never returns a frame.
+    void set_audio_silent(bool silent) { audio_silent_ = silent; }
+    bool audio_silent() const { return audio_silent_; }
+    static bool audio_silent_from_env(const char* ax_silent, const char* mute);
+    uint64_t audio_silent_frames() const { return audio_silent_frames_; }
     void reset_audio_host_clock() { audio_host_ns_ = audio_host_fraction_ = 0; }
     static constexpr size_t kAudioFrameSamples = 144 * 2;
     void capture_audio_frame(uint32_t data);
@@ -57,6 +69,8 @@ public:
     // poll thread). VPADRead / KPAD read merge it with the main-thread sample
     // at read time, lock-free. nullptr = off (the main sample only).
     void set_fast_pad(const SeqLatch<VpadInput>* latch) { fast_pad_ = latch; }
+    void set_fast_pad_downs(std::atomic<uint32_t>* downs) { fast_pad_downs_ = downs; }
+    void set_fast_pad_down_counts(std::atomic<uint8_t>* counts) { fast_pad_down_counts_ = counts; }
     // The host pad as the guest sees it now (main sample merged with the fast one).
     VpadInput host_pad_sample() const;
     // nu-pad: stick -> hold bits for one VPADRead (VPAD_STICK_{L,R}_EMULATION_*
@@ -69,6 +83,9 @@ public:
     void queue_vpad_touch(uint16_t x, uint16_t y, bool down, bool motion,
                           uint64_t arrival_us = 0);
     void cancel_vpad_touch();
+    // nustate (savestate.h): AX voices + callbacks, pad edge state, proc_ui,
+    // padscore, act, GX2. The host audio ring restarts empty.
+    void state_io(state::Archive& ar);
     Gx2Runtime& gx2() { return gx2_; }
     const Gx2Runtime& gx2() const { return gx2_; }
     CafeProcUi& proc_ui() { return proc_ui_; }
@@ -116,6 +133,9 @@ private:
     void trace_audio_voice(const char* operation, const CPUContext& cpu, const AxVoice& voice);
     int16_t decode_audio_sample(AxVoice& voice);
     bool advance_audio_voice(AxVoice& voice);
+    void skip_audio_header(AxVoice& voice);
+    bool advance_audio_voice_silent(AxVoice& voice);
+    void advance_audio_frame_silent();
     void mix_audio_frame();
     void finish_audio_device(size_t device);
     void queue_audio_samples(uint32_t samples);
@@ -139,6 +159,8 @@ private:
     uint64_t audio_host_fraction_{};
     bool audio_aux_enabled_{true};
     bool audio_bulk_{};
+    bool audio_silent_{};
+    uint64_t audio_silent_frames_{};
     std::atomic<bool> audio_profile_{};
     std::shared_ptr<AxCapture> audio_capture_;
     std::array<AxVoice, 96> ax_voices_{};
@@ -152,6 +174,10 @@ private:
     VpadInput vpad_input_{};
     SeqLatch<VpadInput> vpad_latch_;
     const SeqLatch<VpadInput>* fast_pad_{};
+    std::atomic<uint32_t>* fast_pad_downs_{};  // nxinput: pad-thread press edges
+    std::atomic<uint8_t>* fast_pad_down_counts_{};  // nxlatch: pad-thread press counts per button
+    FrameLatch frame_latch_;                   // nxlatch: NWIIU_PAD_LATCH_FRAMES (guest thread)
+    PressStretch press_stretch_;               // nxinput: NWIIU_PAD_MIN_READS (guest thread)
     stick_dpad::Pair stick_state_;
     stick_dpad::State kpad_pro_dpad_state_;
     stick_dpad::Modes stick_modes_;

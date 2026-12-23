@@ -230,9 +230,17 @@ void test_checked_in_color_splash_profile_loads() {
                   "color splash title id");
     test::require(config.target.verifies_hash(),
                   "color splash must verify the executable before applying the loop hook");
-    // One opt-in hook (NWIIU_HLE_LZ11): the inlined LZ11 loop of the resource
-    // loader. Its parameter list must survive the TOML string intact.
-    test::require(config.hle_hooks.size() == 1 &&
+    // Opt-in hooks: the inlined LZ11 loop of the resource loader
+    // (NWIIU_HLE_LZ11) and the task-manager worker rows (nxtaskwait,
+    // NWIIU_REWRITES=taskmgr_wait). Parameter lists survive the TOML intact.
+    test::require(config.hle_hooks.size() == 3 &&
+                      config.hle_hooks.at(0x025E210Cu) ==
+                          "TaskWait(rewrite=taskmgr_wait,idle=[[[r31]+14]]&b[[r31]+77],"
+                          "key=[r31]+3C,timeout_us=50000,expect=819F0000)" &&
+                      config.hle_hooks.at(0x025E2684u) ==
+                          "TaskSignal(rewrite=taskmgr_wait,key=r29+3C,expect=847F0004)",
+                  "color splash names the task-manager TaskWait / TaskSignal rows");
+    test::require(
                       config.hle_hooks.count(0x0233C76Cu) == 1 &&
                       config.hle_hooks.at(0x0233C76Cu) ==
                           "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,"

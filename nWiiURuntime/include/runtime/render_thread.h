@@ -83,6 +83,27 @@ inline size_t parse_ring_slots(const char* value, size_t fallback = 256) {
     return slots < 64 ? 64 : slots > kMaxRingSlots ? kMaxRingSlots : slots;
 }
 
+// nxrender R1b NWIIU_RENDER_THREAD_REFILL (default off = 1 slot): how many
+// slots must be free again before a producer that found the ring full goes
+// on. Off, a full ring hands the guest one slot per completed command: one
+// condition-variable round trip on both threads per command (Switch menu,
+// hw17: 801 commands/frame, full=153820, ~557 waits/frame). "1" / "half" =
+// capacity/2 (one park per half ring), a number = that many slots (clamped
+// to 1..capacity). Order and fences are unchanged: the producer only waits
+// longer before reusing slots that the consumer has already completed.
+inline size_t parse_refill(const char* value, size_t capacity) {
+    if (value == nullptr || *value == 0 || capacity == 0) return 1;
+    const std::string_view text{value};
+    if (text == "1" || text == "half") return capacity / 2 > 0 ? capacity / 2 : 1;
+    size_t slots = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') return 1;
+        slots = slots * 10 + static_cast<size_t>(c - '0');
+        if (slots > capacity) return capacity;
+    }
+    return slots == 0 ? 1 : slots;
+}
+
 inline void cpu_relax() {
 #if defined(__aarch64__)
     __asm__ __volatile__("isb");
@@ -140,6 +161,11 @@ public:
     Ring& operator=(const Ring&) = delete;
 
     size_t capacity() const { return mask_ + 1; }
+    // nxrender R1b: free slots a full ring waits for (parse_refill); 1 = legacy.
+    void set_refill(size_t slots) {
+        refill_ = slots < 1 ? 1 : slots > capacity() ? capacity() : slots;
+    }
+    size_t refill() const { return refill_; }
 
     // ---- producer ----
     // Slot for the next command. Blocks while the ring is full (back
@@ -148,7 +174,7 @@ public:
         const uint64_t head = head_.load(std::memory_order_relaxed);
         if (head - tail_.load(std::memory_order_acquire) >= capacity()) {
             full_waits_.fetch_add(1, std::memory_order_relaxed);
-            if (!wait(head - capacity() + 1)) {
+            if (!wait(head - capacity() + refill_)) {
                 // Failed and still full: the command is dropped, the caller
                 // gets a private slot so it never touches one in use.
                 if (overflow_ == nullptr) overflow_ = std::make_unique<T>();
@@ -177,6 +203,8 @@ public:
     }
     uint64_t submitted() const { return head_.load(std::memory_order_acquire); }
     uint64_t completed() const { return tail_.load(std::memory_order_acquire); }
+    // Ticket a producer is parked on (0 = none). yoshidraw NWIIU_SO_BATCH.
+    uint64_t waiting_ticket() const { return waiting_ticket_.load(std::memory_order_seq_cst); }
     // Blocks until `ticket` commands are completed. False = the ring failed
     // (the consumer reported an error); the caller must not rely on order.
     bool wait(uint64_t ticket) {
@@ -197,6 +225,28 @@ public:
         return tail_.load(std::memory_order_seq_cst) >= ticket;
     }
     bool drain() { return wait(submitted()); }
+    // ddcemu NWIIU_DD_FAST=3: commands the consumer has dequeued (taken
+    // ownership of with take(); every completed command counts as taken).
+    uint64_t taken() const {
+        return std::max(taken_.load(std::memory_order_seq_cst), tail_.load(std::memory_order_seq_cst));
+    }
+    // Blocks until `ticket` commands are dequeued (not executed). Does not
+    // publish waiting_ticket(): a producer parked here must not make the
+    // consumer finish deferred work early (yoshidraw SO_BATCH Idle rule).
+    bool wait_taken(uint64_t ticket) {
+        for (uint32_t i = 0;; ++i) {
+            if (taken() >= ticket) return true;
+            if (failed_.load(std::memory_order_acquire)) return false;
+            if (i >= spin_) break;
+            cpu_relax();
+        }
+        std::unique_lock lock(mutex_);
+        ++producer_parks_;
+        waiting_taken_.store(ticket, std::memory_order_seq_cst);
+        done_cv_.wait(lock, [&] { return taken() >= ticket || failed_.load(std::memory_order_acquire); });
+        waiting_taken_.store(0, std::memory_order_seq_cst);
+        return taken() >= ticket;
+    }
 
     // ---- consumer ----
     // Oldest unfinished command, or nullptr when the ring is empty.
@@ -205,10 +255,34 @@ public:
         if (tail == head_.load(std::memory_order_seq_cst)) return nullptr;
         return &slots_[tail & mask_];
     }
+    // yoshidraw NWIIU_SO_HOIST: the i-th queued command after the oldest
+    // (i = 0 is peek()), or nullptr past the newest published one. Consumer only;
+    // the producer never writes a published slot before it is completed.
+    T* peek_ahead(size_t i) {
+        const uint64_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail + i >= head_.load(std::memory_order_seq_cst)) return nullptr;
+        return &slots_[(tail + i) & mask_];
+    }
+    // ddcemu: the command from peek() is dequeued (the consumer owns it and
+    // will execute it). Releases a wait_taken() for its ticket.
+    void take() {
+        const auto t = tail_.load(std::memory_order_relaxed) + 1;
+        if (taken_.load(std::memory_order_relaxed) >= t) return;
+        taken_.store(t, std::memory_order_seq_cst);
+        if (waiting_taken_.load(std::memory_order_seq_cst) == t) {
+            std::lock_guard lock(mutex_);
+            done_cv_.notify_one();
+        }
+    }
     // Marks the command from peek() finished and releases its fence.
     void complete() {
         const auto completed = tail_.load(std::memory_order_relaxed) + 1;
         tail_.store(completed, std::memory_order_seq_cst);
+        // ddcemu: a completion also counts as taken (take() skipped)
+        if (const auto wt = waiting_taken_.load(std::memory_order_seq_cst); wt != 0 && wt <= completed) {
+            std::lock_guard lock(mutex_);
+            done_cv_.notify_one();
+        }
         // A single producer waits for one exact ticket. Earlier completions
         // cannot satisfy it. The producer rechecks tail_ after publishing
         // its ticket so a completion racing with parking cannot be lost.
@@ -281,12 +355,15 @@ private:
     alignas(128) std::atomic<uint64_t> tail_{0};  // completed (consumer writes)
     alignas(128) std::atomic<bool> consumer_parked_{false};
     std::atomic<uint64_t> waiting_ticket_{0};
+    std::atomic<uint64_t> taken_{0};          // ddcemu: dequeued (consumer writes)
+    std::atomic<uint64_t> waiting_taken_{0};  // ddcemu: ticket a producer waits to be dequeued
     std::atomic<bool> interrupt_{false};
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> max_depth_{0};
     std::atomic<uint64_t> full_waits_{0};  // written by producer, sampled by consumer
     std::unique_ptr<T> overflow_;  // producer only
     bool dropping_{};              // producer only
+    size_t refill_{1};             // producer only (set before use)
     std::atomic<uint64_t> producer_parks_{0};
     std::atomic<uint64_t> consumer_parks_{0};
     std::mutex mutex_;
@@ -920,6 +997,8 @@ struct SnapshotAudit {
 
 // NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 every bound
 // range (stage 2c), 2 only what the shaders read (stage 2d, snap_plan.h).
+// NWIIU_SNAP_FLIP_FULL=<n>: a shader address triple whose program content changed n times is planned as a full copy.
+inline bool flips_make_full(uint32_t flips, uint32_t threshold) { return threshold != 0 && flips >= threshold; }
 inline uint32_t parse_snap(const char* value) {
     if (value == nullptr || value[0] == 0 || value[1] != 0) return 0;
     return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;

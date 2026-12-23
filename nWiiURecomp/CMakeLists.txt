@@ -77,6 +77,24 @@ target_compile_options(chain_lean_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME chain_lean_test COMMAND chain_lean_test)
 
+# nxguest: the same suite over --fast-guard --indirect-chain (one-compare
+# tails, bclr/bcctr blocks tail-call through the executor table) with
+# NWIIU_INDIRECT_CHAIN on and off.
+add_executable(chain_fast_test tests/chain_test.cpp
+    tests/generated/chain_project_fast_fixture.cpp
+    tests/generated/batch_fault_fast_fixture.cpp)
+target_link_libraries(chain_fast_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_fast_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_fast_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_FAST=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_fast_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/batch_fault_fast_fixture.cpp")
+target_compile_options(chain_fast_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_fast_test COMMAND chain_fast_test)
+
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
 target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWiiURuntime/tests)

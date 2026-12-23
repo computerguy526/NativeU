@@ -12,7 +12,7 @@ import argparse
 
 
 def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60, jump_every=50, hold=100, steps=None,
-          style="plain"):
+          style="plain", door_every=0):
     out = []
     wander = style == "wander"
     t = 200
@@ -31,6 +31,30 @@ def route(map_swap=3260, card_swap=3450, walk_from=3700, end=9000, boot_step=60,
         out.append("%d RIGHT %d" % (t, hold))
         t += hold
     t = walk_from
+    if style == "rightrun" and door_every:
+        # nucps1: W1-7 parks Yoshi at a door (enter = UP alone). Every door_every swaps the RIGHT hold stops 25 swaps
+        # early and UP is tapped alone in the gap, so doors on the way right get entered.
+        out = [l for l in out if not (l.split()[1] == "RIGHT" and int(l.split()[0]) >= walk_from)]
+        t = walk_from
+        while t < end:
+            if (t - walk_from) % door_every == door_every - hold:
+                out.append("%d RIGHT %d" % (t, hold - 25))
+                out.append("%d UP 10" % (t + hold - 20))
+            else:
+                out.append("%d RIGHT %d" % (t, hold))
+            t += hold
+        t = walk_from
+    if style == "rightrun":
+        # yoshiperf: deterministic profile route. RIGHT held all the time, a jump (A held 14 frames) every 90 swaps
+        # (~1.5 s at 60 fps), a dash/yarn tap (Y) every 360 swaps.
+        while t < end:
+            out.append("%d A 14" % t)
+            t += 90
+        t = walk_from + 45
+        while t < end:
+            out.append("%d Y 6" % t)
+            t += 360
+        return sorted(out, key=lambda l: int(l.split()[0]))
     if style == "flutter":
         # wp13: Yoshi stuck on the first obstacle with plain 8-frame hops. Short hops every 60 swaps, every 3rd one
         # a held flutter jump (A held 40 frames), a yarn throw (Y) every 130 swaps, a down+A ground pound every 400.
@@ -90,11 +114,11 @@ def tap_route(spec, end=4900, g0=3300, style="wander", boot_step=60):
         d, n = (tok.split(":") + ["25"])[:2]
         out.append("%d %s %s" % (t, d, n))
         t += 100
-    t += 60
-    for i in range(3):
+    t += 300  # the walk to the node takes longer in some worlds (W3: ~400 swaps); an early A is lost
+    for i in range(10):  # repeated A: how long the walk to the node takes depends on wall time (frame dumps, load)
         out.append("%d A 4" % (t + 120 * i))
     if style == "wander":
-        out += wander_lines(t + 360 + 600, end)
+        out += wander_lines(t + 1200 + 300, end)
     return sorted(out, key=lambda l: int(l.split()[0]))
 
 
@@ -133,7 +157,12 @@ def main():
     ap.add_argument("--gate", help="gate walk, e.g. UP:40,RIGHT:15,DOWN:10 (World 1 -> 1-1)")
     ap.add_argument("--hops", help="node hops after the gate walk, e.g. LEFT,UP (1-1 -> 1-2 -> 1-4)")
     ap.add_argument("--taps", help="wp16 clean tap route, e.g. UP:25,RIGHT:25 (gate walk + node hops); ignores --gate/--hops")
-    ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander"])
+    ap.add_argument("--style", default="plain", choices=["plain", "flutter", "wander", "rightrun"])
+    ap.add_argument("--door-every", type=int, default=0, help="rightrun: tap UP alone every N swaps (enter doors)")
+    ap.add_argument("--hop-gap", type=int, default=100,
+                    help="swaps between node hops; nucps1: 100 drops the 2nd UP of LEFT,UP,UP (lands on 1-4, not 1-7)")
+    ap.add_argument("--steps-at", type=int, default=3300,
+                    help="swap of the first gate move (map_steps t0); nucps1: 1400 when the map is up by ~1200")
     ap.add_argument("--steps", help="file with the map-walk + enter lines (replaces the plain A presses)")
     a = ap.parse_args()
     if a.taps is not None:
@@ -143,9 +172,9 @@ def main():
     steps = open(a.steps).read().splitlines() if a.steps else None
     if a.gate is not None:
         gate = [(x.split(":")[0], int(x.split(":")[1])) for x in a.gate.split(",") if x]
-        steps, a.walk_from = map_steps(gate, [h for h in (a.hops or "").split(",") if h])
+        steps, a.walk_from = map_steps(gate, [h for h in (a.hops or "").split(",") if h], t0=a.steps_at, hop_gap=a.hop_gap)
     with open(a.out, "w") as f:
-        f.write("\n".join(route(a.map_swap, a.card_swap, a.walk_from, a.end, steps=steps, style=a.style)) + "\n")
+        f.write("\n".join(route(a.map_swap, a.card_swap, a.walk_from, a.end, steps=steps, style=a.style, door_every=a.door_every)) + "\n")
 
 
 if __name__ == "__main__":

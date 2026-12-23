@@ -703,8 +703,8 @@ void S7_yoshi_shipped_list_consistent() {
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "yoshi-eu-v16.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 2506,
-          "S7 yoshi list reads with this build's key/list version (2506 records)");
+              info.count == list.size() && list.size() == 2747,
+          "S7 yoshi list reads with this build's key/list version (2747 records)");
     bool ids = true;
     std::set<uint64_t> identities;
     for (const auto& r : list) {
@@ -716,8 +716,8 @@ void S7_yoshi_shipped_list_consistent() {
     check(identities.size() == list.size(), "S7 no two yoshi records share a merge identity");
     check(plist::merge_canonical({}, {list}) == list, "S7 the yoshi list is in the merge tool's canonical form");
     std::vector<plist::SigRecord> sigs;
-    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 347,
-          "S7 yoshi signature file parses (347)");
+    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 353,
+          "S7 yoshi signature file parses (353)");
     check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
           "S7 yoshi signature file is canonical");
     plist::PriorityTags tags;
@@ -737,6 +737,30 @@ void S7_yoshi_shipped_list_consistent() {
 #endif
 }
 
+// A launcher dir not named "configs": the list next to the toml is found (yoshi 2026-12-21 list-missing).
+void S8_list_beside_toml_fallback() {
+    const auto root = std::filesystem::temp_directory_path() / ("nw_s8_" + std::to_string(getpid()));
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root / "launch/configs/t");
+    {
+        std::ofstream(root / "launch/t.toml") << "[shader_list]\nlist = \"configs/t/t.nwpl\"\n";
+        std::ofstream(root / "launch/configs/t/t.nwpl") << "x";
+    }
+    const auto r = titlecfg::load_shader_list(root / "launch/t.toml");
+    check(r.shader_list && r.shader_list->list == root / "launch/configs/t/t.nwpl",
+          "S8 list beside a non-configs toml dir resolves");
+    // layout where configs/ is the parent keeps the repo rule
+    std::filesystem::create_directories(root / "repo/configs");
+    std::filesystem::create_directories(root / "repo/configs/t");
+    {
+        std::ofstream(root / "repo/configs/t.toml") << "[shader_list]\nlist = \"configs/t/t.nwpl\"\n";
+        std::ofstream(root / "repo/configs/t/t.nwpl") << "x";
+    }
+    const auto r2 = titlecfg::load_shader_list(root / "repo/configs/t.toml");
+    check(r2.shader_list && r2.shader_list->list == root / "repo/configs/t/t.nwpl", "S8 repo layout unchanged");
+    std::filesystem::remove_all(root);
+}
+
 int main() {
     S1_profile_section_and_precedence();
     X1_record_tail_sidecar_index();
@@ -748,6 +772,7 @@ int main() {
     S3_staged_pair_key();
     S5_shipped_prewarm_data_consistent();
     S7_yoshi_shipped_list_consistent();
+    S8_list_beside_toml_fallback();
     std::printf("shader_list_test: %d checks passed\n", g_checks);
     return 0;
 }

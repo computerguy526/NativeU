@@ -765,6 +765,10 @@ ProjectSummary generate_native_project(
     NativeBlockOptions block_options;
     block_options.batch_accounting = options.batch_accounting;
     block_options.lean_guard = options.lean_guard;
+    block_options.fast_guard = options.fast_guard;
+    block_options.indirect_chain = options.fast_guard && options.indirect_chain;
+    block_options.lean_pc = options.lean_pc;
+    block_options.bail_miss = options.bail_miss;
     if (options.chain_blocks) {
         block_options.chain = true;
         const bool leaves = emit_leaf_chains();
@@ -912,7 +916,12 @@ ProjectSummary generate_native_project(
                   "(nwii::runtime::CPUContext& cpu, "
                   "nwii::runtime::GuestMemory& memory) {\n"
                   "    while (cpu.instruction_count < "
-                  "cpu.native_instruction_endpoint) {\n"
+                  "cpu.native_instruction_endpoint" +
+                  // nxguest --bail-miss: a block that left before an access
+                  // hands that instruction to the executor's interpreter.
+                  std::string(options.bail_miss && options.batch_accounting
+                                  ? " && !cpu.native_bail" : "") +
+                  ") {\n"
                   "        switch (cpu.pc) {\n";
         for (size_t index = begin; index < end; ++index) {
             const auto& translated_block = translated[index];

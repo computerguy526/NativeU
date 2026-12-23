@@ -344,6 +344,9 @@ public:
     // csrender stage 2d VERIFY: every read made while an overlay is set is
     // reported (bytes as returned, served by the copies or not); nullptr = off.
     void check(rthread::ReadCheck* c) { check_ = c; }
+    // nxrender NWIIU_UNIFORM_BULK: no overlay, no verify, no snapshot: every read goes to live memory, so one
+    // read_bytes of a range equals the per-word reads of it.
+    bool plain_live() const { return overlay_ == nullptr && check_ == nullptr && snapshot_ == nullptr; }
 
     // Borrow only a complete range from the current immutable command.
     // During verification retain the original individual read reports.

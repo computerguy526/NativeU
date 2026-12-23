@@ -1,4 +1,7 @@
 #include "runtime/memory.h"
+#include "runtime/memory_commit.h"
+#include "runtime/memory_watch.h"
+#include "runtime/gmem_census.h"
 #include "runtime/env_cache.h"
 
 #include <algorithm>
@@ -13,9 +16,38 @@
 
 namespace nwii::runtime {
 namespace {
+// nxmem memory_commit.h: platform hook that backs arena ranges (Horizon). Default: none (Mac, Linux, tests).
+ArenaCommitHooks g_commit_hooks{};
+bool commit_on_touch() {
+    return g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::touch;
+}
+// Backs guest bytes [address, address + size) of the arena at `arena` (attribute table first) or throws.
+void commit_guest(uint8_t* arena, uint64_t address, uint64_t size) {
+    if (size == 0) return;
+    if (!g_commit_hooks.commit(arena + (uint64_t{1} << 20) + address, size)) {
+        throw std::runtime_error("guest memory commit failed (out of memory)");
+    }
+}
 // Separate from the read/write flags. A touched, wholly executable page
 // allows an aligned instruction fetch without a second mapping lookup.
 constexpr uint8_t kFastExecute = 8;
+// sogpu memory_watch.h: watched page (never gets the fast read/write bits).
+// nxbest: 0x40, not 0x10: 0x10/0x20 are nxspeed's span bits (memory.h kSpanRead/kSpanWrite).
+constexpr uint8_t kWatchPage = 0x40;
+GuestAccessWatchFn g_watch_fn = nullptr;
+void* g_watch_ctx = nullptr;
+// attr = the arena's attribute table (one byte per 4 KiB page).
+thread_local bool t_watch_quiet = false;
+inline void watch_hit(const uint8_t* attr, uint32_t address, uint64_t size, uint32_t pc, MemoryAccess access) {
+    if (attr == nullptr || size == 0 || access == MemoryAccess::execute || t_watch_quiet) return;
+    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        if (__atomic_load_n(&attr[pg], __ATOMIC_RELAXED) & kWatchPage) {
+            g_watch_fn(g_watch_ctx, address, static_cast<uint32_t>(size), pc, access == MemoryAccess::write);
+            return;
+        }
+    }
+}
 void fill_pattern(uint8_t* destination, size_t size,
                   std::span<const uint8_t> pattern, size_t phase = 0) {
     if (pattern.size() == 1) {
@@ -128,7 +160,27 @@ bool trace_env_set() {
            std::getenv("NWIIU_MATRIX_TRACE") != nullptr;
 }
 constexpr uint64_t kArenaBytes = (uint64_t{1} << 32) + (uint64_t{1} << 20);
+static_assert(kArenaBytes == kArenaReserveBytes, "memory_commit.h kArenaReserveBytes");
+// nxover: the paged store's common case without a call. A legacy (no arena) memory, no access watch, a page fully
+// covered by one mapping that permits the access and an access inside that page: exactly the early return of check()
+// (read_touch is a no-op without an arena), so the slow accessors can load the page pointer and do the access
+// themselves instead of calling check(), read_touch() and page() (GCC -Os keeps all three out of line: three calls per
+// guest load on a Switch NRO, where every guest access lands here). `base` = the backing page (null = never written).
+template <unsigned W>
+NWII_FORCE_INLINE bool legacy_fast(const std::atomic<uint8_t>* perms, const std::atomic<uint8_t*>* table,
+                                   uint32_t address, uint8_t need, uint8_t*& base) {
+    if constexpr (W > 1) {
+        if ((address & 0xFFFu) > 0x1000u - W) return false;
+    }
+    const uint8_t perm = perms[address >> 12].load(std::memory_order_relaxed);
+    if ((perm & 0x80u) != 0 || (perm & need) == 0) return false;
+    base = table[address >> 12].load(std::memory_order_acquire);
+    return true;
+}
 }  // namespace
+
+void set_arena_commit_hooks(const ArenaCommitHooks& hooks) { g_commit_hooks = hooks; }
+const ArenaCommitHooks& arena_commit_hooks() { return g_commit_hooks; }
 
 GmemMode GuestMemory::mode_from_env() {
     const char* v = std::getenv("NWIIU_GMEM_FAST");
@@ -150,8 +202,13 @@ void GuestMemory::init_store(GmemMode mode) {
                             MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (base != MAP_FAILED) {
             arena_ = static_cast<uint8_t*>(base);
+            if (g_commit_hooks.created != nullptr) g_commit_hooks.created(base, kArenaBytes);
             fast_attr_ = arena_;
             fast_bits_ = mode == GmemMode::fast && !trace_env_set();
+            const char* touch = std::getenv("NWIIU_GMEM_READ_TOUCH");
+            read_touch_ = fast_bits_ && touch != nullptr && touch[0] == '1';
+            const char* merge = std::getenv("NWIIU_GMEM_MERGE_PAGES");
+            merge_pages_ = merge != nullptr && merge[0] == '1';
         }
     }
     if (arena_ == nullptr) {
@@ -172,6 +229,7 @@ GuestMemory::GuestMemory(GmemMode mode) {
 
 GuestMemory::GuestMemory(GuestMemoryCallbacks callbacks)
     : callbacks_(callbacks) {
+    trace_on_ = trace_env_set();  // nxover: the write*_slow trace hooks are gated on it (external memories too)
     fast_attr_ = const_cast<uint8_t*>(zero_attr_table());
     page_table_.reset(new std::atomic<uint8_t*>[uint64_t{1} << 20]());
     page_perm_.reset(new std::atomic<uint8_t>[uint64_t{1} << 20]());
@@ -240,6 +298,10 @@ void GuestMemory::map(uint32_t address, uint32_t size,
     }
 
     mappings_.insert(next, Mapping{address, size, permissions});
+    // nxm1/nxmem: policy map backs the whole mapping now (Horizon window); policy touch backs it on first use.
+    if (arena_ != nullptr && g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::map) {
+        commit_guest(arena_, address, size);
+    }
     if (page_perm_ != nullptr) {
         const uint8_t bits = (permissions.readable ? 1u : 0u) |
                              (permissions.writable ? 2u : 0u) |
@@ -251,8 +313,24 @@ void GuestMemory::map(uint32_t address, uint32_t size,
                                  std::memory_order_relaxed);
             if (!full && arena_active()) {
                 __atomic_fetch_and(&arena_[pg],
-                                   static_cast<uint8_t>(~(kFastRead | kFastWrite | kFastExecute)),
+                                   static_cast<uint8_t>(~(kFastRead | kFastWrite | kFastExecute |
+                                                          kSpanRead | kSpanWrite)),
                                    __ATOMIC_RELAXED);
+                if (pg > 0) {  // nxspeed: the page before no longer spans into this one
+                    __atomic_fetch_and(&arena_[pg - 1], static_cast<uint8_t>(~(kSpanRead | kSpanWrite)),
+                                       __ATOMIC_RELAXED);
+                }
+            }
+        }
+        // nxguest NWIIU_GMEM_MERGE_PAGES=1: an edge page that adjacent mappings now cover completely with the same
+        // permissions is a full page again (permission cache + fast bits), instead of every access to it taking
+        // the slow path and the mapping search (guest heaps mapped in pieces).
+        if (merge_pages_) {
+            for (const uint64_t pg : {uint64_t{address >> 12}, uint64_t{(end - 1) >> 12}}) {
+                const uint8_t covered = page_covered_bits(static_cast<uint32_t>(pg));
+                if (covered == 0x80) continue;
+                page_perm_[pg].store(covered, std::memory_order_relaxed);
+                if (arena_active() && (arena_[pg] & kTouched) != 0) touch_page(static_cast<uint32_t>(pg));
             }
         }
     }
@@ -283,6 +361,7 @@ void GuestMemory::check(uint32_t address, uint32_t width, uint32_t pc,
     if (external()) {
         return;
     }
+    if (g_watch_fn != nullptr) watch_hit(arena_, address, width, pc, access);  // sogpu
     if (check_permissions && page_perm_ != nullptr) {
         const uint8_t perm =
             page_perm_[address >> 12].load(std::memory_order_relaxed);
@@ -348,6 +427,10 @@ void GuestMemory::check_mapping(uint32_t address, uint32_t width, uint32_t pc,
 void GuestMemory::validate_slow(uint32_t address, uint32_t width, uint32_t pc,
                                 MemoryAccess access) const {
     check(address, width, pc, access);
+    // nxmem: the caller dereferences the arena next; back the bytes first (policy touch).
+    if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
+        commit_guest(arena_, address, width);
+    }
 }
 
 void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
@@ -358,6 +441,8 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
     if (size == 0) {
         return;
     }
+    if (g_watch_fn != nullptr && uint64_t{address} + size <= (uint64_t{1} << 32))
+        watch_hit(arena_, address, size, pc, access);  // sogpu
 
     const uint64_t end = static_cast<uint64_t>(address) + size;
     if (end > uint64_t{1} << std::numeric_limits<uint32_t>::digits) {
@@ -391,6 +476,10 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
 
         current = std::min(end, mapping_end);
         if (current == end) {
+            // nxmem: the range is valid and the caller dereferences the arena next (policy touch: back it).
+            if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
+                commit_guest(arena_, address, size);
+            }
             return;
         }
         ++mapping;
@@ -416,9 +505,80 @@ const uint8_t* GuestMemory::page(uint32_t address) const {
     return base + (address & (kPageSize - 1));
 }
 
+void set_guest_watch_quiet(bool quiet) { t_watch_quiet = quiet; }
+
+void set_guest_access_watch(GuestAccessWatchFn fn, void* ctx) {
+    g_watch_ctx = ctx;
+    g_watch_fn = fn;
+}
+
+template <>
+bool GuestMemory::visit_bytes<WatchPages>(uint32_t address, uint64_t size, uint32_t, WatchPages&&) const {
+    if (arena_ == nullptr || flat_base_ != nullptr || external() || size == 0 ||
+        uint64_t{address} + size > (uint64_t{1} << 32)) {
+        return false;
+    }
+    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        __atomic_fetch_or(&arena_[pg], kWatchPage, __ATOMIC_RELAXED);
+        __atomic_fetch_and(&arena_[pg], static_cast<uint8_t>(~(kFastRead | kFastWrite | kSpanRead | kSpanWrite)),
+                           __ATOMIC_RELEASE);
+        // nxbest: a span bit on the page before says "this page is fast too": drop it as well.
+        if (pg > 0)
+            __atomic_fetch_and(&arena_[pg - 1], static_cast<uint8_t>(~(kSpanRead | kSpanWrite)), __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+template <>
+bool GuestMemory::visit_bytes<PageWatched>(uint32_t address, uint64_t, uint32_t, PageWatched&&) const {
+    return arena_ != nullptr && (__atomic_load_n(&arena_[address >> 12], __ATOMIC_RELAXED) & kWatchPage) != 0;
+}
+
+void GuestMemory::read_touch(uint32_t address) const {
+    if (!read_touch_ || arena_ == nullptr) return;
+    const uint32_t page_index = address >> 12;
+    if ((arena_[page_index] & kTouched) != 0) return;
+    const uint8_t perm = page_perm_[page_index].load(std::memory_order_relaxed);
+    if ((perm & 0x80u) != 0 || (perm & 1u) == 0) return;
+    const_cast<GuestMemory*>(this)->touch_page(page_index);
+}
+
+uint8_t GuestMemory::page_covered_bits(uint32_t page_index) const {
+    const uint64_t start = uint64_t{page_index} << 12, stop = start + kPageSize;
+    auto it = std::upper_bound(mappings_.begin(), mappings_.end(), start,
+                               [](uint64_t value, const Mapping& m) { return value < m.address; });
+    if (it == mappings_.begin()) return 0x80;
+    --it;
+    uint64_t cursor = start;
+    int bits = -1;
+    for (; it != mappings_.end() && cursor < stop; ++it) {
+        if (it->address > cursor || uint64_t{it->address} + it->size <= cursor) return 0x80;
+        const int b = (it->permissions.readable ? 1 : 0) | (it->permissions.writable ? 2 : 0) |
+                      (it->permissions.executable ? 4 : 0);
+        if (bits >= 0 && b != bits) return 0x80;
+        bits = b;
+        cursor = uint64_t{it->address} + it->size;
+    }
+    return cursor >= stop && bits >= 0 ? static_cast<uint8_t>(bits) : uint8_t{0x80};
+}
+
+int GuestMemory::miss_class(uint32_t address, uint32_t width, bool write) const {
+    const uint8_t attr = fast_attr_[address >> 12];
+    if ((address & (kPageSize - 1)) + width > kPageSize) return 4;
+    if (arena_ != nullptr && (attr & kTouched) == 0) return 1;
+    if ((attr & (write ? kFastWrite : kFastRead)) == 0) return 2;
+    // 3 (fast page, no span bit) only before the in-page fallback of fast_span_ok; kept for old logs.
+    return 0;
+}
+
 void GuestMemory::touch_page(uint32_t page_index) {
+    // nxmem: a touched page is dereferenced through the arena from now on (fast bits, page()): back it first.
+    if (commit_on_touch() && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0) {
+        commit_guest(arena_, uint64_t{page_index} << 12, kPageSize);
+    }
     uint8_t bits = kTouched;
-    if (fast_bits_) {
+    if (fast_bits_ && (arena_[page_index] & kWatchPage) == 0) {
         const uint8_t perm = page_perm_[page_index].load(std::memory_order_relaxed);
         if ((perm & 0x80u) == 0) {
             bits |= ((perm & 1u) ? kFastRead : 0) | ((perm & 2u) ? kFastWrite : 0) |
@@ -429,6 +589,22 @@ void GuestMemory::touch_page(uint32_t page_index) {
                                           __ATOMIC_RELEASE);
     if ((old & kTouched) == 0) {
         resident_pages_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // nxspeed: span bits (memory.h fast_ok): page p gets kSpanRead/kSpanWrite once p and p+1 are both fast.
+    if ((bits & (kFastRead | kFastWrite)) != 0) {
+        const auto span_of = [](uint8_t lo, uint8_t hi) {
+            return static_cast<uint8_t>(((lo & hi & kFastRead) ? kSpanRead : 0) |
+                                        ((lo & hi & kFastWrite) ? kSpanWrite : 0));
+        };
+        const uint8_t self = static_cast<uint8_t>(old | bits);
+        if (page_index + 1u < (1u << 20)) {
+            const uint8_t next = __atomic_load_n(&arena_[page_index + 1], __ATOMIC_ACQUIRE);
+            if (const uint8_t sp = span_of(self, next)) __atomic_fetch_or(&arena_[page_index], sp, __ATOMIC_RELEASE);
+        }
+        if (page_index > 0) {
+            const uint8_t prev = __atomic_load_n(&arena_[page_index - 1], __ATOMIC_ACQUIRE);
+            if (const uint8_t sp = span_of(prev, self)) __atomic_fetch_or(&arena_[page_index - 1], sp, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -483,7 +659,8 @@ GuestMemory::~GuestMemory() {
 
 GuestMemory::GuestMemory(GuestMemory&& other) noexcept
     : fast_attr_(other.fast_attr_), arena_(other.arena_), mode_(other.mode_),
-      fast_bits_(other.fast_bits_), callbacks_(other.callbacks_),
+      fast_bits_(other.fast_bits_), read_touch_(other.read_touch_), merge_pages_(other.merge_pages_),
+      callbacks_(other.callbacks_),
       flat_base_(other.flat_base_),
       mappings_(std::move(other.mappings_)),
       page_table_(std::move(other.page_table_)),
@@ -552,24 +729,44 @@ void GuestMemory::trace_sync_write(uint32_t address, uint32_t width,
 }
 
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(1);
+    if (arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<1>(page_perm_.get(), page_table_.get(), address, 1u, base))
+            return base == nullptr ? 0 : base[address & (kPageSize - 1)];
+    }
     if (external()) {
         return callbacks_.read8(callbacks_.context, address);
     }
     check(address, 1, pc, MemoryAccess::read);
+    read_touch(address);
     const auto* bytes = page(address);
     return bytes == nullptr ? 0 : bytes[0];
 }
 
 uint16_t GuestMemory::read16_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(2);
+    if (arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<2>(page_perm_.get(), page_table_.get(), address, 1u, base)) {
+            if (base == nullptr) return 0;
+            uint16_t raw;
+            std::memcpy(&raw, base + (address & (kPageSize - 1)), sizeof raw);
+            return NWII_BSWAP16(raw);
+        }
+    }
     if (external()) {
         return callbacks_.read16(callbacks_.context, address);
     }
     check(address, 2, pc, MemoryAccess::read);
+    read_touch(address);
     if ((address & (kPageSize - 1)) + 2 <= kPageSize) {
+        // nxover: one load + byte reverse (same value as the old byte-by-byte assembly)
         const auto* bytes = page(address);
-        return bytes == nullptr
-                   ? 0
-                   : static_cast<uint16_t>(bytes[0]) << 8 | bytes[1];
+        if (bytes == nullptr) return 0;
+        uint16_t raw;
+        std::memcpy(&raw, bytes, sizeof raw);
+        return NWII_BSWAP16(raw);
     }
 
     uint16_t value{};
@@ -582,17 +779,28 @@ uint16_t GuestMemory::read16_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint32_t GuestMemory::read32_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(4);
+    if (arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<4>(page_perm_.get(), page_table_.get(), address, 1u, base)) {
+            if (base == nullptr) return 0;
+            uint32_t raw;
+            std::memcpy(&raw, base + (address & (kPageSize - 1)), sizeof raw);
+            return NWII_BSWAP32(raw);
+        }
+    }
     if (external()) {
         return callbacks_.read32(callbacks_.context, address);
     }
     check(address, 4, pc, MemoryAccess::read);
+    read_touch(address);
     if ((address & (kPageSize - 1)) + 4 <= kPageSize) {
+        // nxover: one load + byte reverse (same value as the old byte-by-byte assembly)
         const auto* bytes = page(address);
-        return bytes == nullptr
-                   ? 0
-                   : static_cast<uint32_t>(bytes[0]) << 24 |
-                         static_cast<uint32_t>(bytes[1]) << 16 |
-                         static_cast<uint32_t>(bytes[2]) << 8 | bytes[3];
+        if (bytes == nullptr) return 0;
+        uint32_t raw;
+        std::memcpy(&raw, bytes, sizeof raw);
+        return NWII_BSWAP32(raw);
     }
 
     uint32_t value{};
@@ -604,20 +812,28 @@ uint32_t GuestMemory::read32_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
+    gmemcensus::count_read(8);
+    if (arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<8>(page_perm_.get(), page_table_.get(), address, 1u, base)) {
+            if (base == nullptr) return 0;
+            uint64_t raw;
+            std::memcpy(&raw, base + (address & (kPageSize - 1)), sizeof raw);
+            return NWII_BSWAP64(raw);
+        }
+    }
     if (external()) {
         return callbacks_.read64(callbacks_.context, address);
     }
     check(address, 8, pc, MemoryAccess::read);
+    read_touch(address);
     if ((address & (kPageSize - 1)) + 8 <= kPageSize) {
+        // nxover: one load + byte reverse (same value as the old byte-by-byte assembly)
         const auto* bytes = page(address);
-        if (bytes == nullptr) {
-            return 0;
-        }
-        uint64_t value{};
-        for (uint32_t index = 0; index < 8; ++index) {
-            value = value << 8 | bytes[index];
-        }
-        return value;
+        if (bytes == nullptr) return 0;
+        uint64_t raw;
+        std::memcpy(&raw, bytes, sizeof raw);
+        return NWII_BSWAP64(raw);
     }
 
     uint64_t value{};
@@ -629,55 +845,79 @@ uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
 }
 
 void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
-    trace_sync_write(address, 1, value, pc);
+    gmemcensus::count_write(1);
+    if (!trace_on_ && arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<1>(page_perm_.get(), page_table_.get(), address, 2u, base) && base != nullptr) {
+            base[address & (kPageSize - 1)] = value;
+            return;
+        }
+    }
+    if (trace_on_) [[unlikely]] trace_sync_write(address, 1, value, pc);
     if (external()) {
         callbacks_.write8(callbacks_.context, address, value);
         return;
     }
     check(address, 1, pc, MemoryAccess::write);
-    if (mem_trace_enabled()) {
-        trace_color_table_write(address, 1, pc);
-        trace_common_bfres_write(address, 1, value, pc);
-    }
-    if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
-        address >= 0x372CC000u && address < 0x372CC080u) {
-        static uint32_t object_write_trace_count = 0;
-        if (object_write_trace_count++ < 256) {
-            std::fprintf(stderr,
-                         "RESOURCE_OBJECT_WRITE8 pc=%08X address=%08X "
-                         "value=%02X\n",
+    // nxover: every write-trace hook below needs one of the trace_env_set() variables (trace_on_); one
+    // member test keeps their cached-static guards off the slow path of every guest store (a Switch NRO: all).
+    if (trace_on_) [[unlikely]] {
+        if (mem_trace_enabled()) {
+            trace_color_table_write(address, 1, pc);
+            trace_common_bfres_write(address, 1, value, pc);
+        }
+        if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
+            address >= 0x372CC000u && address < 0x372CC080u) {
+            static uint32_t object_write_trace_count = 0;
+            if (object_write_trace_count++ < 256) {
+                std::fprintf(stderr,
+                             "RESOURCE_OBJECT_WRITE8 pc=%08X address=%08X "
+                             "value=%02X\n",
+                             pc, address, value);
+            }
+        }
+        if ((address == 0x39DE6FE0u || address == 0x39DE7000u) &&
+            NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
+            std::fprintf(stderr, "POOLBYTE pc=%08X address=%08X value=%02X\n",
                          pc, address, value);
         }
-    }
-    if ((address == 0x39DE6FE0u || address == 0x39DE7000u) &&
-        NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
-        std::fprintf(stderr, "POOLBYTE pc=%08X address=%08X value=%02X\n",
-                     pc, address, value);
     }
     page(address)[0] = value;
 }
 
 void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
-    trace_sync_write(address, 2, value, pc);
+    gmemcensus::count_write(2);
+    if (!trace_on_ && arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<2>(page_perm_.get(), page_table_.get(), address, 2u, base) && base != nullptr) {
+            const uint16_t raw = NWII_BSWAP16(value);
+            std::memcpy(base + (address & (kPageSize - 1)), &raw, sizeof raw);
+            return;
+        }
+    }
+    if (trace_on_) [[unlikely]] trace_sync_write(address, 2, value, pc);
     if (external()) {
         callbacks_.write16(callbacks_.context, address, value);
         return;
     }
     check(address, 2, pc, MemoryAccess::write);
-    if (mem_trace_enabled()) {
-        trace_color_table_write(address, 2, pc);
-        trace_common_bfres_write(address, 2, value, pc);
-    }
-    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
-        ((address <= 0x39DE6FE0u && 0x39DE6FE0u - address < 2) ||
-         (address <= 0x39DE7000u && 0x39DE7000u - address < 2))) {
-        std::fprintf(stderr, "POOL16 pc=%08X address=%08X value=%04X\n",
-                     pc, address, value);
+    // nxover: every write-trace hook below needs one of the trace_env_set() variables (trace_on_); one
+    // member test keeps their cached-static guards off the slow path of every guest store (a Switch NRO: all).
+    if (trace_on_) [[unlikely]] {
+        if (mem_trace_enabled()) {
+            trace_color_table_write(address, 2, pc);
+            trace_common_bfres_write(address, 2, value, pc);
+        }
+        if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
+            ((address <= 0x39DE6FE0u && 0x39DE6FE0u - address < 2) ||
+             (address <= 0x39DE7000u && 0x39DE7000u - address < 2))) {
+            std::fprintf(stderr, "POOL16 pc=%08X address=%08X value=%04X\n",
+                         pc, address, value);
+        }
     }
     if ((address & (kPageSize - 1)) + 2 <= kPageSize) {
-        auto* bytes = page(address);
-        bytes[0] = static_cast<uint8_t>(value >> 8);
-        bytes[1] = static_cast<uint8_t>(value);
+        const uint16_t raw = NWII_BSWAP16(value);  // nxover: one store (same bytes as the byte-by-byte stores)
+        std::memcpy(page(address), &raw, sizeof raw);
         return;
     }
 
@@ -688,39 +928,49 @@ void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
 }
 
 void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
-    trace_sync_write(address, 4, value, pc);
+    gmemcensus::count_write(4);
+    if (!trace_on_ && arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<4>(page_perm_.get(), page_table_.get(), address, 2u, base) && base != nullptr) {
+            const uint32_t raw = NWII_BSWAP32(value);
+            std::memcpy(base + (address & (kPageSize - 1)), &raw, sizeof raw);
+            return;
+        }
+    }
+    if (trace_on_) [[unlikely]] trace_sync_write(address, 4, value, pc);
     if (external()) {
         callbacks_.write32(callbacks_.context, address, value);
         return;
     }
     check(address, 4, pc, MemoryAccess::write);
-    if (mem_trace_enabled()) {
-        trace_color_table_write(address, 4, pc);
-        trace_common_bfres_write(address, 4, value, pc);
-    }
-    if (NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr &&
-        address >= 0x4DEACB80u && address < 0x4DEACBDCu) {
-        std::fprintf(stderr,
-                     "COLOR_OBJECT_WRITE32 pc=%08X address=%08X value=%08X\n",
-                     pc, address, value);
-    }
-    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
-        (address == 0x39DE6FE0u || address == 0x39DE7000u) &&
-        value > 0x100000u) {
-        std::fprintf(stderr, "POOL32 pc=%08X address=%08X value=%08X\n",
-                     pc, address, value);
-    }
-    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
-        overlaps_matrix_trace(address, 4)) {
-        std::fprintf(stderr, "MATRIX32 pc=%08X address=%08X value=%08X\n",
-                     pc, address, value);
+    // nxover: every write-trace hook below needs one of the trace_env_set() variables (trace_on_); one
+    // member test keeps their cached-static guards off the slow path of every guest store (a Switch NRO: all).
+    if (trace_on_) [[unlikely]] {
+        if (mem_trace_enabled()) {
+            trace_color_table_write(address, 4, pc);
+            trace_common_bfres_write(address, 4, value, pc);
+        }
+        if (NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr &&
+            address >= 0x4DEACB80u && address < 0x4DEACBDCu) {
+            std::fprintf(stderr,
+                         "COLOR_OBJECT_WRITE32 pc=%08X address=%08X value=%08X\n",
+                         pc, address, value);
+        }
+        if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
+            (address == 0x39DE6FE0u || address == 0x39DE7000u) &&
+            value > 0x100000u) {
+            std::fprintf(stderr, "POOL32 pc=%08X address=%08X value=%08X\n",
+                         pc, address, value);
+        }
+        if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
+            overlaps_matrix_trace(address, 4)) {
+            std::fprintf(stderr, "MATRIX32 pc=%08X address=%08X value=%08X\n",
+                         pc, address, value);
+        }
     }
     if ((address & (kPageSize - 1)) + 4 <= kPageSize) {
-        auto* bytes = page(address);
-        bytes[0] = static_cast<uint8_t>(value >> 24);
-        bytes[1] = static_cast<uint8_t>(value >> 16);
-        bytes[2] = static_cast<uint8_t>(value >> 8);
-        bytes[3] = static_cast<uint8_t>(value);
+        const uint32_t raw = NWII_BSWAP32(value);  // nxover: one store (same bytes as the byte-by-byte stores)
+        std::memcpy(page(address), &raw, sizeof raw);
         return;
     }
 
@@ -731,32 +981,43 @@ void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
 }
 
 void GuestMemory::write64_slow(uint32_t address, uint64_t value, uint32_t pc) {
-    trace_sync_write(address, 8, value, pc);
+    gmemcensus::count_write(8);
+    if (!trace_on_ && arena_ == nullptr && g_watch_fn == nullptr && !external() && page_perm_ != nullptr) {
+        uint8_t* base = nullptr;
+        if (legacy_fast<8>(page_perm_.get(), page_table_.get(), address, 2u, base) && base != nullptr) {
+            const uint64_t raw = NWII_BSWAP64(value);
+            std::memcpy(base + (address & (kPageSize - 1)), &raw, sizeof raw);
+            return;
+        }
+    }
+    if (trace_on_) [[unlikely]] trace_sync_write(address, 8, value, pc);
     if (external()) {
         callbacks_.write64(callbacks_.context, address, value);
         return;
     }
     check(address, 8, pc, MemoryAccess::write);
-    if (mem_trace_enabled()) {
-        trace_color_table_write(address, 8, pc);
-        trace_common_bfres_write(address, 8, value, pc);
-    }
-    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
-        ((address <= 0x39DE6FE0u && 0x39DE6FE0u - address < 8) ||
-         (address <= 0x39DE7000u && 0x39DE7000u - address < 8))) {
-        std::fprintf(stderr, "POOL64 pc=%08X address=%08X value=%016llX\n",
-                     pc, address, static_cast<unsigned long long>(value));
-    }
-    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
-        overlaps_matrix_trace(address, 8)) {
-        std::fprintf(stderr, "MATRIX64 pc=%08X address=%08X value=%016llX\n",
-                     pc, address, static_cast<unsigned long long>(value));
+    // nxover: every write-trace hook below needs one of the trace_env_set() variables (trace_on_); one
+    // member test keeps their cached-static guards off the slow path of every guest store (a Switch NRO: all).
+    if (trace_on_) [[unlikely]] {
+        if (mem_trace_enabled()) {
+            trace_color_table_write(address, 8, pc);
+            trace_common_bfres_write(address, 8, value, pc);
+        }
+        if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
+            ((address <= 0x39DE6FE0u && 0x39DE6FE0u - address < 8) ||
+             (address <= 0x39DE7000u && 0x39DE7000u - address < 8))) {
+            std::fprintf(stderr, "POOL64 pc=%08X address=%08X value=%016llX\n",
+                         pc, address, static_cast<unsigned long long>(value));
+        }
+        if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
+            overlaps_matrix_trace(address, 8)) {
+            std::fprintf(stderr, "MATRIX64 pc=%08X address=%08X value=%016llX\n",
+                         pc, address, static_cast<unsigned long long>(value));
+        }
     }
     if ((address & (kPageSize - 1)) + 8 <= kPageSize) {
-        auto* bytes = page(address);
-        for (uint32_t index = 0; index < 8; ++index) {
-            bytes[index] = static_cast<uint8_t>(value >> (56 - index * 8));
-        }
+        const uint64_t raw = NWII_BSWAP64(value);  // nxover: one store (same bytes as the byte-by-byte stores)
+        std::memcpy(page(address), &raw, sizeof raw);
         return;
     }
 
@@ -861,7 +1122,11 @@ bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
 
 bool GuestMemory::write_bytes_bulk(uint32_t address,
                                    std::span<const uint8_t> input, uint32_t pc) {
-    if (!bulk_write_allowed() ||
+    // nxslow: the paged store (no arena: a Switch NRO, which gets no memory window) copies page by page, the same
+    // bytes the byte loop writes; before this every FSReadFile byte went through the checked write8 slow path there.
+    // (the paged-store condition lives here, not in memory.h: every recompiled shard includes that header)
+    const bool paged_ok = !arena_active() && !flat_base_ && !external() && !trace_on_;
+    if (!(bulk_write_allowed() || paged_ok) ||
         uint64_t{address} + input.size() > (uint64_t{1} << 32)) {
         return false;
     }
@@ -873,6 +1138,16 @@ bool GuestMemory::write_bytes_bulk(uint32_t address,
                        MemoryAccess::write);
     } catch (const GuestFault&) {
         return false;  // the byte loop reproduces the partial write + fault
+    }
+    if (arena_ == nullptr) {
+        for (std::size_t copied = 0; copied < input.size();) {
+            const uint32_t current = address + static_cast<uint32_t>(copied);
+            const auto count = std::min<std::size_t>(
+                input.size() - copied, kPageSize - (current & (kPageSize - 1)));
+            std::memcpy(page(current), input.data() + copied, count);
+            copied += count;
+        }
+        return true;
     }
     mark_written(address, static_cast<uint32_t>(input.size()));
     std::memcpy(arena_ + kAttrBytes + address, input.data(), input.size());

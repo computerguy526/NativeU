@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""yoshi_drive.py (wp16; b1 paths are ~/fast/yoshi/{wp10,wp16}; gen.py there == yoshi_route.py --taps).
-WORLD...: BFS over world-map tap words; every candidate is a full harvest run; killed early when it loads an
+"""drive.py WORLD...: BFS over world-map tap words; every candidate is a full harvest run; killed early when it loads an
 already-harvested map. State file cov.json {map: {...}}. Results appended to results3.txt."""
 import json, os, subprocess, sys, time, re
 H = os.path.expanduser("~/fast/yoshi"); W16 = H + "/wp16"; W10 = H + "/wp10"
@@ -11,6 +10,11 @@ cov = json.load(open(COV)) if os.path.exists(COV) else {}
 def save(): json.dump(cov, open(COV, "w"), indent=1)
 def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
 def run(world, word, tag, end=11500, cap=300):
+    while True:  # b1 GUI busy (another lane's game, yrun10 gave up after 20 min): not a route failure, wait and retry
+        r = run1(world, word, tag, end, cap)
+        if r != "busy": return r
+        time.sleep(120)
+def run1(world, word, tag, end=11500, cap=300):
     seed, gate = GATE[world]
     spec = ",".join([gate] + [w + ":25" for w in word])
     subprocess.run(["python3", W16 + "/gen.py", W16 + "/pad_%s.txt" % tag, spec, str(end)])
@@ -36,6 +40,7 @@ def run(world, word, tag, end=11500, cap=300):
             p.kill(); break
     p.wait()
     out = open(W16 + "/%s.out" % tag).read()
+    if "busy 20 min" in out: return "busy"
     gain = re.findall(r"list (\d+) -> (\d+) records", out)
     if m is None:
         mm = re.findall(r"mapdata/map(\d+)\.gfa", sh("grep -o \"mapdata/map[0-9]*.gfa\" %s/latest.log | head -3" % O))
@@ -54,10 +59,10 @@ for world in map(int, sys.argv[1:]):
         word = queue.pop(0)
         tag = "w16_d%d_%s" % (world, "".join(x[0] for x in word) or "0")
         m, killed = run(world, word, tag)
-        if m is None:  # route failure (menu stall): one retry, logged as route-fail in results3
+        if m is None and word:  # route failure (menu stall): one retry, logged as route-fail in results3
             m, killed = run(world, word, tag + "r")
         tried += 1
-        if m is None: continue
+        if m is None and word: continue
         if m in seen: continue
         seen[m] = word
         if len(word) < 3:

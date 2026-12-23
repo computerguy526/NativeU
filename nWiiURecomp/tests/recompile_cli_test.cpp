@@ -20,8 +20,9 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
-    "[--only-functions <pcs.txt>] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] "
+    "[--tar <file|->] [--interpreter-only] "
+    "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"

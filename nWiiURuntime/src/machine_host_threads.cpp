@@ -1,3 +1,5 @@
+#include "runtime/thread_dump_request.h"
+#include "runtime/thread_role.h"
 #include "runtime/frame_timeline.h"
 // Host-thread execution mode for the Cafe scheduler (NWIIU_HOST_THREADS).
 //
@@ -34,6 +36,13 @@
 #include "runtime/machine.h"
 #include "runtime/env_cache.h"
 #include "runtime/hle_time_profile.h"
+#include "runtime/guest_cores.h"
+#include "runtime/frame_cost.h"
+#include "runtime/gate_cost.h"
+#include "runtime/host_notify.h"
+#include <cstdlib>
+#include <string>
+#include <string_view>
 
 #include <algorithm>
 #include <array>
@@ -60,6 +69,74 @@ bool hle_wait_parking_enabled() {
     return enabled;
 }
 
+} // namespace
+
+// multicore2 NWIIU_GATE_COST=1 (diagnostic, default off): HLE gate wait / hold time per Cafe core, printed as one
+// GATE-COST line every ~2 s (ms per frame = per swap in that window). Slot = the Cafe core of the worker (0..2),
+// 3 = any other host thread (the SDL main thread at the run boundary). "main" = the wait of the guest main thread
+// alone (inside its own slices). Clock reads only when the word is set.
+namespace gatecost {
+bool on() {
+    static const bool v = [] {
+        const char* e = std::getenv("NWIIU_GATE_COST");
+        return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+Totals& totals() {
+    static Totals t;
+    return t;
+}
+thread_local uint32_t t_slot = 3;
+thread_local bool t_main = false;
+namespace {
+thread_local uint64_t t_acquired_ns = 0;
+uint64_t now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+void note_acquired(uint64_t wait_ns, bool contended) {
+    auto& t = totals();
+    const uint32_t s = t_slot < kSlots ? t_slot : 3;
+    t.acq[s].fetch_add(1, std::memory_order_relaxed);
+    if (contended) {
+        t.contended[s].fetch_add(1, std::memory_order_relaxed);
+        t.wait_ns[s].fetch_add(wait_ns, std::memory_order_relaxed);
+        if (t_main) t.main_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+    }
+    t_acquired_ns = now_ns();
+}
+void note_released() {
+    if (t_acquired_ns == 0) return;
+    const uint32_t s = t_slot < kSlots ? t_slot : 3;
+    totals().hold_ns[s].fetch_add(now_ns() - t_acquired_ns, std::memory_order_relaxed);
+    t_acquired_ns = 0;
+}
+void note_leaf() {
+    totals().leaf[t_slot < kSlots ? t_slot : 3].fetch_add(1, std::memory_order_relaxed);
+}
+std::string take_line(uint64_t frames) {
+    auto& t = totals();
+    const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
+    std::string out;
+    char buf[160];
+    for (uint32_t s = 0; s < kSlots; ++s) {
+        const uint64_t w = t.wait_ns[s].exchange(0), h = t.hold_ns[s].exchange(0);
+        const uint64_t a = t.acq[s].exchange(0), c = t.contended[s].exchange(0);
+        const uint64_t l = t.leaf[s].exchange(0);
+        std::snprintf(buf, sizeof buf, " %s%u=wait:%.3f,hold:%.3f,acq:%.1f,cont:%.1f,leaf:%.1f", s < 3 ? "c" : "o",
+                      s < 3 ? s : 0, w / 1e6 / f, h / 1e6 / f, a / f, c / f, l / f);
+        out += buf;
+    }
+    std::snprintf(buf, sizeof buf, " main_wait=%.3f idle=%.1f", t.main_wait_ns.exchange(0) / 1e6 / f,
+                  t.idle_rounds.exchange(0) / f);
+    out += buf;
+    return out;
+}
+}  // namespace gatecost
+
+namespace {
 // Short critical sections (scheduler pick, one HLE call) handed between three
 // busy host threads: spin briefly, then either yield (default) or park on the
 // atomic while an HLE owner is active. Satisfies Lockable for
@@ -67,6 +144,25 @@ bool hle_wait_parking_enabled() {
 class SpinThenBlockMutex {
 public:
     void lock() {
+        if (gatecost::on()) {
+            lock_measured();
+            return;
+        }
+        lock_plain();
+    }
+    void lock_measured() {
+        if (!locked_.load(std::memory_order_relaxed) && !locked_.exchange(true, std::memory_order_acquire)) {
+            hle_time_profile::acquired();
+            gatecost::note_acquired(0, false);
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        lock_plain();
+        gatecost::note_acquired(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0).count()),
+                                true);
+    }
+    void lock_plain() {
         for (int spin = 0; spin < 2000; ++spin) {
             if (!locked_.load(std::memory_order_relaxed) &&
                 !locked_.exchange(true, std::memory_order_acquire)) {
@@ -81,7 +177,13 @@ public:
             if (hle_wait_parking_enabled()) {
                 locked_.wait(true, std::memory_order_relaxed);
             } else {
+#if defined(NWIIU_PLATFORM_SWITCH)
+                // nxbest3: a Horizon yield only runs threads of the same priority on this core; the owner may be
+                // a lower-priority thread here, so sleep 10 us (the "-nx" ports' bounded-spin rule).
+                std::this_thread::sleep_for(std::chrono::microseconds(10));
+#else
                 std::this_thread::yield();
+#endif
             }
         }
         hle_time_profile::acquired();
@@ -90,10 +192,12 @@ public:
         const bool acquired = !locked_.load(std::memory_order_relaxed) &&
                !locked_.exchange(true, std::memory_order_acquire);
         if (acquired) hle_time_profile::acquired();
+        if (acquired && gatecost::on()) gatecost::note_acquired(0, false);
         return acquired;
     }
     void unlock() {
         hle_time_profile::released();
+        if (gatecost::on()) gatecost::note_released();
         locked_.store(false, std::memory_order_release);
         if (hle_wait_parking_enabled()) locked_.notify_one();
     }
@@ -184,7 +288,20 @@ struct Machine::HostThreads final : HleGate {
     // Scheduler + all HLE state.
     SpinThenBlockMutex big;
     std::condition_variable_any sched_cv;
-    uint32_t idle{}; // workers waiting in sched_cv (guarded by big)
+    uint32_t idle{}; // workers waiting in sched_cv / worker_cv (guarded by big)
+    // multicore2: one wait per worker, so a wake-up reaches only the workers that can run the ready thread
+    // (host_notify.h). worker_cores = bit c set when the worker serves Cafe core c. Guarded by big.
+    std::array<std::condition_variable_any, 3> worker_cv;
+    std::array<bool, 3> worker_idle{};
+    std::array<uint8_t, 3> worker_cores{};
+    bool notify_all_word = [] {
+        const char* v = std::getenv("NWIIU_GUEST_CORES_NOTIFY");
+        return v != nullptr && std::string_view(v) == "all";
+    }();
+    void wake_all() {
+        sched_cv.notify_all();
+        for (auto& cv : worker_cv) cv.notify_all();
+    }
     std::vector<std::thread> workers;
     std::thread::id main_id;
     uint32_t busy{}; // workers inside an unlocked slice (guarded by big)
@@ -212,6 +329,12 @@ struct Machine::HostThreads final : HleGate {
 
 void Machine::HostThreadsDeleter::operator()(HostThreads* host) const {
     delete host;
+}
+
+bool Machine::host_threads_parked() const {
+    if (host_ == nullptr) return true;
+    std::lock_guard control(host_->ctl);
+    return host_->paused && host_->parked == host_->workers.size() && host_->requests.empty();
 }
 
 void Machine::sleep_host_until(int64_t deadline_ns) {
@@ -245,7 +368,12 @@ struct Machine::CoopAsync {
     uint64_t quantum{};
     ExecutionStop result;
     std::exception_ptr error;
+    std::atomic<uint64_t> guest_ns{0};  // nxspeed: time inside run() on the guest thread
 };
+
+uint64_t Machine::coop_guest_ns() const {
+    return coop_async_ ? coop_async_->guest_ns.load(std::memory_order_relaxed) : 0;
+}
 
 void Machine::CoopAsyncDeleter::operator()(CoopAsync* coop) const {
     delete coop;
@@ -263,6 +391,8 @@ ExecutionStop Machine::run_coop_async(uint64_t global_instruction_budget,
         auto* coop = coop_async_.get();
         coop->thread = std::thread([this, coop] {
             coop_guest_thread_ = true;
+            // nxspeed: the guest runs on the guest core, the caller (render ring consumer) stays where it is
+            ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::guest);
 #if defined(__APPLE__)
             // csrender: with a live-read render thread the guest thread is
             // the frame's critical path; keep it on the performance cores.
@@ -283,11 +413,16 @@ ExecutionStop Machine::run_coop_async(uint64_t global_instruction_budget,
                 lock.unlock();
                 ExecutionStop result;
                 std::exception_ptr error;
+                const auto guest_t0 = std::chrono::steady_clock::now();
                 try {
                     result = run(budget, slice);
                 } catch (...) {
                     error = std::current_exception();
                 }
+                coop->guest_ns.fetch_add(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - guest_t0).count()),
+                    std::memory_order_relaxed);
                 lock.lock();
                 coop->result = std::move(result);
                 coop->error = error;
@@ -340,7 +475,7 @@ Machine::~Machine() {
         host_->shutdown = true;
     }
     host_->park_cv.notify_all();
-    host_->sched_cv.notify_all();
+    host_->wake_all();
     for (auto& worker : host_->workers) {
         worker.join();
     }
@@ -348,12 +483,23 @@ Machine::~Machine() {
     cafe_runtime_.gx2().set_event_dispatch({});
 }
 
+thread_local uint8_t hostnotify::t_cores = hostnotify::kAll;
+
 void Machine::notify_host_threads() {
     // Only wake idle workers; requeueing the thread a worker just ran needs
     // no wake-up (that worker picks again itself).
-    if (host_->idle != 0 && !requeue_self_) {
-        host_->sched_cv.notify_all();
+    const uint8_t cores = hostnotify::t_cores;
+    hostnotify::t_cores = hostnotify::kAll;
+    if (host_->idle == 0 || requeue_self_) return;
+    if (host_->notify_all_word || cores == hostnotify::kAll) {
+        host_->wake_all();
+        return;
     }
+    // multicore2: only the idle workers that serve one of the thread's cores.
+    const uint32_t wake = hostnotify::workers_to_wake(host_->worker_cores.data(), host_->worker_idle.data(),
+                                                      host_thread_count_, cores);
+    for (uint32_t w = 0; w < host_thread_count_; ++w)
+        if ((wake >> w) & 1u) host_->worker_cv[w].notify_one();
 }
 
 bool Machine::yield_would_switch() const {
@@ -434,7 +580,29 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
             }
         }
     }
-    return best(0);
+    Thread* selected = best(0);
+    // nxbootmc: NWIIU_STARVE_GUARD_MS also with parallel cores (same rule as the cooperative select_ready): a
+    // lower-priority thread ready on this core for <ms> of guest time while higher-priority work kept the core gets
+    // one quantum, oldest first. Without it a priority-15 yield loop on Cafe core 1 starved the priority-16 main
+    // thread for good (Switch boot, Ryujinx HW-speed rig: no present after swap 54).
+    if (selected != nullptr && starve_guard_ticks_ != 0) {
+        const uint64_t now = current_time_ticks();
+        Thread* starved = nullptr;
+        for (auto& candidate : threads_) {
+            if (candidate.state != ThreadState::ready || (candidate.affinity & (1u << core)) == 0 ||
+                (candidate.pinned_core < 3 && candidate.pinned_core != core) || !available(candidate) ||
+                !core_available(candidate, core) || candidate.priority <= selected->priority ||
+                now < candidate.ready_tick || now - candidate.ready_tick < starve_guard_ticks_) {
+                continue;
+            }
+            if (starved == nullptr || candidate.ready_tick < starved->ready_tick) starved = &candidate;
+        }
+        if (starved != nullptr) {
+            ++starve_guard_grants_;
+            selected = starved;
+        }
+    }
+    return selected;
 }
 
 void Machine::host_worker(uint32_t worker) {
@@ -448,12 +616,28 @@ void Machine::host_worker(uint32_t worker) {
         }
     }
     size_t next_core = 0;
+    {
+        uint8_t mask = 0;
+        for (const uint32_t core : cores) mask |= static_cast<uint8_t>(1u << core);
+        std::lock_guard<SpinThenBlockMutex> init(host.big);
+        host.worker_cores[worker] = mask;
+    }
+    // multicore: host placement. Switch: the guest-core hook pins this worker to application core n (Cafe core n
+    // -> host core n, the MK8D layout). Mac/other: no pinning, QoS user-interactive (the P cores, like the coop
+    // guest thread with the live render thread).
+    guestcores::apply_core(cores.front());
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    const bool frame_cost = framecost::on();
     const bool trace = NWII_CACHED_GETENV("NWIIU_HOST_THREADS_TRACE") != nullptr;
     const bool profile = NWII_CACHED_GETENV("NWIIU_THREAD_SLICE_PROFILE") != nullptr;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_profile;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_elapsed;
     auto profile_time = std::chrono::steady_clock::now();
 
+    gatecost::t_slot = cores.front();
+    const bool gate_cost = gatecost::on();
     std::unique_lock lock(host.big);
     while (true) {
         bool pause = false;
@@ -484,6 +668,7 @@ void Machine::host_worker(uint32_t worker) {
             continue;
         }
 
+        service_thread_dump_request(*this);  // nxreview: under the HLE gate (runtime/thread_dump_request.h)
         wake_elapsed_sleepers();
         // Same interrupt boundary as the cooperative loop. The HLE gate
         // serialises taking alarms and pushing the associated callbacks.
@@ -524,7 +709,10 @@ void Machine::host_worker(uint32_t worker) {
                 }
             }
             ++host.idle;
-            host.sched_cv.wait_for(lock, std::chrono::milliseconds(2));
+            host.worker_idle[worker] = true;
+            if (gate_cost) gatecost::totals().idle_rounds.fetch_add(1, std::memory_order_relaxed);
+            host.worker_cv[worker].wait_for(lock, std::chrono::milliseconds(2));
+            host.worker_idle[worker] = false;
             --host.idle;
             continue;
         }
@@ -555,12 +743,21 @@ void Machine::host_worker(uint32_t worker) {
         const uint32_t entry_pc = selected->cpu.pc;
         const auto slice_start = profile ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
+        const uint32_t slice_core = current_core_;
+        const uint64_t cost_t0 = frame_cost ? framecost::now_ns() : 0;
+        gatecost::t_main = selected->address == main_thread_address();
         lock.unlock();
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
+        gatecost::t_main = false;
         const auto slice_end = profile ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
+        const uint64_t cost_ns = cost_t0 != 0 ? framecost::now_ns() - cost_t0 : 0;
         lock.lock();
+        // multicore: per-Cafe-core / per-thread slice time (FRAME-COST c0..c2, thr=) as in the cooperative loop;
+        // under the gate because the per-thread table is not atomic. With parallel cores c0+c1+c2 may exceed
+        // the frame's wall time.
+        if (cost_t0 != 0) framecost::add_slice(slice_core, selected->address, cost_ns);
         --host.busy;
         host.active[worker] = nullptr;
         if (selected->state == ThreadState::ready) notify_host_threads();
@@ -608,6 +805,20 @@ void Machine::host_worker(uint32_t worker) {
         }
         coreinit_.advance_ticks(delta);
         const uint64_t total = host.executed.fetch_add(delta) + delta;
+        if (gate_cost) {
+            // Under the gate: one GATE-COST line about every 2 s, per frame of that window.
+            static auto last = std::chrono::steady_clock::now();
+            static uint64_t last_swap = cafe_runtime_.gx2().state().swap_count;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last >= std::chrono::seconds(2)) {
+                const uint64_t swap = cafe_runtime_.gx2().state().swap_count;
+                const uint64_t frames = swap > last_swap ? swap - last_swap : 0;
+                std::fprintf(stderr, "GATE-COST swap=%llu frames=%llu%s\n", static_cast<unsigned long long>(swap),
+                             static_cast<unsigned long long>(frames), gatecost::take_line(frames).c_str());
+                last = now;
+                last_swap = swap;
+            }
+        }
 
         if (NWII_CACHED_GETENV("NWIIU_GAMEPLAY_THREAD_TRACE") != nullptr) {
             static auto last_snapshot = std::chrono::steady_clock::now();
@@ -701,7 +912,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
     });
     host.paused = true;
     control.unlock();
-    host.sched_cv.notify_all();
+    host.wake_all();
     control.lock();
     host.wait_main(control,
                    [&] { return host.parked == host.workers.size(); });

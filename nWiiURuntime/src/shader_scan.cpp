@@ -1,3 +1,5 @@
+#include "runtime/thread_role.h"
+#include "runtime/fs_replace.h"
 #include "runtime/shader_scan.h"
 #include "runtime/pipeline_list.h"
 
@@ -79,7 +81,7 @@ bool write_text_atomic(const std::filesystem::path& p, const std::string& text) 
         out << text;
         if (!out) return false;
     }
-    std::filesystem::rename(tmp, p, ec);
+    ::nwii::runtime::fsx::replace(tmp, p, ec);
     if (ec) {
         std::filesystem::remove(tmp, ec);
         return false;
@@ -110,7 +112,7 @@ void parallel_for(size_t count, unsigned threads, Fn&& fn) {
     };
     const unsigned n = std::max(1u, std::min<unsigned>(threads, 64));
     std::vector<std::thread> pool;
-    for (unsigned i = 1; i < n; ++i) pool.emplace_back(worker);
+    for (unsigned i = 1; i < n; ++i) pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); });
     worker();
     for (auto& t : pool) t.join();
 }

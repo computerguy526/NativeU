@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/executor.h"
+#include "runtime/leaf_imports.h"
 
 #include <array>
 #include <bit>
@@ -16,6 +17,8 @@ struct ImportBinding {
     uint64_t pc;
     const ImportTarget* target;
     const HleHandler* handler;
+    // nximport: leafimport::classify of the import, computed once per slot fill.
+    leafimport::Kind leaf;
 };
 
 // One cache per executor run or host thread. The import and handler maps
@@ -35,7 +38,7 @@ public:
             imports_ = imports.size();
             handlers_ = handlers.size();
             gap_end_ = 0;
-            slots_.fill({uint64_t{1} << 32, nullptr, nullptr});
+            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none});
         }
 
         // Mix module pages into the stub index. Compare the complete PC
@@ -53,7 +56,8 @@ public:
         }
         const auto handler = handlers.find(pc);
         slot = {pc, &target->second,
-                handler == handlers.end() ? nullptr : &handler->second};
+                handler == handlers.end() ? nullptr : &handler->second,
+                leafimport::classify(target->second.module, target->second.symbol)};
         return &slot;
     }
 

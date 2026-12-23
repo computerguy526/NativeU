@@ -33,6 +33,11 @@ struct NativeBlockOptions {
     // instead of g_block_chain + chain_ok; the same decisions, about half the
     // host instructions per block edge. Only meaningful with `chain`.
     bool lean_guard{false};
+    // nxguest --fast-guard / --indirect-chain (project_generator.h).
+    bool fast_guard{false};
+    bool indirect_chain{false};
+    bool lean_pc{false};  // nxguest --lean-pc (project_generator.h)
+    bool bail_miss{false};  // nxguest --bail-miss (project_generator.h)
     std::set<uint32_t> leaf_targets;
     // Only supply decoded, unrelocated blocks without hooks/imports/overrides.
     // Supplied targets still have to match the decoded CFG and chain_targets.

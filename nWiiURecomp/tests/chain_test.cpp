@@ -18,6 +18,14 @@
 // suite, so the lean guard makes the same decision as the full guard at every
 // slice boundary, with and without a runtime patch.
 //
+// nxguest: chain_fast_test compiles this file with NWIIU_CHAIN_BATCH=1
+// NWIIU_CHAIN_LEAN=1 NWIIU_CHAIN_FAST=1 against the program generated with
+// --fast-guard --indirect-chain as well (one-compare tails on
+// cpu.chain_endpoint; B7's blr tail-calls its return block through
+// indirect_target): the same parity suite plus modes with
+// NWIIU_INDIRECT_CHAIN on, so chained, indirect-chained and unchained runs
+// stop at the same slice boundaries as the interpreter.
+//
 // Regenerate the fixture: NWIIU_REGEN_FIXTURE=1 ./chain_test, then rebuild.
 //
 // cschain F3: chain_batch_test compiles this file with NWIIU_CHAIN_BATCH=1
@@ -78,6 +86,11 @@ namespace {
 constexpr bool kLean = true;
 #else
 constexpr bool kLean = false;
+#endif
+#if NWIIU_CHAIN_FAST
+constexpr bool kFast = true;
+#else
+constexpr bool kFast = false;
 #endif
 #if NWIIU_CHAIN_BATCH
 constexpr bool kBatch = true;
@@ -202,16 +215,21 @@ std::string read_file(const std::filesystem::path& path) {
 }
 
 std::string generate_shards(bool chain_blocks, bool batch = false,
-                            bool lean = false) {
+                            bool lean = false, bool fast = false) {
     const auto root = std::filesystem::temp_directory_path() /
                       ("nwiiu_chain_test_" + std::to_string(chain_blocks) +
-                       std::to_string(batch) + std::to_string(lean) + "_" +
+                       std::to_string(batch) + std::to_string(lean) +
+                       std::to_string(fast) + "_" +
                        std::to_string(::getpid()));
     std::filesystem::remove_all(root);
     nwiiu::recomp::ProjectOptions options;
     options.chain_blocks = chain_blocks;
     options.batch_accounting = batch;
     options.lean_guard = lean;
+    options.fast_guard = fast;
+    options.indirect_chain = fast;
+    options.lean_pc = fast;  // nxguest --lean-pc rides on the fast flavour
+    options.bail_miss = fast;  // and --bail-miss (fault scenario: interpreter takes the access)
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -252,6 +270,7 @@ std::string generate_fault_fixture() {
     const auto words = fault_block();
     nwiiu::recomp::NativeBlockOptions batched;
     batched.batch_accounting = true;
+    batched.lean_pc = kFast;  // fast flavour: pc stores only where observed
     return nwiiu::recomp::generate_native_block("batch_fault_plain",
                                                 kFaultText, words, {}) +
            "\n" +
@@ -261,12 +280,26 @@ std::string generate_fault_fixture() {
 }
 #endif
 
+// The emitted edge test for a successor at pc with n instructions.
+std::string edge(uint32_t pc, int n) {
+    char text[96];
+    if (kFast)
+        std::snprintf(text, sizeof text,
+                      "cpu.pc == 0x%08X && nwii::runtime::chain_fast(cpu, %d)", pc, n);
+    else
+        std::snprintf(text, sizeof text, "%s0x%08X, %d)",
+                      kLean ? "chain_ok_lean(cpu, " : "chain_ok(cpu, ", pc, n);
+    return text;
+}
+
 void test_generator_output() {
-    const std::string chained = generate_shards(true, kBatch, kLean);
-    const std::string guard = kLean ? "chain_ok_lean(cpu, " : "chain_ok(cpu, ";
+    const std::string chained = generate_shards(true, kBatch, kLean, kFast);
+    const std::string guard = kFast ? "chain_fast(cpu, "
+                              : kLean ? "chain_ok_lean(cpu, " : "chain_ok(cpu, ";
     const std::string gate =
-        kLean ? "if (nwii::runtime::g_chain_gate.enabled)"
-              : "if (nwii::runtime::g_block_chain)";
+        kFast ? "#if NWII_CAN_CHAIN\n    {\n"
+        : kLean ? "if (nwii::runtime::g_chain_gate.enabled)"
+                : "if (nwii::runtime::g_block_chain)";
     if (std::getenv("NWIIU_REGEN_FIXTURE") != nullptr) {
         std::ofstream(NWIIU_CHAIN_FIXTURE_PATH, std::ios::binary) << chained;
 #if NWIIU_CHAIN_BATCH
@@ -282,22 +315,34 @@ void test_generator_output() {
     // Tails: B0 -> F (call) and B1 (fall-through after return is dynamic, but
     // bl also falls through statically), B1 -> B0 / B2, B5 -> B9, B9 -> none
     // (EXIT is an import, not a block). B3 -> B5 is a hook target: no tail.
-    test::require(chained.find(guard + "0x02000030, 2)") != std::string::npos,
+    test::require(chained.find(edge(0x02000030, 2)) != std::string::npos,
                   "call into another shard chains");
-    test::require(chained.find(guard + "0x02000000, 2)") != std::string::npos,
+    test::require(chained.find(edge(0x02000000, 2)) != std::string::npos,
                   "loop back edge chains");
-    test::require(chained.find(guard + "0x02000040, 2)") != std::string::npos,
+    test::require(chained.find(edge(0x02000040, 2)) != std::string::npos,
                   "cross-shard branch chains");
-    test::require(chained.find(guard + "0x02000024") == std::string::npos,
+    test::require(chained.find("cpu.pc == 0x02000024 && ") == std::string::npos,
                   "a hookable block is never a chain target");
-    test::require(chained.find(guard + "0x02000100") == std::string::npos,
+    test::require(chained.find("cpu.pc == 0x02000100 && ") == std::string::npos,
                   "an import is never a chain target");
-    test::require(count_of(chained, gate) ==
-                      count_of(chained, "#include \"runtime/block_chain.h\""),
+    // nxguest: only the bclr block (B7) gets the indirect tail, only with the
+    // option, and the fast guard replaces both other guards.
+    test::require(count_of(chained, "indirect_target(cpu)") == (kFast ? 1u : 0u),
+                  "one indirect tail (B7 blr) exactly with --indirect-chain");
+    test::require(!kFast || (chained.find("g_chain_gate") == std::string::npos &&
+                             chained.find("chain_ok") == std::string::npos),
+                  "the fast guard replaces the lean and full guards");
+    test::require(kFast || chained.find("chain_fast(") == std::string::npos,
+                  "no fast guard without --fast-guard");
+    // (--bail-miss blocks include block_chain.h for native_bail without tails.)
+    test::require(kFast ? count_of(chained, gate) <=
+                              count_of(chained, "#include \"runtime/block_chain.h\"")
+                        : count_of(chained, gate) ==
+                              count_of(chained, "#include \"runtime/block_chain.h\""),
                   "every tail is behind the runtime gate");
     test::require(chained.find("&recomp_02000024);") != std::string::npos,
                   "blocks are registered with their own function");
-    test::require(kLean == (chained.find("g_chain_gate") != std::string::npos) &&
+    test::require(kFast || kLean == (chained.find("g_chain_gate") != std::string::npos) &&
                       kLean == (chained.find("chain_ok_lean(") !=
                                 std::string::npos) &&
                       (kLean ? chained.find("g_block_chain") ==
@@ -311,6 +356,8 @@ void test_generator_output() {
     // existing flavour (and equals the non-lean fixture of the other suites).
     test::require(kLean || generate_shards(true, kBatch, false) == chained,
                   "default output is unchanged when the flag is not given");
+    test::require(kFast || generate_shards(true, kBatch, kLean, false) == chained,
+                  "output without --fast-guard is unchanged");
 #if NWIIU_CHAIN_BATCH
     test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) ==
                       generate_fault_fixture(),
@@ -321,8 +368,29 @@ void test_generator_output() {
                   "batched blocks do not count per instruction");
     test::require(count_of(chained, "    cpu.instruction_count += ") == 10,
                   "one count update per block");
-    test::require(count_of(chained, "nwii::runtime::batch_fault(cpu, ") == 10,
+    // --lean-pc (fast flavour) adds a GuestFault handler (restores the pc of
+    // the faulting access) in front of the catch-all one.
+    test::require(count_of(chained, "nwii::runtime::batch_fault(cpu, ") == (kFast ? 20u : 10u),
                   "one fault handler per block");
+    test::require(count_of(chained, "if (fault.pc != 0) cpu.pc = fault.pc;") == (kFast ? 10u : 0u),
+                  "lean-pc blocks restore the pc from the fault");
+    test::require(!kFast || count_of(chained, "    cpu.pc = 0x") < count_of(generate_shards(true, kBatch, kLean, false), "    cpu.pc = 0x"),
+                  "lean-pc drops pc stores nothing observes");
+    test::require(kFast == (chained.find("return nwii::runtime::native_bail(cpu, 0x") != std::string::npos),
+                  "bail-miss tests every D-form access inline (fast flavour only)");
+    if (kFast) {
+        // X-forms: lwzx r3,r4,r5 / stwx r3,r0,r5 / lfdx f1,r4,r5, then blr.
+        nwiiu::recomp::NativeBlockOptions bail;
+        bail.batch_accounting = true;
+        bail.bail_miss = true;
+        const std::vector<uint32_t> words{0x7C64282Eu, 0x7C60292Eu, 0x7C242CAEu, 0x4E800020u};
+        const auto xform = nwiiu::recomp::generate_native_block("xform", 0x02200000, words, {}, bail);
+        test::require(xform.find("fast_span_ok<uint32_t>(cpu.gpr[4] + cpu.gpr[5], false)") != std::string::npos &&
+                          xform.find("fast_span_ok<uint32_t>(cpu.gpr[5], true)") != std::string::npos &&
+                          xform.find("fast_span_ok<uint64_t>(cpu.gpr[4] + cpu.gpr[5], false)") != std::string::npos &&
+                          xform.find("native_bail(cpu, 0x02200008, 2, cpu.gpr[4] + cpu.gpr[5], 8)") != std::string::npos,
+                      "bail-miss tests X-form accesses with (ra|0) + rb");
+    }
     test::require(chained.find("    cpu.instruction_count += 2;\n#if "
                                "NWII_CAN_CHAIN") != std::string::npos,
                   "the count is final before the chain tails test the budget");
@@ -352,7 +420,13 @@ void test_generator_output() {
         }
         return out;
     };
-    test::require(dispatchers(plain) == dispatchers(chained),
+    // --bail-miss (fast flavour) adds `&& !cpu.native_bail` to each loop.
+    std::string chained_dispatchers = dispatchers(chained);
+    for (std::string::size_type at; (at = chained_dispatchers.find(" && !cpu.native_bail")) != std::string::npos;)
+        chained_dispatchers.erase(at, 20);
+    test::require(kFast == (dispatchers(chained) != chained_dispatchers),
+                  "bail-miss dispatchers stop on cpu.native_bail");
+    test::require(dispatchers(plain) == chained_dispatchers,
                   "shard dispatchers identical with and without the option");
 }
 
@@ -361,8 +435,9 @@ struct Mode {
     bool natives;
     int native_chain;
     bool block_chain;
+    bool indirect{false};  // nxguest NWIIU_INDIRECT_CHAIN
 };
-constexpr std::array<Mode, 8> kModes{{
+constexpr std::array<Mode, 11> kModes{{
     {"interpreter", false, 0, false},
     {"plain", true, 0, false},
     {"lean", true, 1, false},
@@ -371,6 +446,9 @@ constexpr std::array<Mode, 8> kModes{{
     {"lean+chain", true, 1, true},
     {"direct+chain", true, 2, true},
     {"direct+chain(no flag)", true, 2, false},
+    {"direct+chain+indirect", true, 2, true, true},
+    {"lean+chain+indirect(no direct)", true, 1, true, true},
+    {"direct+indirect(no chain flag)", true, 2, false, true},
 }};
 
 struct Boundary {
@@ -416,6 +494,7 @@ Outcome run(const Mode& mode, Scenario scenario, uint64_t quantum,
     }();
     Executor executor(image);
     executor.set_native_chain(mode.native_chain);
+    executor.set_indirect_chain(mode.indirect);
     nwii::runtime::set_block_chain(mode.block_chain);
     if (mode.natives) {
         register_recompiled_blocks_0000(executor);
@@ -632,7 +711,60 @@ void test_dispatch_accounting() {
                   "direct entry dispatches each unchained block");
     test::require(chained.dispatches < direct.dispatches,
                   "chained tails replace dispatches");
+    // nxguest: B7's blr return re-enters B1 in the block itself.
+    const Outcome indirect = run(kModes[8], Scenario::normal, big, big);
+    test::require(kFast ? indirect.dispatches < chained.dispatches
+                        : indirect.dispatches == chained.dispatches,
+                  "indirect tails replace the return dispatches (only with "
+                  "--indirect-chain code)");
+    // NWIIU_EXIT_CAUSES: the unchained returns are counted as `ret`.
+    Executor::set_exit_causes(true);
+    const auto before = Executor::exit_causes();
+    run(kModes[6], Scenario::normal, big, big);
+    const auto mid = Executor::exit_causes();
+    run(kModes[8], Scenario::normal, big, big);
+    const auto after = Executor::exit_causes();
+    Executor::set_exit_causes(false);
+    test::require(mid.ret > before.ret, "blr re-dispatches are counted as ret");
+    test::require(kFast ? after.ret == mid.ret : after.ret > mid.ret,
+                  "with indirect tails no ret re-dispatch is left");
+    test::require(mid.end_budget + mid.end_other > before.end_budget + before.end_other,
+                  "loop exits are counted");
 }
+
+#if NWIIU_CHAIN_FAST
+// indirect_target on a hand-built table: every refusal and the hit.
+extern "C" void indirect_unit_block(CPUContext&, GuestMemory&) {}
+extern "C" void indirect_unit_thunk(CPUContext&, GuestMemory&) {}
+void test_indirect_target_unit() {
+    using nwii::runtime::ChainSlot;
+    std::vector<ChainSlot> page(0x4000);
+    page[0x10 >> 2] = {4, &indirect_unit_thunk, &indirect_unit_block};
+    page[0x20 >> 2] = {1, &indirect_unit_thunk, nullptr};  // hook patch
+    std::vector<const ChainSlot*> directory(0x10000, nullptr);
+    directory[0x0200] = page.data();
+    CPUContext cpu;
+    cpu.instruction_count = 100;
+    cpu.chain_endpoint = 104;
+    cpu.pc = 0x02000010;
+    test::require(nwii::runtime::indirect_target(cpu) == nullptr, "no table: no tail");
+    cpu.chain_pages = directory.data();
+    test::require(nwii::runtime::indirect_target(cpu) == &indirect_unit_block, "fitting block");
+    cpu.chain_endpoint = 103;
+    test::require(nwii::runtime::indirect_target(cpu) == nullptr, "block past the bound");
+    cpu.chain_endpoint = 0;
+    test::require(nwii::runtime::indirect_target(cpu) == nullptr, "bound 0 (gate off / patches)");
+    cpu.chain_endpoint = 1000;
+    cpu.pc = 0x02000020;
+    test::require(nwii::runtime::indirect_target(cpu) == nullptr, "hook slot (no block)");
+    cpu.pc = 0x02000014;
+    test::require(nwii::runtime::indirect_target(cpu) == nullptr, "empty slot (interpreter/import)");
+    cpu.pc = 0x02000012;
+    test::require(nwii::runtime::indirect_target(cpu) == nullptr, "unaligned pc");
+    cpu.pc = 0x03000010;
+    test::require(nwii::runtime::indirect_target(cpu) == nullptr, "page without natives");
+}
+#endif
 
 void test_counted_copy_generation() {
     const std::array<uint32_t, 3> words{0x8d5e0001, 0x9d430001, 0x4200fff8};
@@ -640,6 +772,7 @@ void test_counted_copy_generation() {
     opt.chain = true;
     opt.batch_accounting = kBatch;
     opt.lean_guard = kLean;
+    opt.fast_guard = kFast;
     opt.chain_targets.emplace(kText, nwiiu::recomp::ChainTarget{3, "copy_loop"});
     const auto emit = [&] {
         return nwiiu::recomp::generate_native_block("copy_loop", kText, words, {}, opt);
@@ -648,7 +781,7 @@ void test_counted_copy_generation() {
     test::require(emit().find("counted_copy") == std::string::npos, "opt-in generation");
     ::setenv("NWIIU_COPY_LOOPS", "1", 1);
     const auto code = emit();
-    const auto guard = code.find(kLean ? "chain_ok_lean(" : "chain_ok(");
+    const auto guard = code.find(kFast ? "chain_fast(" : kLean ? "chain_ok_lean(" : "chain_ok(");
     const auto copy = code.find("counted_copy(cpu, memory, 10, 30, 3)");
     test::require(guard != std::string::npos && copy != std::string::npos &&
                   guard < copy && code.find("return copy_loop(", copy) != std::string::npos,
@@ -662,7 +795,11 @@ void test_counted_copy_generation() {
 
 void test_tail_needs_executor_and_flag() {
     static ExecutionImage image = nwii::runtime::make_execution_image(make_rpx());
-    image.memory.map(kData, 0x100, {true, true, false});
+    // Two touched pages: the inline path needs the span bit (page and next
+    // page fast); --bail-miss would leave the block at the first access otherwise.
+    image.memory.map(kData, 0x2000, {true, true, false});
+    image.memory.write32(kData + 0x1000, 0, 0);  // pages become fast once touched
+    image.memory.write32(kData, 0, 0);
     Executor executor(image);
 #if defined(__clang__)
     test::require(NWII_CAN_CHAIN == 1, "clang builds compile the tails in");
@@ -673,6 +810,7 @@ void test_tail_needs_executor_and_flag() {
         cpu.gpr[8] = kData;
         cpu.native_instruction_endpoint = 100;
         cpu.native_executor = driver;
+        nwii::runtime::publish_chain_bound(cpu);  // as the executor does
         return cpu;
     };
     // Flag on, executor present: B5 chains into B9, which calls EXIT.
@@ -685,6 +823,7 @@ void test_tail_needs_executor_and_flag() {
     // Budget: room for B5 only.
     CPUContext tight = fresh(&executor);
     tight.native_instruction_endpoint = 3;
+    nwii::runtime::publish_chain_bound(tight);
     recomp_02000024(tight, image.memory);
     test::require(tight.pc == kText + 0x40 && tight.instruction_count == 2,
                   "a successor that does not fit is not entered");
@@ -723,11 +862,15 @@ void test_tail_needs_executor_and_flag() {
 } // namespace
 
 int main() {
+    // Fast flavour = the Switch rig: arena memory with the inline page table
+    // (--bail-miss tests it; legacy memory would send every access to the
+    // interpreter). Every image below is made after this.
+    if (kFast) ::setenv("NWIIU_GMEM_FAST", "1", 1);
     ::unsetenv("NWIIU_CHAIN_LEAVES");
     test_generator_output();
     ::setenv("NWIIU_CHAIN_LEAVES", "1", 1);
-    const auto with_leaf = generate_shards(true, kBatch, kLean);
-    const auto no_chain = generate_shards(false, kBatch, kLean);
+    const auto with_leaf = generate_shards(true, kBatch, kLean, kFast);
+    const auto no_chain = generate_shards(false, kBatch, kLean, kFast);
     ::unsetenv("NWIIU_CHAIN_LEAVES");
     test::require(with_leaf.find("return recomp_02000008(cpu, memory)") != std::string::npos,
                   "linked leaf resumes at caller fallthrough");
@@ -735,6 +878,9 @@ int main() {
                   "import edges cannot resume through a leaf");
     test::require(no_chain.find("return recomp_02000008(cpu, memory)") == std::string::npos,
                   "leaf option cannot enable disabled chains");
+#if NWIIU_CHAIN_FAST
+    test_indirect_target_unit();
+#endif
     test_parity();
 #if NWIIU_CHAIN_BATCH
     test_fault_every_index();
@@ -742,7 +888,7 @@ int main() {
     test_dispatch_accounting();
     test_counted_copy_generation();
     test_tail_needs_executor_and_flag();
-    std::puts(kLean ? "chain_lean_test ok"
+    std::puts(kFast ? "chain_fast_test ok" : kLean ? "chain_lean_test ok"
                   : kBatch ? "chain_batch_test ok" : "chain_test ok");
     return 0;
 }

@@ -9,6 +9,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/native_hooks.h"
+#include "runtime/state_archive.h"
 
 #include <array>
 #include <cstdint>
@@ -76,6 +77,10 @@ public:
     CPUContext& context(uint32_t thread_address);
     const CPUContext& context(uint32_t thread_address) const;
 
+    // nxspeed: nanoseconds the coop guest thread spent inside run() (NWIIU_RENDER_THREAD=1); 0 when the
+    // guest runs on the caller. With the live render thread the caller's wall time in run() is max(guest,
+    // render); this is the guest's own share (bench rows on the Switch).
+    uint64_t coop_guest_ns() const;
     ExecutionStop run(uint64_t global_instruction_budget,
                       uint64_t quantum);
 
@@ -153,6 +158,15 @@ public:
     // NWIIU_STARVE_GUARD_MS: quanta handed to a starved lower-priority thread.
     uint64_t starve_guard_grants() const { return starve_guard_grants_; }
 
+    // nustate (savestate.h): the whole guest machine (memory, threads,
+    // scheduler, every HLE object) at a run boundary. state_refusal() names
+    // what blocks a save right now (empty = safe); state_io() then writes or
+    // reads; loading ends with the host-side fix-ups (thread index, clocks).
+    std::optional<std::string> state_refusal() const;
+    void state_io(state::Archive& ar);
+    // Hash of the executable guest mappings + entry point (savestate.h layout key).
+    std::string guest_layout() const;
+
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };
 
@@ -171,6 +185,9 @@ private:
         // ready (set by enqueue).
         uint64_t ready_tick{};
         bool detached_at_exit{};
+        NWII_STATE_FIELDS(cpu, address, priority, state, affinity, wait_object,
+                          enqueue_sequence, wake_tick, sleeping, pinned_core,
+                          ready_tick, detached_at_exit)
     };
     void finish_thread(Thread& target);
     struct PendingCallback {
@@ -219,6 +236,9 @@ private:
 
     // Host-thread mode (machine_host_threads.cpp).
     struct HostThreads;
+    // multicore: true when no host worker can be inside a slice (not started, or all parked at the run
+    // boundary): the save-state safe point of the parallel scheduler.
+    bool host_threads_parked() const;
     struct HostThreadsDeleter {
         void operator()(HostThreads* host) const;
     };
@@ -245,6 +265,7 @@ private:
     CafeZlib zlib_;
     CafeMisc misc_;
     GuestClockTie* clock_tie_{};
+    bool idle_skip_jump_{};  // census: advance_idle_to called from IDLE_SKIP
     CafeRuntime cafe_runtime_;
     Executor executor_;
     NativeHookSession native_hooks_;

@@ -208,9 +208,13 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> chain_blocks;
     std::optional<bool> batch_accounting;
     std::optional<bool> lean_guard;
+    std::optional<bool> fast_guard;
+    std::optional<bool> indirect_chain;
+    std::optional<bool> lean_pc;
+    std::optional<bool> bail_miss;
     std::string tar_path;
     bool interpreter_only = false;
-    std::string_view only_functions_path, edge_path, successor_path;
+    std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -230,6 +234,22 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             lean_guard = true;
         } else if (arguments[index] == "--no-lean-guard") {
             lean_guard = false;
+        } else if (arguments[index] == "--fast-guard") {
+            fast_guard = true;
+        } else if (arguments[index] == "--no-fast-guard") {
+            fast_guard = false;
+        } else if (arguments[index] == "--indirect-chain") {
+            indirect_chain = true;
+        } else if (arguments[index] == "--no-indirect-chain") {
+            indirect_chain = false;
+        } else if (arguments[index] == "--lean-pc") {
+            lean_pc = true;
+        } else if (arguments[index] == "--no-lean-pc") {
+            lean_pc = false;
+        } else if (arguments[index] == "--bail-miss") {
+            bail_miss = true;
+        } else if (arguments[index] == "--no-bail-miss") {
+            bail_miss = false;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -246,6 +266,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                 break;
             }
             path = arguments[index];
+        } else if (arguments[index] == "--extra-roots") {
+            if (++index == arguments.size() || arguments[index].empty() || !extra_roots_path.empty()) {
+                positional.clear();
+                break;
+            }
+            extra_roots_path = arguments[index];
         } else if (arguments[index] == "--only-functions") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -260,8 +286,9 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
-                 "[--only-functions <pcs.txt>] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] "
+                 "[--tar <file|->] [--interpreter-only] "
+                 "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
@@ -282,6 +309,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             batch_accounting.value_or(config.generator_batch_accounting);
         project_options.lean_guard =
             lean_guard.value_or(config.generator_lean_guard);
+        project_options.fast_guard =
+            fast_guard.value_or(config.generator_fast_guard);
+        project_options.indirect_chain =
+            indirect_chain.value_or(config.generator_indirect_chain);
+        project_options.lean_pc = lean_pc.value_or(config.generator_lean_pc);
+        project_options.bail_miss = bail_miss.value_or(config.generator_bail_miss);
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -293,6 +326,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                          "warning: --lean-guard has no effect without "
                          "--chain-blocks\n");
         }
+        if ((project_options.fast_guard && !project_options.chain_blocks) ||
+            (project_options.indirect_chain && !project_options.fast_guard)) {
+            std::fprintf(stderr,
+                         "warning: --fast-guard needs --chain-blocks and "
+                         "--indirect-chain needs --fast-guard\n");
+        }
         const auto image = analyzer::load_rpx(positional[0], config.target);
         if (!edge_path.empty()) {
             project_options.edge_sources = read_address_list(std::filesystem::path(edge_path), "--edge-sources");
@@ -302,7 +341,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         if (!successor_path.empty())
             project_options.hot_successors = read_successors(
                 std::filesystem::path(successor_path), image.sha256);
-        const auto analysis = analyzer::analyze(image);
+        std::set<uint32_t> extra_roots;
+        if (!extra_roots_path.empty())
+            extra_roots = read_address_list(std::filesystem::path(extra_roots_path), "--extra-roots");
+        const auto analysis = analyzer::analyze(image, extra_roots);
         const auto summary =
             generate_native_project(image, analysis, positional[1], config,
                                     project_options);
@@ -326,6 +368,15 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                     ? (project_options.chain_blocks ? " lean-guard=on"
                                                     : " lean-guard=on (inactive)")
                     : "")
+             << (project_options.fast_guard && project_options.chain_blocks
+                     ? " fast-guard=on" : "")
+             << (project_options.indirect_chain && project_options.fast_guard &&
+                         project_options.chain_blocks
+                     ? " indirect-chain=on" : "")
+             << (project_options.lean_pc && project_options.batch_accounting
+                     ? " lean-pc=on" : "")
+             << (project_options.bail_miss && project_options.batch_accounting
+                     ? " bail-miss=on" : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");

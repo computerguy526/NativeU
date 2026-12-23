@@ -1,7 +1,10 @@
+#include "runtime/pad_read_stats.h"
+#include "runtime/heap_oplog.h"
 #include "runtime/gx2_command_handler.h"
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/audio_cost.h"
 #include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
 #include "runtime/cafe_boss_offline.h"
@@ -132,6 +135,32 @@ const PadScript& scripted_pad() {
     return script;
 }
 uint32_t scripted_pad_buttons(uint32_t swap) { return scripted_pad().buttons(swap); }
+}  // namespace
+
+// nxspeed2: progress markers / captures of NWIIU_PAD_SCRIPT (runtime/pad_script.h).
+void pad_script_marker(const char* kind, const char* text) {
+    if (const auto hook = pad_stats::file_event_hook().load(std::memory_order_acquire);
+        hook != nullptr && std::strcmp(kind, "file") == 0)
+        hook(text);  // nxinput: NX fake HID route segments (test only; null otherwise)
+    // NWIIU_PAD_EVENT_LOG=1: every event with the renderer's swap (route authoring; cheap, no memory tracing)
+    static const bool log_all = NWII_CACHED_GETENV("NWIIU_PAD_EVENT_LOG") != nullptr;
+    if (log_all)
+        std::fprintf(stderr, "PAD-EVENT %s:%s rswap=%u\n", kind, text,
+                     oplog::swap_counter().load(std::memory_order_relaxed));
+    const PadScript& script = scripted_pad();
+    if (script.markers() == 0) return;
+    if (const uint32_t seg = script.note(kind, text); seg != 0)
+        std::fprintf(stderr, "PAD-MARKER seg=%u %s:%s\n", seg, kind, text);
+}
+int pad_script_capture_at(uint32_t swap) {
+    const PadScript& script = scripted_pad();
+    if (script.captures() == 0) return -1;
+    const int id = script.capture_at(swap);
+    if (id >= 0) std::fprintf(stderr, "PAD-CAPTURE id=%d swap=%u\n", id, swap);
+    return id;
+}
+
+namespace {
 
 constexpr std::array<uint32_t, 2> kAxFinalMixData{0x0101D000, 0x0101E000};
 constexpr std::array<uint16_t, 2> kAxChannels{6, 4};
@@ -277,7 +306,7 @@ bool CafeRuntime::next_vpad_touch() {
 // script as the GamePad (VPADRead): buttons ORed, script sticks override the
 // host sticks while held, an analog LS:x:y line wins for the left stick.
 kpad_pro::Input CafeRuntime::kpad_pro_input() {
-    const bool script_only = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
+    const bool script_only = pad_script_only_value(NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY"));
     VpadInput host;
     if (!script_only) host = host_pad_sample();
     const uint32_t swap = gx2_.state().swap_count;
@@ -1185,7 +1214,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             constexpr uint32_t kVpadStatusSize = 0xAC;
             const uint32_t channel = cpu.gpr[3];
             const bool script_only =
-                NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
+                pad_script_only_value(NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY"));
             VpadInput host;
             if (channel == 0 && !script_only && cpu.gpr[5] != 0) {
                 host = host_pad_sample();  // lock-free: main sample + fast pad thread
@@ -1214,7 +1243,39 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         const bool pro_only = kpad_pro_mode() == kpad_pro::Mode::pro &&
                                               padscore_.state().kpad_pro_samples != 0;
                         const uint32_t scripted = pro_only ? 0u : scripted_pad_buttons(input_swap);
-                        const uint32_t host_buttons = pro_only ? 0u : host.buttons;
+                        // nxinput: NWIIU_PAD_MIN_READS=n: every host press is held for >= n reads
+                        // (taps shorter than a frame are caught by the pad thread's edge accumulator).
+                        static const unsigned min_reads = [] {
+                            const char* v = NWII_CACHED_GETENV("NWIIU_PAD_MIN_READS");
+                            const unsigned n = v ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : 0u;
+                            if (n != 0) std::fprintf(stderr, "PAD-MIN-READS n=%u (press stretch on)\n", n);
+                            return n;
+                        }();
+                        const uint32_t downs = (min_reads != 0 && fast_pad_downs_ != nullptr && !script_only)
+                            ? fast_pad_downs_->exchange(0, std::memory_order_acquire) : 0u;
+                        // nxlatch: NWIIU_PAD_LATCH_FRAMES=n: every press edge is a queued press held for >= n
+                        // whole game frames (swap count) then released for one; replaces the read-counting stretch.
+                        static const unsigned latch_frames = [] {
+                            const char* v = NWII_CACHED_GETENV("NWIIU_PAD_LATCH_FRAMES");
+                            const unsigned n = v ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : 0u;
+                            if (n != 0) std::fprintf(stderr, "PAD-LATCH-FRAMES n=%u (frame press latch on)\n", n);
+                            return n;
+                        }();
+                        uint32_t host_buttons;
+                        if (latch_frames != 0 && !pro_only) {
+                            uint8_t counts[32];
+                            const bool have_counts = fast_pad_down_counts_ != nullptr && !script_only;
+                            if (have_counts) {
+                                for (int i = 0; i < 32; ++i)
+                                    counts[i] = fast_pad_down_counts_[i].exchange(0, std::memory_order_acquire);
+                            }
+                            host_buttons = script_only ? 0u
+                                : frame_latch_.apply(host.buttons, have_counts ? counts : nullptr, input_swap,
+                                                     latch_frames);
+                        } else {
+                            host_buttons =
+                                pro_only ? 0u : press_stretch_.apply(host.buttons, downs, min_reads);
+                        }
                         uint32_t held = host_buttons | scripted;
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
@@ -1266,6 +1327,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 memory.write32(cpu.gpr[4] + 0x0C + 4 * i, bits, cpu.pc);
                             }
                         }
+                        pad_stats::on_vpad(held, held & ~vpad_last_buttons_);  // nxinput
+                        pad_stats::set_swap(input_swap);
                         memory.write32(cpu.gpr[4] + 4,
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
@@ -1706,10 +1769,16 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     }
     register_handler(
         "coreinit", "OSIsThreadSuspended",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t thread = cpu.gpr[3];
-            cpu.gpr[3] = static_cast<int32_t>(memory.read32(
+            const bool suspended = static_cast<int32_t>(memory.read32(
                              thread + abi::kOsThreadSuspendOffset, cpu.pc)) > 0;
+            cpu.gpr[3] = suspended;
+            // nxpark NWIIU_SUSPEND_WAIT: a spin on an unchanged answer parks the caller until the target's
+            // suspend state changes (or a short timeout); the answer above is returned either way.
+            if (machine_ != nullptr && machine_->coreinit().suspend_wait_poll(cpu, thread, suspended)) {
+                return HleAction::reschedule;
+            }
             return HleAction::return_to_lr;
         });
     // errno lives at one shared address here (see __gh_set_errno).
@@ -1986,6 +2055,60 @@ bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
     return true;
 }
 
+// nxbest3 silent AX (NWIIU_AX_SILENT / NWIIU_MUTE): the position side effects of decode_audio_sample and
+// advance_audio_voice without sample reads, so offsets, loop counts and playing flags move exactly as in the mix.
+void CafeRuntime::skip_audio_header(AxVoice& voice) {
+    if (voice.sample_data != 0 && voice.format == 0 && (voice.current_offset & 0xF) < 2) voice.current_offset += 2;
+}
+
+bool CafeRuntime::advance_audio_voice_silent(AxVoice& voice) {
+    skip_audio_header(voice);
+    if (voice.current_offset == ax_relative_offset(voice.end_data, voice.end_offset, voice.sample_data, voice.format)) {
+        ++voice.loop_count;
+        if (!voice.looping) {
+            voice.playing = false;
+            return false;
+        }
+        voice.current_offset = voice.loop_offset;
+        voice.sample_data = voice.loop_data;
+        voice.pred_scale = voice.loop_pred_scale;
+        if (!voice.streaming) voice.previous = voice.loop_previous;
+        return true;
+    }
+    ++voice.current_offset;
+    if (voice.format == 0 && (voice.current_offset & 0xF) < 2) voice.current_offset += 2;
+    return true;
+}
+
+void CafeRuntime::advance_audio_frame_silent() {
+    ++audio_silent_frames_;
+    for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
+        auto& voice = ax_voices_[index];
+        if (!voice.acquired || !voice.playing) continue;
+        uint32_t steps = 0;
+        for (uint32_t sample_index = 0; sample_index < audio_renderer_samples_ && voice.playing; ++sample_index) {
+            skip_audio_header(voice);  // decode_audio_sample's side effect
+            ++steps;
+            voice.fraction += voice.ratio;
+            while (voice.fraction >= 0x10000 && voice.playing) {
+                voice.fraction -= 0x10000;
+                advance_audio_voice_silent(voice);
+            }
+        }
+        // the per-sample volume ramp in closed form (a constant delta clamps the same way)
+        voice.volume = static_cast<uint16_t>(std::clamp<int64_t>(
+            static_cast<int64_t>(voice.volume) + static_cast<int64_t>(voice.volume_delta) * steps, 0, UINT16_MAX));
+        const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
+        image_.memory.write32(address + 4, voice.playing, 0);
+        image_.memory.write32(address + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
+    }
+}
+
+bool CafeRuntime::audio_silent_from_env(const char* ax_silent, const char* mute) {
+    if (ax_silent != nullptr && ax_silent[0] != '\0') return ax_silent[0] == '1';
+    return mute != nullptr && mute[0] == '1';
+}
+
 void CafeRuntime::mix_audio_frame() {
     if (audio_capture_) audio_capture_->begin();
     // Slot (TV / DRC0 / DRC1), bus (main / Aux A/B/C), channel, sample.
@@ -2193,6 +2316,10 @@ bool CafeRuntime::audio_callback_current(AudioCallbackStage stage, uint32_t data
 void CafeRuntime::begin_audio_callback(AudioCallbackStage stage, uint32_t data) {
     if (stage == AudioCallbackStage::begin) {
         aux_processed_ = {};
+        if (audio_silent_) {
+            advance_audio_frame_silent();
+            return;
+        }
         mix_audio_frame();
     }
     if (stage == AudioCallbackStage::final) {
@@ -2227,13 +2354,20 @@ void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
 
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
     if (data == kAxFinalMixData[0]) {
+        const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
         aux_processed_ = {};
+        if (audio_silent_) {
+            advance_audio_frame_silent();
+            return;
+        }
         mix_audio_frame();
         finish_audio_device(0);
     }
 }
 
 void CafeRuntime::capture_audio_frame(uint32_t data) {
+    if (audio_silent_) return;
+    const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
     size_t device = 0;
     while (device < kAxFinalMixData.size() &&
            kAxFinalMixData[device] != data) {
@@ -2341,6 +2475,11 @@ void CafeRuntime::service_audio_frame() {
     queue_audio_samples(800 * interval);
 }
 
+void CafeRuntime::service_audio_frames(uint32_t frames) {
+    if (machine_ == nullptr || frames == 0) return;
+    queue_audio_samples(frames * kAxSamples);
+}
+
 void CafeRuntime::service_audio_clock(uint64_t monotonic_ns) {
     if (machine_ == nullptr) return;
     if (audio_host_ns_ == 0) {
@@ -2367,6 +2506,7 @@ void CafeRuntime::queue_audio_samples(uint32_t samples) {
             machine_->queue_callback(callback, 0, true);
         }
         machine_->queue_audio_callback(0, {}, AudioCallbackStage::begin);
+        if (audio_silent_) continue;  // nxbest3: no aux / final-mix callbacks (their only product is sound)
         if (audio_aux_enabled_) {
         for (const auto& [key, callback] : aux_callbacks_) {
             const auto [device, id, bus] = key;
@@ -2453,6 +2593,25 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
                 flightrec::rec(ev, name_hash, cpu.gpr[3], cpu.gpr[4],
                                cpu.gpr[5]);
                 return handler(cpu, memory);
+            };
+        }
+    }
+    // nxpark (runtime/yield_park.h event mode, runtime/suspend_wait.h): calls that release something a parked
+    // poller may be waiting for report a park event after they ran. Thread calls name the thread (r3 on entry)
+    // whose suspend state may have changed. Installed only with NWIIU_YIELD_PARK_EVENT / NWIIU_SUSPEND_WAIT on.
+    if (module == "coreinit" && CafeCoreinit::park_events_wanted()) {
+        const bool thread_call = symbol == "OSSuspendThread" || symbol == "OSResumeThread" ||
+                                 symbol == "OSContinueThread" || symbol == "OSRunThread";
+        const bool release_call = symbol == "OSSignalSemaphore" || symbol == "OSSignalEvent" ||
+                                  symbol == "OSSignalEventAll" || symbol == "OSSendMessage" ||
+                                  symbol == "OSJamMessage" || symbol == "OSSignalCond" ||
+                                  symbol == "OSWakeupThread";
+        if (thread_call || release_call) {
+            handler = [this, thread_call, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+                const uint32_t thread = thread_call ? cpu.gpr[3] : 0;
+                const HleAction action = inner(cpu, memory);
+                if (machine_ != nullptr) machine_->coreinit().park_event(thread);
+                return action;
             };
         }
     }

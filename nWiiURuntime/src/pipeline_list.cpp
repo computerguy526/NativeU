@@ -1,4 +1,5 @@
 #include "runtime/pipeline_list.h"
+#include "runtime/fs_replace.h"
 
 #include <algorithm>
 #include <array>
@@ -68,7 +69,7 @@ bool write_atomic(const std::filesystem::path& file, const std::vector<uint8_t>&
         }
     }
     if (ok) {
-        std::filesystem::rename(tmp, file, ec);
+        ::nwii::runtime::fsx::replace(tmp, file, ec);
         ok = !ec;
     }
     if (!ok) std::filesystem::remove(tmp, ec);  // a full disk leaves no partial temp files behind
