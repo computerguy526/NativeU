@@ -30,7 +30,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
-                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp
+                                  src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/bpe_hook.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
@@ -817,6 +817,9 @@ add_executable(lz_test tests/lz_test.cpp)
 target_link_libraries(lz_test PRIVATE nwiiu_runtime)
 target_include_directories(lz_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME lz_test COMMAND lz_test)
+add_executable(bpe_hook_test tests/bpe_hook_test.cpp)
+target_link_libraries(bpe_hook_test PRIVATE nwiiu_runtime)
+add_test(NAME bpe_hook_test COMMAND bpe_hook_test)
 add_executable(leaf_hooks_test tests/leaf_hooks_test.cpp)
 target_link_libraries(leaf_hooks_test PRIVATE nwiiu_runtime)
 target_include_directories(leaf_hooks_test PRIVATE ../nWiiUAnalyzer/tests tests)

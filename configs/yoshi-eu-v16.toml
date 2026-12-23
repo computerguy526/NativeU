@@ -25,6 +25,9 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 "02C44910" = "ResDicFind(tail=02C449DC)"
 "02C44A0C" = "StrlenLoop(cur=r12,tmp=r0,exit=02C44A18)"
 "02C44A7C" = "StrlenLoop(cur=r12,tmp=r11,exit=02C44A88)"
+# nxboot 2026-12-23: the archive loader's byte-pair (BPE) expansion loop head (job worker, the whole boot load
+# on Switch hardware: ~50 ns per guest instruction). Installed only with NWIIU_HLE_BPE=1 (runtime/bpe_hook.h).
+"02BBBB00" = "BpeLoop(ctx=r27,count=r30,stack=r23,left=8,right=264)"
 # Cheats (yoshicheat 2026-12-22), off unless named in NWIIU_CHEATS (runtime/cheats.h). invuln: the player
 # health setter (this = player, health word at +0x5C4, clamped 0..20) stores its new value at this block;
 # raising r0 to the stored value first means damage never lowers health while hearts/healing still raise
