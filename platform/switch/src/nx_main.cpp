@@ -98,9 +98,59 @@ struct CpuClock {
 };
 CpuClock g_cpu_clock;
 nwii::nx::clockplan::BoostLoad g_boost;
+nwii::nx::clockplan::LoadBoost g_lboost;  // nxboost: NWIIU_NX_LOAD_BOOST
 bool g_boost_hold = false;  // boost mode is on: clkrst waits
+AppletHookCookie g_boost_cookie;
+bool g_boost_hooked = false;
+std::atomic<bool> g_boost_suspend{false};
+
+uint64_t boost_now_ms() { return armTicksToNs(armGetSystemTick()) / 1'000'000ull; }
+
+void load_boost_step(uint64_t draws_total) {
+    if (!g_lboost.enabled && g_lboost.on == false) return;
+    using namespace nwii::nx::clockplan;
+    if (g_boost_suspend.load() != g_lboost.suspended) {
+        if (g_boost_suspend.load()) g_lboost.suspend(); else g_lboost.resume();
+    }
+    const uint64_t now = boost_now_ms();
+    const int d = g_lboost.step(now, nwii::runtime::loadblock::episode_open_flag().load(std::memory_order_relaxed), draws_total);
+    if (d == 0) return;
+    const Result rc = appletSetCpuBoostMode(d > 0 ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
+    g_lboost.applied(d, R_SUCCEEDED(rc), now);
+    g_boost_hold = g_lboost.on;
+    nwii::nx::boot_markf("LOAD-BOOST %s swap=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu%s",
+                         d > 0 ? "on" : "off", static_cast<unsigned long long>(nx_sdl_presents()),
+                         static_cast<unsigned long long>(now), rc, static_cast<unsigned long long>(draws_total),
+                         static_cast<unsigned long long>(g_lboost.transitions), static_cast<unsigned long long>(g_lboost.caps),
+                         g_lboost.enabled ? "" : " (giving up: call keeps failing)");
+}
+void load_boost_applet_hook(AppletHookType type, void*) {
+    // Focus lost (HOME), exit asked, or operation-mode change: Normal at once; the loop resumes on focus.
+    if (type == AppletHookType_OnFocusState) {
+        const bool focused = appletGetFocusState() == AppletFocusState_InFocus;
+        g_boost_suspend.store(!focused);
+        if (!focused && g_lboost.on) { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); g_lboost.on = false; g_boost_hold = false; }
+    } else if (type == AppletHookType_OnExitRequest) {
+        g_boost_suspend.store(true);
+        if (g_lboost.on) { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); g_lboost.on = false; g_boost_hold = false; }
+    }
+}
+// Ordered shutdown + atexit: always Normal, no more boosts.
+void load_boost_stop() {
+    g_boost_suspend.store(true);
+    g_lboost.suspend();
+    if (g_lboost.on) {
+        const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        g_lboost.on = false;
+        g_boost_hold = false;
+        nwii::nx::boot_markf("LOAD-BOOST off (shutdown) rc=0x%x transitions=%llu caps=%llu", rc,
+                             static_cast<unsigned long long>(g_lboost.transitions), static_cast<unsigned long long>(g_lboost.caps));
+    }
+    if (g_boost_hooked) { appletUnhook(&g_boost_cookie); g_boost_hooked = false; }
+}
 
 void clocks_step(uint64_t draws_total) {
+    if (g_lboost.enabled || g_lboost.on) { load_boost_step(draws_total); if (!g_boost_hold) g_cpu_clock.reapply(); return; }
     const int b = g_boost.step(draws_total);
     if (b > 0) {
         const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
@@ -114,6 +164,7 @@ void clocks_step(uint64_t draws_total) {
     if (!g_boost_hold) g_cpu_clock.reapply();
 }
 void clocks_stop() {
+    load_boost_stop();
     if (g_boost.active) appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     g_boost.active = false;
     g_cpu_clock.stop();
@@ -413,7 +464,7 @@ void run_title(void*) {
         nx::watchdog_start(&machine);
         // nxfix2: runs before `machine` is destroyed (declared after it): no host thread may touch it past this point.
         struct ShutdownGuard {
-            ~ShutdownGuard() { nx::watchdog_stop(); nx::prof_stop(); }
+            ~ShutdownGuard() { load_boost_stop(); nx::watchdog_stop(); nx::prof_stop(); }
         } shutdown_guard;
         nx::boot_mark("title: entering main loop (first guest run)");
         uint64_t boot_loops = 0, boot_last_swap = 0;
@@ -442,7 +493,7 @@ void run_title(void*) {
             {   // nxslow: boost mode ends after the first real pictures; the session clock is re-applied if reset
                 static uint64_t clk_last_tick = 0;
                 const uint64_t t = armGetSystemTick();
-                if (t - clk_last_tick >= armNsToTicks(500'000'000ull)) {
+                if (t - clk_last_tick >= armNsToTicks(g_lboost.enabled ? 100'000'000ull : 500'000'000ull)) {
                     clk_last_tick = t;
                     clocks_step(nx_sdl_gpu_stats().draws);
                 }
@@ -708,6 +759,16 @@ int main(int, char**) {
             g_cpu_clock.start(hz);
         else if (const char* v = std::getenv("NWIIU_NX_CPU_MHZ"); v != nullptr && v[0] != '\0')
             nx::boot_markf("cpu: NWIIU_NX_CPU_MHZ=%s is not a stock rate (1020..1785): clock unchanged", v);
+        if (nwii::nx::clockplan::flag_on(std::getenv("NWIIU_NX_LOAD_BOOST"))) {
+            g_lboost.enabled = true;
+            g_boost.requested = false;  // the load boost covers the boot too
+            appletHook(&g_boost_cookie, load_boost_applet_hook, nullptr);
+            g_boost_hooked = true;
+            nx::boot_markf("LOAD-BOOST armed (cap %llu s, cooldown %llu s; hos>=7.0: %d)",
+                           static_cast<unsigned long long>(nwii::nx::clockplan::kBoostMaxMs / 1000),
+                           static_cast<unsigned long long>(nwii::nx::clockplan::kBoostCooldownMs / 1000),
+                           hosversionAtLeast(7, 0, 0) ? 1 : 0);
+        }
         clocks_step(0);
         std::atexit(clocks_stop);
     }

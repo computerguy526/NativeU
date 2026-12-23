@@ -10557,6 +10557,7 @@ private:
             load_block_.step(ev);
             if (load_block_.active() != load_block_logged_active_) {
                 load_block_logged_active_ = load_block_.active();
+                loadblock::episode_open_flag().store(load_block_logged_active_, std::memory_order_relaxed);
                 std::fprintf(stderr,
                              "LOAD-BLOCK %s reason=%s swap=%llu episodes=%llu expired=%llu "
                              "episode_opens=%llu opens_total=%llu inline_builds=%llu async_sent=%llu\n",
