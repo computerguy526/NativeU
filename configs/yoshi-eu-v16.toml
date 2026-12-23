@@ -251,3 +251,15 @@ NWIIU_SLICE_SLACK = "64"
 # GX2GetLastFrame makes the copy on demand). Both overridable in env.txt.
 NWIIU_AUDIO_WALL_CLOCK = "0"
 NWIIU_SCAN_GUEST_SKIP = "1"
+
+# nximport 2026-12-23 (opt-in, NWIIU_PROFILE=yoshi-nx-snd; not validated on hardware): the NintendoWare sound thread
+# (nw::snd::SoundThread, Cafe core 2, 0.4-0.5 M instr/frame at the map) gets its own host worker (GUEST_CORES=3)
+# instead of sharing the Cafe 0+2 worker with the gfl job poller 14753FA8. With NWIIU_NX_WORKER_CORE=14753FA8:2 both
+# workers sit on host core 2 (Horizon time-slices them at 0x3B); main keeps core 0, the render thread core 1. The name
+# rule pins the thread to Cafe core 2 even if a title creates it with "any core" affinity. LEAF_IMPORT: gate-free
+# leaf imports (leaf_imports.h), fewer HLE-gate round trips with three workers.
+[env_profile.yoshi-nx-snd]
+base = "yoshi-nx"
+NWIIU_GUEST_CORES = "3"
+NWIIU_THREAD_CORE = "name=nw::snd::SoundThread:2"
+NWIIU_LEAF_IMPORT = "1"

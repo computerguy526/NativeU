@@ -112,6 +112,9 @@ void note_released() {
     totals().hold_ns[s].fetch_add(now_ns() - t_acquired_ns, std::memory_order_relaxed);
     t_acquired_ns = 0;
 }
+void note_leaf() {
+    totals().leaf[t_slot < kSlots ? t_slot : 3].fetch_add(1, std::memory_order_relaxed);
+}
 std::string take_line(uint64_t frames) {
     auto& t = totals();
     const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
@@ -120,8 +123,9 @@ std::string take_line(uint64_t frames) {
     for (uint32_t s = 0; s < kSlots; ++s) {
         const uint64_t w = t.wait_ns[s].exchange(0), h = t.hold_ns[s].exchange(0);
         const uint64_t a = t.acq[s].exchange(0), c = t.contended[s].exchange(0);
-        std::snprintf(buf, sizeof buf, " %s%u=wait:%.3f,hold:%.3f,acq:%.1f,cont:%.1f", s < 3 ? "c" : "o", s < 3 ? s : 0,
-                      w / 1e6 / f, h / 1e6 / f, a / f, c / f);
+        const uint64_t l = t.leaf[s].exchange(0);
+        std::snprintf(buf, sizeof buf, " %s%u=wait:%.3f,hold:%.3f,acq:%.1f,cont:%.1f,leaf:%.1f", s < 3 ? "c" : "o",
+                      s < 3 ? s : 0, w / 1e6 / f, h / 1e6 / f, a / f, c / f, l / f);
         out += buf;
     }
     std::snprintf(buf, sizeof buf, " main_wait=%.3f idle=%.1f", t.main_wait_ns.exchange(0) / 1e6 / f,

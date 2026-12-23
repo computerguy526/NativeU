@@ -739,7 +739,10 @@ bool install_thread_roles() {
             log("nxbootmc: NWIIU_NX_WORKER_CORE=%s malformed (or = guest core %d): ignored", wc, g_cores.core[0]);
         } else {
             setenv("NWIIU_GUEST_CORES", "2", 0);
-            setenv("NWIIU_THREAD_CORE", w.thread_core.c_str(), 0);
+            // nximport: merged into an existing THREAD_CORE (profile / card rows for other threads).
+            const std::string tc = nwii::runtime::guestcores::merge_thread_core(std::getenv("NWIIU_THREAD_CORE"),
+                                                                                w.thread_core);
+            setenv("NWIIU_THREAD_CORE", tc.c_str(), 1);
             setenv("NWIIU_NX_CAFE_CORES", w.cafe_cores.c_str(), 0);
             log("nxbootmc: worker core %s -> GUEST_CORES=%s THREAD_CORE=%s NX_CAFE_CORES=%s", wc,
                 std::getenv("NWIIU_GUEST_CORES"), std::getenv("NWIIU_THREAD_CORE"), std::getenv("NWIIU_NX_CAFE_CORES"));
