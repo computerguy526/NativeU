@@ -74,17 +74,27 @@ void log_thread_table(const char* when);
 void promote_guest_after_first_swap();
 uint32_t guest_thread_handle();
 uint32_t render_thread_handle();
+// nxproxy: Switch SD-card cost model (NWIIU_NX_SD_MODEL=census|1, nx/sd_model.h, nx_sd_model.cpp). install() wraps the
+// sdmc devoptab (from ctor101, right after env.txt); report() logs the per-thread-role census (every 300 swaps, at exit).
+void sd_model_install();
+bool sd_model_on();
+void sd_model_report(const char* when);
 // nxbest3: on-console sampling profiler (NWIIU_NX_PROF=1, nx_prof.cpp): start once the threads exist; prof_swap(n)
 // per present asks for a prof.tsv window every NWIIU_NX_PROF_EVERY swaps.
 void prof_start();
 void prof_swap(uint64_t swap);
+void prof_stop();  // nxfix2: stop + join the profiler thread
 void alloc_track_dump(int top_sites);
 // nxpadref: fflush + fsync of yoshi_log, stderr, stdout and every registered file (bench.csv); the sync thread calls
 // it once a second and the applet focus hook on HOME (nx_watchdog.cpp). register_sync_file(nullptr) is a no-op.
 void log_sync();
+// nxproxy: called once the sync thread runs; from then on log() only buffers (nx/log_policy.h).
+void log_sync_thread_started();
+void log_sync_thread_stopped();  // nxboot3: ordered shutdown joined the sync thread
 void register_sync_file(std::FILE* f);
 // nxpadref: watchdog + overlay updater + sync thread (nx/watchdog.h). machine = const runtime::Machine*.
 void watchdog_start(const void* machine);
+void watchdog_stop();  // nxfix2: stop + join the watchdog/sync threads (call before the Machine is destroyed)
 void watchdog_beat(const char* stage, uint64_t executed);
 
 }  // namespace nwii::nx

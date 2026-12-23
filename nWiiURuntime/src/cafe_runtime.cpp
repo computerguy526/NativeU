@@ -4,6 +4,7 @@
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/audio_cost.h"
 #include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
 #include "runtime/cafe_boss_offline.h"
@@ -1747,10 +1748,16 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     }
     register_handler(
         "coreinit", "OSIsThreadSuspended",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t thread = cpu.gpr[3];
-            cpu.gpr[3] = static_cast<int32_t>(memory.read32(
+            const bool suspended = static_cast<int32_t>(memory.read32(
                              thread + abi::kOsThreadSuspendOffset, cpu.pc)) > 0;
+            cpu.gpr[3] = suspended;
+            // nxpark NWIIU_SUSPEND_WAIT: a spin on an unchanged answer parks the caller until the target's
+            // suspend state changes (or a short timeout); the answer above is returned either way.
+            if (machine_ != nullptr && machine_->coreinit().suspend_wait_poll(cpu, thread, suspended)) {
+                return HleAction::reschedule;
+            }
             return HleAction::return_to_lr;
         });
     // errno lives at one shared address here (see __gh_set_errno).
@@ -2326,6 +2333,7 @@ void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
 
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
     if (data == kAxFinalMixData[0]) {
+        const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
         aux_processed_ = {};
         if (audio_silent_) {
             advance_audio_frame_silent();
@@ -2338,6 +2346,7 @@ void CafeRuntime::prepare_audio_frame(uint32_t data) {
 
 void CafeRuntime::capture_audio_frame(uint32_t data) {
     if (audio_silent_) return;
+    const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
     size_t device = 0;
     while (device < kAxFinalMixData.size() &&
            kAxFinalMixData[device] != data) {
@@ -2563,6 +2572,25 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
                 flightrec::rec(ev, name_hash, cpu.gpr[3], cpu.gpr[4],
                                cpu.gpr[5]);
                 return handler(cpu, memory);
+            };
+        }
+    }
+    // nxpark (runtime/yield_park.h event mode, runtime/suspend_wait.h): calls that release something a parked
+    // poller may be waiting for report a park event after they ran. Thread calls name the thread (r3 on entry)
+    // whose suspend state may have changed. Installed only with NWIIU_YIELD_PARK_EVENT / NWIIU_SUSPEND_WAIT on.
+    if (module == "coreinit" && CafeCoreinit::park_events_wanted()) {
+        const bool thread_call = symbol == "OSSuspendThread" || symbol == "OSResumeThread" ||
+                                 symbol == "OSContinueThread" || symbol == "OSRunThread";
+        const bool release_call = symbol == "OSSignalSemaphore" || symbol == "OSSignalEvent" ||
+                                  symbol == "OSSignalEventAll" || symbol == "OSSendMessage" ||
+                                  symbol == "OSJamMessage" || symbol == "OSSignalCond" ||
+                                  symbol == "OSWakeupThread";
+        if (thread_call || release_call) {
+            handler = [this, thread_call, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+                const uint32_t thread = thread_call ? cpu.gpr[3] : 0;
+                const HleAction action = inner(cpu, memory);
+                if (machine_ != nullptr) machine_->coreinit().park_event(thread);
+                return action;
             };
         }
     }

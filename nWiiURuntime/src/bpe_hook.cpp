@@ -143,11 +143,12 @@ Outcome run(const Params& p, CPUContext& cpu, GuestMemory& m, uint32_t hook, uin
             break;  // the guest code expands this byte itself
         }
         instr += kPerInput + kPerPush * pushes + kPerLiteral * (out.size() - before);
-        if (instr >= limit) {
-            ++used;
-            break;
-        }
     }
+    // The whole buffered input is decoded per call (it used to stop at the
+    // scheduler quantum, ~150 bytes per call). Guest-visible state is the same
+    // at every hand-back point; only the charged instructions are capped to
+    // the quantum so one call cannot overdraw a slice.
+    if (instr > limit) instr = limit;
     if (used == 0) return decline("depth");
     // Apply: output bytes, output pointer, stream fields, registers.
     if (!out.empty()) {

@@ -25,6 +25,9 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 "02C44910" = "ResDicFind(tail=02C449DC)"
 "02C44A0C" = "StrlenLoop(cur=r12,tmp=r0,exit=02C44A18)"
 "02C44A7C" = "StrlenLoop(cur=r12,tmp=r11,exit=02C44A88)"
+# nxleaf 2026-12-23: NW4F g3d u16 index-table copy (lhzx/sthx/addi/bdnz; ctr = count), called from 02C46E4C
+# at scene init. ResDicFind and this row install only when the guest words match the NW4F pattern.
+"02C46E38" = "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=02C46E48)"
 # nxboot 2026-12-23: the archive loader's byte-pair (BPE) expansion loop head (job worker, the whole boot load
 # on Switch hardware: ~50 ns per guest instruction). Installed only with NWIIU_HLE_BPE=1 (runtime/bpe_hook.h).
 "02BBBB04" = "BpeLoop(ctx=r27,count=r30,stack=r23,left=8,right=264)"
@@ -34,6 +37,12 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 # it. Same site as the public "infinite hearts" ELF patch (nop of this stw). expect = the stw instruction,
 # so another version installs nothing.
 "02929750" = "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C4)"
+# nxtaskwait 2026-12-23: the job worker (thread entry 02C30E84: `for (;;) { run_one_job(); OSYieldThread(); }`)
+# polls an empty queue all the time (map: ~456 lock/unlock/yield calls per frame). Its job list sits at 102FE848
+# (+8 = count) and every push/pop runs under mutex 102FE81C (02C2E924..02C2F7C4). At the return site of run_one_job
+# the worker parks while the count reads 0 and wakes on any other thread's unlock of that mutex (TaskWait,
+# runtime/task_wait.h). Installed only with NWIIU_REWRITES=taskmgr_wait; the timeout is a safety net (LATE log).
+"02C30E94" = "TaskWait(rewrite=taskmgr_wait,idle=[102FE850],key=102FE81C,timeout_us=50000,expect=4BFA83F9)"
 
 # Static shader scanner (wp7 2026-12-20): the game's GX2 shaders sit in plain GFD (*.gsh) and Nintendo Web
 # Shader archives (*.bfsha, FSHA 3.5+; the 3.4 test archives are skipped) under content/shader and

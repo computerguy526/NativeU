@@ -1,6 +1,7 @@
 // nxpadref: stall watchdog decisions (nx/watchdog.h), synthetic clock.
 #include "nx/watchdog.h"
 
+#include <atomic>
 #include <cstdio>
 
 using namespace nwii::nx::watchdog;
@@ -28,6 +29,18 @@ int main() {
     off.stall_ms = 0;
     CHECK(off.step(1, 0) == E::none && off.step(100000, 0) == E::none);
     CHECK(stall_ms_from(nullptr) == 3000 && stall_ms_from("0") == 0 && stall_ms_from("1500") == 1500);
+    {   // nxfix2: stoppable sleep returns within one slice of the stop request
+        std::atomic<bool> stop{false};
+        int64_t slept = 0, calls = 0;
+        auto sl = [&](int64_t n) { slept += n; if (++calls == 3) stop = true; };
+        CHECK(!sleep_unless_stopped(stop, 1000, 10, sl));
+        CHECK(calls == 3 && slept == 30);               // stop seen before the 4th slice
+        stop = false; slept = calls = 0;
+        CHECK(sleep_unless_stopped(stop, 25, 10, [&](int64_t n) { slept += n; ++calls; }));
+        CHECK(slept == 25 && calls == 3);                // 10 + 10 + 5
+        stop = true;
+        CHECK(!sleep_unless_stopped(stop, 25, 10, [&](int64_t) { ++calls; }) && calls == 3);
+    }
     std::printf(g_fail ? "nx_watchdog_test FAILED\n" : "nx_watchdog_test ok\n");
     return g_fail ? 1 : 0;
 }

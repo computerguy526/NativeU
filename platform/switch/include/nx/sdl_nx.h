@@ -35,6 +35,24 @@ struct NxGpuStats {
 
 NxGpuStats nx_sdl_gpu_stats();
 
+// nxmembudget: memory the shim holds outside the texture/buffer objects the renderer asked for (host pool):
+// command buffers (open + idle) with their command memory and uniform ring chunks, transfer buffers and the
+// spare memories kept for cycling. Bytes; separate struct so NxGpuStats' layout is unchanged.
+struct NxGpuMemStats {
+    uint64_t cmdbufs{0}, idle_cmdbufs{0};
+    uint64_t cmd_bytes{0}, uniform_bytes{0};            // all command buffers
+    uint64_t idle_cmd_bytes{0}, idle_uniform_bytes{0};  // idle (retired) ones only: trimmable
+    uint64_t transfers{0}, transfer_bytes{0}, spares{0}, spare_bytes{0}, idle_spare_bytes{0};
+    uint64_t image_reserved{0}, buffer_reserved{0}, host_reserved{0}, code_reserved{0};
+};
+NxGpuMemStats nx_sdl_gpu_mem_stats();
+// nxmembudget trims (any thread; take the shim lock). Release only memory no submit in flight and no open command
+// buffer can name. Return the host-pool bytes actually returned to the heap (reserved before - after).
+// spares: transfer-buffer spare memories whose submit completed. rings: idle command buffers keep one command
+// chunk and `keep_uniform_chunks` uniform chunks.
+uint64_t nx_sdl_trim_spares(uint64_t want);
+uint64_t nx_sdl_trim_rings(uint64_t want, unsigned keep_uniform_chunks);
+
 // nxslow: HID pad activity seen by the shim (SDL_UpdateGamepads): samples, button-set changes, first real input.
 struct NxPadActivity {
     uint64_t samples{0}, changes{0}, buttons{0};
@@ -48,6 +66,9 @@ NxPadActivity nx_sdl_pad_activity();
 
 // SDL_RenderPresent count and the last presented window picture (RGBA8 1280x720), for the self-capture.
 uint64_t nx_sdl_presents();
+// nxfix2: audout pump counters (the pump thread must not log: log() from it faulted in _write_r on hardware-like Ryujinx).
+// Writes one log-ready line into out and returns true when the pump is live; false = audio off.
+bool nx_sdl_audio_line(char* out, unsigned n);
 bool nx_sdl_read_back(std::vector<uint8_t>& out);
 // nxpresent counters: scan copies recorded, flushed (readback + soft draw), presented straight from the GPU, readbacks.
 void nx_sdl_present_counts(uint64_t* deferred, uint64_t* flushed, uint64_t* direct, uint64_t* readbacks);

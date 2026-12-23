@@ -8,12 +8,15 @@
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
+#include "runtime/yield_park.h"
 #include "runtime/pad_read_stats.h"
 #include "runtime/latte_shader.h"
 #include "runtime/gmem_census.h"
 #include "runtime/machine.h"
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
+#include "runtime/mem_budget.h"
+#include <thread>
 
 #include <array>
 #include "nx/bench.h"
@@ -22,6 +25,7 @@
 #include "nx/boot_log.h"
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
+#include "runtime/audio_cost.h"
 #include "runtime/thread_role.h"
 #include <malloc.h>
 #include "nx/nx_present.h"
@@ -38,6 +42,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -52,7 +57,62 @@ void register_recompiled_blocks(nwii::runtime::Executor& executor);
 // profile_target() / profile_hooks(), cut from the generated main.cpp at configure time.
 #include "nx_profile.inc"
 
+extern "C" char* fake_heap_start;  // libnx: the heap hbloader / the loader gave us (fixed for the process)
+extern "C" char* fake_heap_end;
+
 namespace {
+// nxmembudget (NWIIU_MEMBUDGET=census|1, runtime/mem_budget.h): headroom = libnx heap capacity - malloc arena
+// + free bytes inside the arena. The svcGetInfo "free" on the boot lines is NOT memory we can use: hbloader /
+// the NRO loader already moved every free byte into our heap, so it stays constant (3 MiB HW, 534 MiB Ryujinx).
+// A small thread samples every 250 ms and steps the governor (it never logs: log() from a side thread faulted
+// in _write_r, nxfix2); the guest loop's beat logs its numbers.
+struct MemGov {
+    std::atomic<bool> stop{false};
+    std::thread th;
+    std::atomic<uint64_t> cap{0}, arena{0}, inuse{0}, fordblks{0}, headroom{0}, min_headroom{~uint64_t{0}};
+    std::atomic<uint64_t> min_at_swap{0}, steps{0}, trim_steps{0}, last_freed{0};
+    static uint64_t heap_cap() {
+        return fake_heap_end > fake_heap_start ? static_cast<uint64_t>(fake_heap_end - fake_heap_start) : 0;
+    }
+    uint64_t sample() {
+        const struct mallinfo mi = mallinfo();
+        const uint64_t c = heap_cap(), a = static_cast<unsigned>(mi.arena), f = static_cast<unsigned>(mi.fordblks);
+        cap.store(c, std::memory_order_relaxed);
+        arena.store(a, std::memory_order_relaxed);
+        inuse.store(static_cast<unsigned>(mi.uordblks), std::memory_order_relaxed);
+        fordblks.store(f, std::memory_order_relaxed);
+        const uint64_t h = (c > a ? c - a : 0) + f;
+        headroom.store(h, std::memory_order_relaxed);
+        return h;
+    }
+    template <class SwapFn>
+    void start(SwapFn swaps_now) {
+        th = std::thread([this, swaps_now] {
+            auto& g = nwii::runtime::membudget::global();
+            const uint64_t t0 = armGetSystemTick();
+            while (!stop.load(std::memory_order_relaxed)) {
+                const uint64_t h = sample();
+                if (h < min_headroom.load(std::memory_order_relaxed)) {
+                    min_headroom.store(h, std::memory_order_relaxed);
+                    min_at_swap.store(swaps_now(), std::memory_order_relaxed);
+                }
+                const uint64_t ms = armTicksToNs(armGetSystemTick() - t0) / 1'000'000ull + 1;
+                const auto st = g.step(h, ms);
+                steps.fetch_add(1, std::memory_order_relaxed);
+                if (st.trimmed) {
+                    trim_steps.fetch_add(1, std::memory_order_relaxed);
+                    last_freed.store(st.freed, std::memory_order_relaxed);
+                }
+                svcSleepThread(250'000'000ll);
+            }
+        });
+    }
+    ~MemGov() {
+        stop.store(true);
+        if (th.joinable()) th.join();
+    }
+};
+
 // nxslow: CPU clock words (nx/clock_plan.h). Session-wide rate via clkrst (pcv before 8.0.0), restored at exit;
 // boot-time boost mode via appletSetCpuBoostMode. Main thread + guest-loop thread only, no locking needed beyond
 // the one-writer pattern (the loop thread owns it once the title runs).
@@ -101,9 +161,59 @@ struct CpuClock {
 };
 CpuClock g_cpu_clock;
 nwii::nx::clockplan::BoostLoad g_boost;
+nwii::nx::clockplan::LoadBoost g_lboost;  // nxboost: NWIIU_NX_LOAD_BOOST
 bool g_boost_hold = false;  // boost mode is on: clkrst waits
+AppletHookCookie g_boost_cookie;
+bool g_boost_hooked = false;
+std::atomic<bool> g_boost_suspend{false};
+
+uint64_t boost_now_ms() { return armTicksToNs(armGetSystemTick()) / 1'000'000ull; }
+
+void load_boost_step(uint64_t draws_total) {
+    if (!g_lboost.enabled && g_lboost.on == false) return;
+    using namespace nwii::nx::clockplan;
+    if (g_boost_suspend.load() != g_lboost.suspended) {
+        if (g_boost_suspend.load()) g_lboost.suspend(); else g_lboost.resume();
+    }
+    const uint64_t now = boost_now_ms();
+    const int d = g_lboost.step(now, nwii::runtime::loadblock::episode_open_flag().load(std::memory_order_relaxed), draws_total);
+    if (d == 0) return;
+    const Result rc = appletSetCpuBoostMode(d > 0 ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
+    g_lboost.applied(d, R_SUCCEEDED(rc), now);
+    g_boost_hold = g_lboost.on;
+    nwii::nx::boot_markf("LOAD-BOOST %s swap=%llu t=%llums rc=0x%x draws=%llu transitions=%llu caps=%llu%s",
+                         d > 0 ? "on" : "off", static_cast<unsigned long long>(nx_sdl_presents()),
+                         static_cast<unsigned long long>(now), rc, static_cast<unsigned long long>(draws_total),
+                         static_cast<unsigned long long>(g_lboost.transitions), static_cast<unsigned long long>(g_lboost.caps),
+                         g_lboost.enabled ? "" : " (giving up: call keeps failing)");
+}
+void load_boost_applet_hook(AppletHookType type, void*) {
+    // Focus lost (HOME), exit asked, or operation-mode change: Normal at once; the loop resumes on focus.
+    if (type == AppletHookType_OnFocusState) {
+        const bool focused = appletGetFocusState() == AppletFocusState_InFocus;
+        g_boost_suspend.store(!focused);
+        if (!focused && g_lboost.on) { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); g_lboost.on = false; g_boost_hold = false; }
+    } else if (type == AppletHookType_OnExitRequest) {
+        g_boost_suspend.store(true);
+        if (g_lboost.on) { appletSetCpuBoostMode(ApmCpuBoostMode_Normal); g_lboost.on = false; g_boost_hold = false; }
+    }
+}
+// Ordered shutdown + atexit: always Normal, no more boosts.
+void load_boost_stop() {
+    g_boost_suspend.store(true);
+    g_lboost.suspend();
+    if (g_lboost.on) {
+        const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        g_lboost.on = false;
+        g_boost_hold = false;
+        nwii::nx::boot_markf("LOAD-BOOST off (shutdown) rc=0x%x transitions=%llu caps=%llu", rc,
+                             static_cast<unsigned long long>(g_lboost.transitions), static_cast<unsigned long long>(g_lboost.caps));
+    }
+    if (g_boost_hooked) { appletUnhook(&g_boost_cookie); g_boost_hooked = false; }
+}
 
 void clocks_step(uint64_t draws_total) {
+    if (g_lboost.enabled || g_lboost.on) { load_boost_step(draws_total); if (!g_boost_hold) g_cpu_clock.reapply(); return; }
     const int b = g_boost.step(draws_total);
     if (b > 0) {
         const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
@@ -117,6 +227,7 @@ void clocks_step(uint64_t draws_total) {
     if (!g_boost_hold) g_cpu_clock.reapply();
 }
 void clocks_stop() {
+    load_boost_stop();
     if (g_boost.active) appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     g_boost.active = false;
     g_cpu_clock.stop();
@@ -368,6 +479,20 @@ void run_title(void*) {
         nx::log("nxm1: rpx loaded; making execution image");
         nx::boot_mark("title: rpx loaded; making execution image");
         auto image = runtime::make_execution_image(rpx);
+        if (runtime::membudget::env_mode() != runtime::membudget::Mode::off) {
+            // nxmembudget: the parsed RPX (decompressed sections, relocations, symbols) is not used after the
+            // execution image is made; govern mode drops it (census only reports what it holds).
+            uint64_t held = 0;
+            for (const auto& sec : rpx.sections) held += sec.data.capacity();
+            held += rpx.relocations.capacity() * sizeof(rpx.relocations[0]) + rpx.symbols.capacity() * sizeof(rpx.symbols[0]);
+            const unsigned before = static_cast<unsigned>(mallinfo().uordblks);
+            if (runtime::membudget::env_mode() == runtime::membudget::Mode::govern) rpx = {};
+            const unsigned after = static_cast<unsigned>(mallinfo().uordblks);
+            nx::log("nxmb: parsed rpx holds ~%.1f MiB (sections+relocs+symbols); %s (heap in use %.1f -> %.1f MiB)",
+                    double(held) / 1048576.0,
+                    runtime::membudget::env_mode() == runtime::membudget::Mode::govern ? "released" : "kept (census)",
+                    double(before) / 1048576.0, double(after) / 1048576.0);
+        }
         nx::boot_mark("title: execution image made; creating Machine (guest memory mmap/window)");
         runtime::Machine machine(image, options.title_root, options.save_root, options.shared_font, profile_hooks());
         nx::boot_mark("title: Machine ready; registering recompiled blocks", true);
@@ -441,6 +566,78 @@ void run_title(void*) {
             nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
         }
         nx::watchdog_start(&machine);
+        // nxfix2: runs before `machine` is destroyed (declared after it): no host thread may touch it past this point.
+        struct ShutdownGuard {
+            runtime::Machine& machine;
+            ~ShutdownGuard() {
+                load_boost_stop();
+                nx::watchdog_stop();
+                nx::prof_stop();
+                machine.coreinit().park_release_all();  // nxpark: no guest thread stays parked past shutdown
+            }
+        } shutdown_guard{machine};
+        // nxmembudget: sources (census) + trimmers (govern), sampler thread; stopped before `machine` dies
+        namespace mb = runtime::membudget;
+        const mb::Mode mb_mode = mb::env_mode();
+        MemGov memgov;
+        if (mb_mode != mb::Mode::off) {
+            auto& g = mb::global();
+            g.set_mode(mb_mode);
+            g.set_thresholds(mb::thresholds_from(std::getenv("NWIIU_MEMBUDGET_LEVELS")));
+            const runtime::GuestMemory* gm = &image.memory;
+            // paged store: resident 4 KiB pages + the page table (8 MiB) and permission bytes (1 MiB)
+            g.add_source("guest", [gm] { return gm->resident_bytes() + (uint64_t{9} << 20); });
+            g.add_source("tex", [] { return mb::textures().bytes(); });
+            g.add_source("dk_img", [] { return nx_sdl_gpu_mem_stats().image_reserved; });
+            g.add_source("dk_buf", [] { return nx_sdl_gpu_mem_stats().buffer_reserved; });
+            g.add_source("dk_code", [] { return nx_sdl_gpu_mem_stats().code_reserved; });
+            g.add_source("host_rings", [] { const auto m = nx_sdl_gpu_mem_stats(); return m.cmd_bytes + m.uniform_bytes; });
+            g.add_source("host_xfer", [] { const auto m = nx_sdl_gpu_mem_stats(); return m.transfer_bytes + m.spare_bytes; });
+            g.add_source("host_other", [] {
+                const auto m = nx_sdl_gpu_mem_stats();
+                const uint64_t known = m.cmd_bytes + m.uniform_bytes + m.transfer_bytes + m.spare_bytes;
+                return m.host_reserved > known ? m.host_reserved - known : 0;
+            });
+            // trim order: cold staging -> re-loadable textures -> idle upload/command rings
+            g.add_trimmer("spares", mb::Level::low, [](uint64_t want, mb::Level) { return nx_sdl_trim_spares(want); });
+            g.add_trimmer("tex", mb::Level::low, [](uint64_t want, mb::Level level) {
+                const uint64_t have = mb::textures().bytes();
+                if (have == 0) return uint64_t{0};
+                mb::textures().post(want, level);  // the render thread evicts at its next swap
+                return std::min(want, have);
+            });
+            g.add_trimmer("rings", mb::Level::mid, [](uint64_t want, mb::Level level) {
+                return nx_sdl_trim_rings(want, level == mb::Level::high ? 0u : 1u);
+            });
+            memgov.sample();
+            nx::log("nxmb: mode=%s heap cap=%llu MiB arena=%llu MiB headroom=%llu MiB levels=%llu/%llu/%llu MiB hyst=%llu",
+                    mb_mode == mb::Mode::govern ? "govern" : "census",
+                    static_cast<unsigned long long>(memgov.cap.load() >> 20), static_cast<unsigned long long>(memgov.arena.load() >> 20),
+                    static_cast<unsigned long long>(memgov.headroom.load() >> 20),
+                    static_cast<unsigned long long>(g.thresholds().low >> 20), static_cast<unsigned long long>(g.thresholds().mid >> 20),
+                    static_cast<unsigned long long>(g.thresholds().high >> 20),
+                    static_cast<unsigned long long>(g.thresholds().hysteresis >> 20));
+            memgov.start([&swaps] { return swaps(); });
+        }
+        auto memgov_line = [&](const char* why) {
+            auto& g = mb::global();
+            const uint64_t inuse = memgov.inuse.load();
+            const uint64_t mh = memgov.min_headroom.load();
+            const std::string census = g.census_line();
+            const auto sum_at = census.rfind("sum=");
+            const double sum_mib = sum_at == std::string::npos ? 0.0 : std::atof(census.c_str() + sum_at + 4);
+            nx::log("nxmb: %s swap=%llu level=%s headroom=%llu min=%llu@%llu cap=%llu arena=%llu inuse=%llu free_in_arena=%llu | %s "
+                    "other=%.1f | %s tex_released=%.1f",
+                    why, static_cast<unsigned long long>(swaps()), mb::level_name(g.level()),
+                    static_cast<unsigned long long>(memgov.headroom.load() >> 20),
+                    static_cast<unsigned long long>(mh == ~uint64_t{0} ? 0 : mh >> 20),
+                    static_cast<unsigned long long>(memgov.min_at_swap.load()),
+                    static_cast<unsigned long long>(memgov.cap.load() >> 20), static_cast<unsigned long long>(memgov.arena.load() >> 20),
+                    static_cast<unsigned long long>(inuse >> 20), static_cast<unsigned long long>(memgov.fordblks.load() >> 20),
+                    census.c_str(), double(inuse) / 1048576.0 - sum_mib, g.trim_line().c_str(),
+                    double(mb::textures().released()) / 1048576.0);
+        };
+        // (memgov is declared after `machine`: its destructor joins the sampler before the guest memory goes)
         nx::boot_mark("title: entering main loop (first guest run)");
         uint64_t boot_loops = 0, boot_last_swap = 0;
         while (appletMainLoop()) {
@@ -458,6 +655,15 @@ void run_title(void*) {
                 capture.step();
                 nx::watchdog_beat("loop-tail", 0);
             }
+            if (mb_mode != mb::Mode::off) {  // nxmembudget: a level change is logged at once (not only on the beat)
+                static mb::Level logged = mb::Level::ok;
+                if (const mb::Level now = mb::global().level(); now != logged) {
+                    logged = now;
+                    memgov_line("level");
+                    nx::boot_markf("nxmb: level %s headroom=%llu MiB", mb::level_name(now),
+                                   static_cast<unsigned long long>(memgov.headroom.load() >> 20));
+                }
+            }
             if (const uint64_t sw = swaps(); sw != boot_last_swap) {
                 // every crossed breadcrumb point, even when several swaps pass in one loop iteration
                 for (uint64_t s = boot_last_swap + 1; s <= sw && s <= boot_last_swap + 1200; ++s)
@@ -468,7 +674,7 @@ void run_title(void*) {
             {   // nxslow: boost mode ends after the first real pictures; the session clock is re-applied if reset
                 static uint64_t clk_last_tick = 0;
                 const uint64_t t = armGetSystemTick();
-                if (t - clk_last_tick >= armNsToTicks(500'000'000ull)) {
+                if (t - clk_last_tick >= armNsToTicks(g_lboost.enabled ? 100'000'000ull : 500'000'000ull)) {
                     clk_last_tick = t;
                     clocks_step(nx_sdl_gpu_stats().draws);
                 }
@@ -506,6 +712,11 @@ void run_title(void*) {
                                            static_cast<unsigned long long>(k - lk),
                                            static_cast<unsigned long long>(pa.fake_samples - lf));
                             lr = r; lh = h; lt = t; lk = k; lf = pa.fake_samples;
+                        }
+                        if (nx::sd_model_on()) {  // nxproxy: SD-card census (cumulative)
+                            char when[32];
+                            std::snprintf(when, sizeof when, "swap=%llu", static_cast<unsigned long long>(sw));
+                            nx::sd_model_report(when);
                         }
                         pad_last_swap = sw;
                         pad_last_changes = pa.changes;
@@ -564,6 +775,25 @@ void run_title(void*) {
                     std::fprintf(bench_file, "%s\n", line.c_str());
                     std::fflush(bench_file);
                     nx::log("nxperf: %s", line.c_str());
+                    {
+                        // nxpark: park policy counters per frame of this window (yield park / suspend wait), when on
+                        static runtime::YieldPark::Stats last_y{};
+                        static runtime::SuspendWait::Stats last_w{};
+                        const runtime::YieldPark::Stats y = runtime::yield_park_global_stats();
+                        const runtime::SuspendWait* sw_policy = runtime::CafeCoreinit::suspend_wait();
+                        const runtime::SuspendWait::Stats w = sw_policy != nullptr ? sw_policy->stats() : runtime::SuspendWait::Stats{};
+                        const double fr = bw.frames != 0 ? double(bw.frames) : 1.0;
+                        if (y.yields != 0 || w.polls != 0)
+                            nx::log("nxpark: %s swap=%llu yields_f=%.1f parks_f=%.1f mutex_wakes_f=%.1f event_wakes_f=%.1f "
+                                    "susp_polls_f=%.1f susp_parks_f=%.1f change_wakes_f=%.1f timeouts_f=%.1f",
+                                    bench_tag, static_cast<unsigned long long>(sw), double(y.yields - last_y.yields) / fr,
+                                    double(y.parks - last_y.parks) / fr, double(y.early_wakes - last_y.early_wakes) / fr,
+                                    double(y.event_wakes - last_y.event_wakes) / fr, double(w.polls - last_w.polls) / fr,
+                                    double(w.parks - last_w.parks) / fr, double(w.change_wakes - last_w.change_wakes) / fr,
+                                    double(w.timeouts - last_w.timeouts) / fr);
+                        last_y = y;
+                        last_w = w;
+                    }
                     {
                         // nxspeed: host-independent present/composite counters per frame of this window
                         static nx::soft::Stats last_soft{};
@@ -654,6 +884,24 @@ void run_title(void*) {
                     last_dump_heap = static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20;
                     nx::alloc_track_dump(8);
                 }
+                if (char al[200]; nx_sdl_audio_line(al, sizeof al)) {  // nxfix2: logged here, not from the pump thread
+                    static uint64_t last_al = 0;
+                    if (++last_al % 2 == 0) nx::log("%s", al);
+                }
+                if (mb_mode != mb::Mode::off) memgov_line("beat");
+                {   // nxaudio: host AX mix-path time on the guest thread since the last beat (runtime/audio_cost.h)
+                    static runtime::audiocost::Totals last_cost{};
+                    static uint64_t last_cost_swap = 0;
+                    const runtime::audiocost::Totals now_cost = runtime::audiocost::read();
+                    const uint64_t sw = swaps();
+                    if (now_cost.calls != last_cost.calls && sw > last_cost_swap) {
+                        const auto r = runtime::audiocost::rate(last_cost, now_cost, sw - last_cost_swap);
+                        nx::log("nxaudio: mix ms/swap=%.3f calls/swap=%.1f us/call=%.1f swaps=%llu", r.ms_per_swap,
+                                r.calls_per_swap, r.us_per_call, static_cast<unsigned long long>(sw));
+                    }
+                    last_cost = now_cost;
+                    last_cost_swap = sw;
+                }
                 nx::boot_markf("beat instr=%llu swaps=%llu", static_cast<unsigned long long>(executed),
                                static_cast<unsigned long long>(swaps()));
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
@@ -678,10 +926,38 @@ void run_title(void*) {
         g_exit_code = 2;
     }
 }
+
+// nxaudio: an early process end used to leave no text (libstdc++'s terminate message goes to the buffered
+// stderr.txt and abort() never flushes it). These marks reach the boot log + svcOutputDebugString (Ryujinx log).
+std::atomic<bool> g_nxdone{false};
+void on_terminate() {
+    if (std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            nx::boot_markf("FATAL std::terminate: exception escaped a thread/noexcept: %s", x.what());
+        } catch (...) {
+            nx::boot_mark("FATAL std::terminate: non-std exception escaped", true);
+        }
+    } else {
+        nx::boot_mark("FATAL std::terminate without an exception (joinable std::thread destroyed?)", true);
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+void on_early_exit() {
+    if (!g_nxdone.load()) nx::boot_mark("FATAL exit() called before NXDONE", true);
+}
+extern "C" void on_sigabrt(int) {
+    if (!g_nxdone.load()) nx::boot_mark("FATAL abort() before NXDONE", true);
+}
 }  // namespace
 
 int main(int, char**) {
     nx::boot_mark("main: entered (static constructors done)");
+    std::set_terminate(on_terminate);
+    std::signal(SIGABRT, on_sigabrt);
+    std::atexit(on_early_exit);
     mkdir("sdmc:/nxport", 0777);
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
@@ -725,6 +1001,16 @@ int main(int, char**) {
             g_cpu_clock.start(hz);
         else if (const char* v = std::getenv("NWIIU_NX_CPU_MHZ"); v != nullptr && v[0] != '\0')
             nx::boot_markf("cpu: NWIIU_NX_CPU_MHZ=%s is not a stock rate (1020..1785): clock unchanged", v);
+        if (nwii::nx::clockplan::flag_on(std::getenv("NWIIU_NX_LOAD_BOOST"))) {
+            g_lboost.enabled = true;
+            g_boost.requested = false;  // the load boost covers the boot too
+            appletHook(&g_boost_cookie, load_boost_applet_hook, nullptr);
+            g_boost_hooked = true;
+            nx::boot_markf("LOAD-BOOST armed (cap %llu s, cooldown %llu s; hos>=7.0: %d)",
+                           static_cast<unsigned long long>(nwii::nx::clockplan::kBoostMaxMs / 1000),
+                           static_cast<unsigned long long>(nwii::nx::clockplan::kBoostCooldownMs / 1000),
+                           hosversionAtLeast(7, 0, 0) ? 1 : 0);
+        }
         clocks_step(0);
         std::atexit(clocks_stop);
     }
@@ -741,9 +1027,11 @@ int main(int, char**) {
     }
     nx::boot_mark("main: guest thread started");
     threadWaitForExit(&thread);
+    g_nxdone = true;  // nxaudio: a normal end from here on (no early-exit mark)
     threadClose(&thread);
     clocks_stop();  // nxslow: the stock clock back before the process ends
     gpu_boost_stop();
+    nx::sd_model_report("exit");
     nx::log("nxm1: NXDONE exit=%d", g_exit_code.load());
     nx::boot_markf("main: NXDONE exit=%d", g_exit_code.load());
     nx::log_close();

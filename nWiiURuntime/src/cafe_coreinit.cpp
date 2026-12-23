@@ -13,6 +13,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/cafe_swkbd.h"
 #include "runtime/machine.h"
+#include "runtime/patch_bypass.h"
 #include "runtime/cafe_thread_join.h"
 
 #include <algorithm>
@@ -182,10 +183,21 @@ namespace {
 YieldPark* yield_park() {
     static YieldPark* park = []() -> YieldPark* {
         const char* us = std::getenv("NWIIU_YIELD_PARK");
-        if (us == nullptr || std::atoi(us) <= 0) return nullptr;
+        // nxpark NWIIU_YIELD_PARK_EVENT=1: event-driven park (yield_park.h), timeout NWIIU_YIELD_PARK_EVENT_MS
+        // (default 3 ms); turns the policy on by itself.
+        const bool event = envparse::flag(std::getenv("NWIIU_YIELD_PARK_EVENT"));
+        if (!event && (us == nullptr || std::atoi(us) <= 0)) return nullptr;
         YieldPark::Config config;
-        config.park_ticks = static_cast<uint64_t>(std::atoi(us)) *
-                            (abi::kBusClockSpeed / 4) / 1'000'000ull;
+        config.event = event;
+        if (event) {
+            double ms = 3.0;
+            if (const char* v = std::getenv("NWIIU_YIELD_PARK_EVENT_MS"); v != nullptr && std::atof(v) > 0) ms = std::atof(v);
+            config.park_ticks = static_cast<uint64_t>(ms * static_cast<double>(abi::kBusClockSpeed / 4) / 1000.0);
+            us = "event";
+        } else {
+            config.park_ticks = static_cast<uint64_t>(std::atoi(us)) *
+                                (abi::kBusClockSpeed / 4) / 1'000'000ull;
+        }
         if (const char* v = std::getenv("NWIIU_YIELD_PARK_STREAK")) config.streak = std::max(1, std::atoi(v));
         if (const char* v = std::getenv("NWIIU_YIELD_PARK_MAX_INS")) config.max_instructions = std::strtoull(v, nullptr, 10);
         std::fprintf(stderr, "YIELD-PARK on us=%s ticks=%llu streak=%u max_ins=%llu\n", us,
@@ -200,6 +212,79 @@ YieldPark* yield_park() {
 YieldPark::Stats yield_park_global_stats() {
     const YieldPark* park = yield_park();
     return park != nullptr ? park->stats() : YieldPark::Stats{};
+}
+
+// nxpark NWIIU_SUSPEND_WAIT=1 (runtime/suspend_wait.h): _MS fallback timeout (default 2), _STREAK.
+SuspendWait* CafeCoreinit::suspend_wait() {
+    static SuspendWait* wait = []() -> SuspendWait* {
+        if (!envparse::flag(std::getenv("NWIIU_SUSPEND_WAIT"))) return nullptr;
+        SuspendWait::Config config;
+        double ms = 2.0;
+        if (const char* v = std::getenv("NWIIU_SUSPEND_WAIT_MS"); v != nullptr && std::atof(v) > 0) ms = std::atof(v);
+        config.timeout_ticks = static_cast<uint64_t>(ms * static_cast<double>(abi::kBusClockSpeed / 4) / 1000.0);
+        if (const char* v = std::getenv("NWIIU_SUSPEND_WAIT_STREAK")) config.streak = std::max(1, std::atoi(v));
+        std::fprintf(stderr, "SUSPEND-WAIT on ms=%.2f ticks=%llu streak=%u\n", ms,
+                     static_cast<unsigned long long>(config.timeout_ticks), config.streak);
+        return new SuspendWait(config);
+    }();
+    return wait;
+}
+
+bool CafeCoreinit::park_events_wanted() {
+    return envparse::flag(std::getenv("NWIIU_YIELD_PARK_EVENT")) ||
+           envparse::flag(std::getenv("NWIIU_SUSPEND_WAIT"));
+}
+
+void CafeCoreinit::park_event(uint32_t thread) {
+    if (machine_ == nullptr) return;
+    if (auto* park = yield_park(); park != nullptr && park->config().event) {
+        for (const uint32_t t : park->on_event()) {
+            if (machine_->is_waiting_on(t, YieldPark::kWaitObject)) {
+                machine_->wake_thread(t);
+                park->count_event_wake();
+            }
+        }
+    }
+    if (auto* wait = suspend_wait(); thread != 0 && wait != nullptr) {
+        for (const uint32_t t : wait->on_change(thread)) {
+            if (machine_->is_waiting_on(t, SuspendWait::kWaitObject)) machine_->wake_thread(t);
+        }
+    }
+}
+
+void CafeCoreinit::park_release_all() {
+    if (machine_ == nullptr) return;
+    if (auto* park = yield_park(); park != nullptr) {
+        for (const uint32_t t : park->release_all()) {
+            if (machine_->is_waiting_on(t, YieldPark::kWaitObject)) {
+                machine_->wake_thread(t);
+                park->count_event_wake();
+            }
+        }
+    }
+    if (auto* wait = suspend_wait(); wait != nullptr) {
+        for (const uint32_t t : wait->release_all()) {
+            if (machine_->is_waiting_on(t, SuspendWait::kWaitObject)) machine_->wake_thread(t);
+        }
+    }
+}
+
+bool CafeCoreinit::suspend_wait_poll(CPUContext& cpu, uint32_t target, bool suspended) {
+    auto* wait = suspend_wait();
+    if (wait == nullptr || machine_ == nullptr) return false;
+    if (!wait->on_poll(machine_->current_thread_address(), target, cpu.lr, cpu.instruction_count,
+                                suspended)) {
+        return false;
+    }
+    cpu.pc = cpu.lr;
+    machine_->sleep_current_on(SuspendWait::kWaitObject, wait->config().timeout_ticks);
+    if ((wait->stats().parks & 0x3FFFu) == 0) {
+        const auto& st = wait->stats();
+        std::fprintf(stderr, "SUSPEND-WAIT polls=%llu parks=%llu change_wakes=%llu timeouts=%llu\n",
+                     static_cast<unsigned long long>(st.polls), static_cast<unsigned long long>(st.parks),
+                     static_cast<unsigned long long>(st.change_wakes), static_cast<unsigned long long>(st.timeouts));
+    }
+    return true;
 }
 
 CafeCoreinit::CafeCoreinit(
@@ -2917,6 +3002,80 @@ void CafeCoreinit::yield_park_wake(uint32_t mutex_address) {
     }
 }
 
+// nxtaskwait: wake workers a TaskWait row parked on this key (runtime/task_wait.h).
+void CafeCoreinit::task_wait_wake(uint32_t key, bool unlock) {
+    if (task_wait_.parked_count() == 0 || machine_ == nullptr) return;
+    for (const uint32_t thread : task_wait_.wake(key)) {
+        if (unlock) ++task_wait_.stats().unlock_wakes;
+        if (machine_->is_waiting_on(thread, taskwait::kWaitObject)) machine_->wake_thread(thread);
+    }
+}
+
+void CafeCoreinit::task_wait_release_all() {
+    if (machine_ == nullptr) return;
+    (void)task_wait_.wake_all();
+    // Every thread on the wait object, registered or not (a restored save
+    // state brings parked threads back without the host-side registry).
+    machine_->wake_waiters(taskwait::kWaitObject);
+}
+
+namespace {
+void task_wait_log(const taskwait::Registry::Stats& s, const char* why) {
+    std::fprintf(stderr,
+                 "TASK-WAIT %s parks=%llu wakes=%llu unlock_wakes=%llu signals=%llu busy=%llu rechecks=%llu releases=%llu "
+                 "timeouts=%llu late=%llu\n",
+                 why, static_cast<unsigned long long>(s.parks), static_cast<unsigned long long>(s.wakes),
+                 static_cast<unsigned long long>(s.unlock_wakes), static_cast<unsigned long long>(s.signals),
+                 static_cast<unsigned long long>(s.busy), static_cast<unsigned long long>(s.rechecks),
+                 static_cast<unsigned long long>(s.releases), static_cast<unsigned long long>(s.timeouts),
+                 static_cast<unsigned long long>(s.late));
+}
+}  // namespace
+
+HleAction CafeCoreinit::task_wait_park(CPUContext& cpu, const TaskRow& row) {
+    if (machine_ == nullptr) fault("TaskWait requires Cafe scheduler", cpu.pc, 4, cpu.pc);
+    const uint32_t current = machine_->current_thread_address();
+    auto& stats = task_wait_.stats();
+    // Still registered = nobody woke it: a timed park ran out.
+    const bool timed_out = task_wait_.parked(current);
+    task_wait_.forget(current);
+    ++stats.rechecks;
+    if (timed_out) ++stats.timeouts;
+    const auto key = taskwait::eval(row.wait.key, cpu, memory_);
+    if (!key || taskwait::check(row.wait, cpu, memory_) != taskwait::State::idle) {
+        // Work arrived (or the expressions fault): back to the hooked block,
+        // whose thunk sees the same words and runs the guest code.
+        ++stats.busy;
+        if (timed_out) {
+            // Work that no unlock / signal announced: a producer this row does
+            // not know about (the timeout caught it). Visible in the log.
+            if (++stats.late <= 8 || (stats.late & (stats.late - 1)) == 0) task_wait_log(stats, "LATE");
+        }
+        cpu.pc = row.hook;
+        return HleAction::reschedule;
+    }
+    task_wait_.park(current, *key);
+    if (row.wait.timeout_us != 0) {
+        machine_->sleep_current_on(taskwait::kWaitObject,
+                                   row.wait.timeout_us * (abi::kBusClockSpeed / 4) / 1'000'000ull);
+    } else {
+        machine_->block_current(taskwait::kWaitObject);
+    }
+    if ((stats.parks & (stats.parks - 1)) == 0 || (stats.parks & 0xFFFFu) == 0) task_wait_log(stats, "park");
+    return HleAction::reschedule;  // pc stays on the trampoline: the check re-runs after a wake
+}
+
+HleAction CafeCoreinit::task_signal(CPUContext& cpu, const TaskRow& row) {
+    if (const auto key = taskwait::eval(row.sig.key, cpu, memory_)) {
+        ++task_wait_.stats().signals;
+        task_wait_wake(*key, false);
+        task_wait_log(task_wait_.stats(), "signal");
+    }
+    request_patch_bypass(cpu, row.hook);  // now run the guest block
+    cpu.pc = row.hook;
+    return HleAction::reschedule;
+}
+
 HleAction CafeCoreinit::unlock_mutex(uint32_t address, CPUContext& cpu) {
     auto& state = mutex(address, cpu.pc);
     if (machine_ == nullptr ||
@@ -5398,6 +5557,7 @@ runtime.register_handler(
             const uint32_t address = cpu.gpr[3];
             const auto action = unlock_mutex(address, cpu);
             yield_park_wake(address);
+            task_wait_wake(address, true);
             return action;
         });
 runtime.register_handler(
@@ -5406,6 +5566,7 @@ runtime.register_handler(
         const uint32_t address = cpu.gpr[3];
         const auto action = unlock_fast_mutex(address, cpu);
         yield_park_wake(address);
+        task_wait_wake(address, true);
         return action;
     });
     runtime.register_handler(

@@ -100,7 +100,9 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     misc_.register_handlers(cafe_runtime_);
     filesystem_.set_async_post(
         [this](uint32_t queue, uint32_t message, uint32_t pc) {
-            return coreinit_.post_message(queue, message, pc);
+            const bool posted = coreinit_.post_message(queue, message, pc);
+            coreinit_.park_event(0);  // nxpark: FS async completion
+            return posted;
         });
     filesystem_.set_async_callback(
         [this](uint32_t function, uint32_t client, uint32_t block,
@@ -119,6 +121,15 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         for (const auto& [at, thunk] : native_hooks_.patches(address, name)) {
             executor_.register_patch(at, thunk);
         }
+    }
+    // nxtaskwait: TaskWait / TaskSignal rows hand idle workers and signals to
+    // a per-row HLE trampoline (Cafe waits need the scheduler and its gate).
+    for (const TaskRow& row : native_hooks_.task_rows()) {
+        if (!image_.imports.emplace(row.trampoline, ImportTarget{"nwiiu", row.signal ? "TaskSignal" : "TaskWait"}).second)
+            throw std::runtime_error("TaskWait trampoline address collision");
+        executor_.register_hle(row.trampoline, [this, row](CPUContext& cpu, GuestMemory&) {
+            return row.signal ? coreinit_.task_signal(cpu, row) : coreinit_.task_wait_park(cpu, row);
+        });
     }
 
     CPUContext main;
@@ -301,6 +312,7 @@ void Machine::finish_thread(Thread& target) {
     target.wait_object = 0;
     coreinit_.set_thread_state(target.address, abi::kThreadMoribund);
     wake_waiters(target.address + abi::kOsThreadExitValueOffset);
+    coreinit_.park_event(target.address);  // nxpark: a thread exit ends parked polls on it
 }
 
 bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_only) {
@@ -1036,6 +1048,9 @@ bool Machine::return_from_callback() {
     } else {
         cafe_runtime_.capture_audio_frame(active_callback_->argument);
     }
+    // nxpark: an FS async completion callback (queue_callback_args4) has now run; what it published (request
+    // state words, flags) may end a parked poll. Audio / alarm callbacks are not events (too frequent).
+    const bool fs_completion = active_callback_->r6_argument.has_value();
     const uint64_t instruction_count = current_->cpu.instruction_count;
     current_->cpu = std::move(*callback_saved_context_);
     current_->cpu.instruction_count = instruction_count;
@@ -1043,6 +1058,7 @@ bool Machine::return_from_callback() {
     active_callback_.reset();
     callback_thread_address_ = 0;
     enqueue(*current_);
+    if (fs_completion) coreinit_.park_event(0);
     return true;
 }
 

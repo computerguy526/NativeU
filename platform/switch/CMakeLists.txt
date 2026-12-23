@@ -61,16 +61,17 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
     ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/flightrec.cpp
-    ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
+    ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
     ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp
     ${R}/msl_convert.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
-    ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/bpe_hook.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
+    ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/bpe_hook.cpp ${R}/task_wait.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_prof.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_sd_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_shaderc.cpp)
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

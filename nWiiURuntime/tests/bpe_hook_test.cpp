@@ -152,7 +152,7 @@ void test_refills_and_budget(uint64_t limit) {
         }
         const auto o = bpe::run({}, r.cpu, r.m, kHook, limit);
         CHECK(o.ok);
-        if (limit == 1) CHECK(o.inputs == 1);
+        if (limit == 1) CHECK(o.count == 1);  // charge capped to the quantum
     }
     CHECK(r.cpu.gpr[30] == 0);
     CHECK(r.output() == plain);
@@ -202,6 +202,19 @@ void test_declines() {
     }
 }
 
+// Same output and end state whatever the quantum; one call drains the buffer.
+void test_quantum_independent() {
+    const auto plain = sample(4000, 11);
+    const Coded c = compress(plain);
+    const uint32_t n = static_cast<uint32_t>(c.data.size());
+    Rig r(c, n, n);
+    const auto o = bpe::run({}, r.cpu, r.m, kHook, 10000);
+    CHECK(o.ok && o.inputs == n);
+    CHECK(r.output() == plain);
+    CHECK(r.cpu.instruction_count == 10000);  // min(instr, limit)
+    CHECK(r.cpu.gpr[30] == 0);
+}
+
 void test_parse() {
     const auto p = bpe::parse("BpeLoop(ctx=r27,count=r30,stack=r23,left=8,right=264)");
     CHECK(p.ctx == 27 && p.count == 30 && p.stack == 23 && p.left == 8 && p.right == 264);
@@ -224,6 +237,7 @@ int main() {
     test_refills_and_budget(uint64_t{1} << 40);
     test_refills_and_budget(1);
     test_declines();
+    test_quantum_independent();
     if (g_failures != 0) {
         std::fprintf(stderr, "bpe_hook_test: %d failures\n", g_failures);
         return 1;

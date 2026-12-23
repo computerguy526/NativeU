@@ -51,6 +51,7 @@ struct SDL_AudioStream {
     nwii::nx::audio::Ring ring{8192};  // ~170 ms
     std::atomic<float> gain{1.0f};
     std::atomic<bool> running{false};
+    std::atomic<bool> pump_done{true};   // nxfix2: DestroyAudioStream waits for the pump to leave
     std::atomic<uint64_t> buffers_played{0};
     bool live{false};
 };
@@ -58,6 +59,7 @@ namespace {
 constexpr uint32_t kOutFrames = 1024;
 constexpr uint32_t kOutBuffers = 3;
 void audio_pump(SDL_AudioStream* s) {
+    struct Done { SDL_AudioStream* s; ~Done() { s->pump_done.store(true, std::memory_order_release); } } done{s};
     nwii::runtime::threadrole::apply(nwii::runtime::threadrole::Role::audio);
     constexpr size_t bytes = kOutFrames * 4;  // already 0x1000 aligned
     AudioOutBuffer bufs[kOutBuffers]{};
@@ -71,7 +73,6 @@ void audio_pump(SDL_AudioStream* s) {
         armDCacheFlush(mem, bytes);
         audoutAppendAudioOutBuffer(&bufs[i]);
     }
-    uint64_t last_log = armGetSystemTick();
     while (s->running.load(std::memory_order_relaxed)) {
         AudioOutBuffer* released = nullptr;
         u32 count = 0;
@@ -80,18 +81,31 @@ void audio_pump(SDL_AudioStream* s) {
         armDCacheFlush(released->buffer, bytes);
         audoutAppendAudioOutBuffer(released);
         s->buffers_played.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t now = armGetSystemTick();
-        if (now - last_log >= armGetSystemTickFreq() * 10) {
-            last_log = now;
-            nwii::nx::log("nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu dropped_ms=%llu queued_ms=%u",
-                          static_cast<unsigned long long>(s->buffers_played.load()),
-                          static_cast<unsigned long long>(s->ring.underruns()),
-                          static_cast<unsigned long long>(s->ring.silent_frames() / 48),
-                          static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48);
-        }
     }
 }
+SDL_AudioStream* g_audio_stream = nullptr;  // the pump's stream (static in SDL_OpenAudioDeviceStream)
+// nxaudio: the pump is a libnx Thread, not a std::thread. With std::thread(...).detach() the process hit
+// std::terminate (no active exception) ~15 ms after the pump started (Ryujinx, every NWIIU_NX_AUDIO=1 run since nxbest3;
+// the title never reached the first guest run). A libnx thread with an explicit stack, priority and core is also what
+// the devkitPro audout examples and SDL's Switch backend use.
+constexpr size_t kPumpStack = 64 * 1024;
+constexpr int kPumpPrio = 0x2B;
+Thread g_pump_thread{};
+bool g_pump_thread_open = false;
+void audio_pump_entry(void* arg) { audio_pump(static_cast<SDL_AudioStream*>(arg)); }
 }  // namespace
+
+bool nx_sdl_audio_line(char* out, unsigned n) {
+    SDL_AudioStream* s = g_audio_stream;
+    if (s == nullptr || !s->live) return false;
+    std::snprintf(out, n, "nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu concealed_ms=%llu dropped_ms=%llu queued_ms=%u",
+                  static_cast<unsigned long long>(s->buffers_played.load()),
+                  static_cast<unsigned long long>(s->ring.underruns()),
+                  static_cast<unsigned long long>(s->ring.silent_frames() / 48),
+                  static_cast<unsigned long long>(s->ring.concealed_frames() / 48),
+                  static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48);
+    return true;
+}
 
 extern "C" {
 
@@ -265,13 +279,44 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpe
     nwii::nx::log("nxbest3: audout init rc=0x%x rate=%u channels=%u format=%d", rc, audoutGetSampleRate(),
                   audoutGetChannelCount(), static_cast<int>(audoutGetPcmFormat()));
     if (R_FAILED(rc)) return &stream;
-    stream.live = true;
+    {   // nxaudio2: underrun concealment (repeat recent audio instead of silence); NWIIU_NX_AUDIO_CONCEAL=0 turns it off
+        const char* cv = std::getenv("NWIIU_NX_AUDIO_CONCEAL");
+        stream.ring.set_conceal(cv == nullptr || cv[0] != '0');
+        nwii::nx::log("nxaudio2: underrun concealment %s", stream.ring.conceal() ? "on" : "off");
+    }
     stream.running = true;
-    std::thread(audio_pump, &stream).detach();
+    stream.pump_done = false;
+    rc = threadCreate(&g_pump_thread, audio_pump_entry, &stream, nullptr, kPumpStack, kPumpPrio, -2);
+    if (R_SUCCEEDED(rc)) {
+        g_pump_thread_open = true;
+        rc = threadStart(&g_pump_thread);
+    }
+    if (R_FAILED(rc)) {
+        nwii::nx::log("nxaudio: audout pump thread failed rc=0x%x: audio stays off", rc);
+        if (g_pump_thread_open) threadClose(&g_pump_thread);
+        g_pump_thread_open = false;
+        stream.running = false;
+        stream.pump_done = true;
+        audoutStopAudioOut();
+        audoutExit();
+        return &stream;
+    }
+    g_audio_stream = &stream;
+    stream.live = true;
     return &stream;
 }
 void SDL_DestroyAudioStream(SDL_AudioStream* s) {
-    if (s != nullptr) s->running = false;  // the pump ends at its next release (the process is ending)
+    if (s == nullptr) return;
+    s->running = false;  // the pump ends at its next release (<= 100 ms); wait for it, bounded
+    for (int i = 0; i < 60 && !s->pump_done.load(std::memory_order_acquire); ++i) svcSleepThread(50'000'000ll);
+    if (g_pump_thread_open && s->pump_done.load(std::memory_order_acquire)) {
+        threadWaitForExit(&g_pump_thread);
+        threadClose(&g_pump_thread);
+        g_pump_thread_open = false;
+        audoutStopAudioOut();
+        audoutExit();
+        s->live = false;
+    }
 }
 bool SDL_ResumeAudioStreamDevice(SDL_AudioStream*) { return true; }
 bool SDL_PutAudioStreamData(SDL_AudioStream* s, const void* data, int bytes) {

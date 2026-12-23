@@ -147,6 +147,22 @@ Layout strlen_code() {
     return {c.bytes(), h, {exit}, spec};
 }
 
+
+// U16CopyLoop: H: lhzx r0,r9,r12; sthx r0,r4,r12; addi r12,r12,2; bdnz H / EXIT.
+// `wrong_step` makes a guest loop that differs (addi 4) for the verify test.
+Layout u16copy_code(bool wrong_step = false) {
+    Code c{kCode, {}};
+    const uint32_t h = c.at(), exit = h + 0x10;
+    c.put(x_form(0, 9, 12, 279));          // lhzx r0,r9,r12
+    c.put(x_form(0, 4, 12, 407));          // sthx r0,r4,r12
+    c.put(addi(12, 12, wrong_step ? 4 : 2));
+    c.put(bc(16, 0, c.at(), h));           // bdnz H
+    c.put(b(c.at(), kSink));
+    char spec[128];
+    std::snprintf(spec, sizeof spec, "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=%08X)", exit);
+    return {c.bytes(), h, {exit}, spec};
+}
+
 // ResDicFind: the trie lookup function (r3 dictionary, r4 name, r5 length)
 // and its bit-test helper, as listed in the header / research doc.
 Layout resdic_code() {
@@ -562,6 +578,127 @@ void test_resdic() {
     check_case(layout, overlap, "resdic stack overlap");
 }
 
+
+// ---- U16CopyLoop --------------------------------------------------------------
+void test_u16copy() {
+    const Layout layout = u16copy_code();
+    Rng rng{7};
+    for (int round = 0; round < 150; ++round) {
+        const uint32_t n = 1 + rng.below(round < 60 ? 8 : 300);
+        const uint32_t i0 = 2 * rng.below(round % 3 == 0 ? 16 : 1);
+        const uint32_t src = kData + 0x1000 + (rng.below(4) == 0 ? 1 : 0) + 2 * rng.below(8);
+        const uint32_t dst = kData + 0x8000 + (rng.below(4) == 0 ? 1 : 0) + 2 * rng.below(8);
+        std::vector<uint16_t> vals(n);
+        for (auto& v : vals) v = static_cast<uint16_t>(rng.next());
+        const uint32_t xer = rng.below(2) ? 0xA0000000u : 0;
+        const Setup setup = [=](GuestMemory& m, CPUContext& cpu) {
+            for (uint32_t k = 0; k < n; ++k) m.write16(src + i0 + 2 * k, vals[k], 0);
+            for (uint32_t k = 0; k < n; ++k) m.write16(dst + i0 + 2 * k, 0xBEEF, 0);
+            cpu.gpr[9] = src;
+            cpu.gpr[4] = dst;
+            cpu.gpr[12] = i0;
+            cpu.ctr = n;
+            cpu.xer = xer;
+            cpu.cr = {1, 2, 3, 4, 5, 6, 7, 8};
+        };
+        check_case(layout, setup, "u16copy round " + std::to_string(round));
+        check_partial(layout, setup, "u16copy partial " + std::to_string(round),
+                      1 + rng.below(4 * n + 8));
+    }
+    // Overlapping ranges, ctr 0, an unmapped source, an unmapped destination:
+    // the hook declines and the guest does (or faults) exactly what it does.
+    const Setup overlap = [](GuestMemory& m, CPUContext& cpu) {
+        for (uint32_t k = 0; k < 8; ++k) m.write16(kData + 0x100 + 2 * k, 0x1000 + k, 0);
+        cpu.gpr[9] = kData + 0x100;
+        cpu.gpr[4] = kData + 0x102;
+        cpu.gpr[12] = 0;
+        cpu.ctr = 6;
+    };
+    check_case(layout, overlap, "u16copy overlap (guest smears)");
+    const Setup zero = [](GuestMemory&, CPUContext& cpu) {
+        cpu.gpr[9] = kData + 0x100;
+        cpu.gpr[4] = kData + 0x200;
+        cpu.ctr = 0;
+    };
+    check_case(layout, zero, "u16copy ctr 0", 3000);
+    const Setup bad_src = [](GuestMemory&, CPUContext& cpu) {
+        cpu.gpr[9] = kData + kDataSize - 4;  // runs off the mapping after 2 elements
+        cpu.gpr[4] = kData + 0x200;
+        cpu.ctr = 5;
+    };
+    check_case(layout, bad_src, "u16copy source fault parity");
+    const Setup bad_dst = [](GuestMemory&, CPUContext& cpu) {
+        cpu.gpr[9] = kData + 0x100;
+        cpu.gpr[4] = kData + kDataSize - 4;
+        cpu.ctr = 5;
+    };
+    check_case(layout, bad_dst, "u16copy destination fault parity");
+    // The word-address wrap of the guest's modular arithmetic is declined.
+    const Setup wrap = [](GuestMemory&, CPUContext& cpu) {
+        cpu.gpr[9] = kData + 0x100;
+        cpu.gpr[4] = kData + 0x200;
+        cpu.gpr[12] = 0xFFFFFFFCu;
+        cpu.ctr = 3;
+    };
+    check_case(layout, wrap, "u16copy index wrap parity");
+    // verify catches a guest loop that differs from the hook's model.
+    const Layout differing = u16copy_code(true);
+    const Setup s = [](GuestMemory& m, CPUContext& cpu) {
+        for (uint32_t k = 0; k < 8; ++k) m.write16(kData + 0x100 + 2 * k, 0x1000 + k, 0);
+        cpu.gpr[9] = kData + 0x100;
+        cpu.gpr[4] = kData + 0x200;
+        cpu.ctr = 4;
+    };
+    leaf::reset_stats();
+    // the differing loop's own pattern word (addi 4) is not the pattern: not installed.
+    run_once(differing, s, "verify", 10000);
+    test::require(leaf::stats().calls == 0, "U16CopyLoop is not installed over different guest words");
+}
+
+// The byte-pattern gate and the scanner.
+void test_patterns() {
+    const Layout rd = resdic_code();
+    const Layout cp = u16copy_code();
+    // Scan a buffer holding both (and filler): addresses found by content alone.
+    std::vector<uint8_t> text(0x400, 0);
+    std::copy(cp.code.begin(), cp.code.begin() + 0x14, text.begin() + 0x20);
+    const auto hits = leaf::scan(text.data(), text.size(), 0x02C00000);
+    test::require(hits.size() == 1 && hits[0].address == 0x02C00020, "scan finds the copy loop by bytes");
+    test::require(hits[0].spec == "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=02C00030)",
+                  "scan emits the row: " + hits[0].spec);
+    std::vector<uint8_t> big(0x600, 0);
+    std::copy(rd.code.begin(), rd.code.begin() + 0xE0, big.begin() + 0x40);
+    std::copy(rd.code.begin() + 0x100, rd.code.begin() + 0x128, big.begin() + 0x40 + 0x100);
+    const auto h2 = leaf::scan(big.data(), big.size(), 0x02C44000);
+    test::require(h2.size() == 1 && h2[0].address == 0x02C44040 &&
+                      h2[0].spec == "ResDicFind(tail=02C4410C)",
+                  "scan finds ResDicFind by bytes (bl target checked)");
+    big[0x40 + 0x100 + 8] ^= 1;  // a different helper: no match
+    test::require(leaf::scan(big.data(), big.size(), 0x02C44000).empty(),
+                  "scan rejects a different bit-test helper");
+    // A different guest word at the ResDicFind hook: not installed.
+    Layout changed = rd;
+    changed.code[0x28 + 3] ^= 0x10;  // alters a word of the function body
+    setenv("NWIIU_HLE_LEAF", "1", 1);
+    {
+        auto image = make_image(changed);
+        const std::map<uint32_t, std::string> hooks{{changed.hook, changed.spec}};
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        test::require(!machine.executor().is_patched(changed.hook),
+                      "ResDicFind is not installed over different words");
+    }
+    {
+        auto image = make_image(rd);
+        const std::map<uint32_t, std::string> hooks{{rd.hook, rd.spec}};
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        test::require(machine.executor().is_patched(rd.hook), "ResDicFind installs over the pattern");
+    }
+    unsetenv("NWIIU_HLE_LEAF");
+    test::require_throws(
+        [] { leaf::parse("U16CopyLoop(src=r9,dst=r9,i=r12,tmp=r0,exit=02000010)"); },
+        "registers must differ", "u16copy registers must differ");
+}
+
 // ---- verify catches a differing guest loop -------------------------------------
 void test_verify_catches_difference() {
     const Layout differing = fit_code(true);  // the guest compares signed
@@ -613,6 +750,8 @@ int main() {
     test_addr();
     test_strlen();
     test_resdic();
+    test_u16copy();
+    test_patterns();
     test_verify_catches_difference();
     std::printf("leaf_hooks_test: %d cases ok\n", g_cases);
     return 0;

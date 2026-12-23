@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "nx/audio_ring.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -45,6 +46,77 @@ int main() {
     g.push(s, 1);
     g.pop_fill(q, 1, 0.0f);
     require(q[0] == 0 && q[1] == 0, "mute");
+    // ---- nxaudio2: underrun concealment ----
+    {
+        const double kPi = 3.14159265358979;
+        auto tone = [&](int16_t* o, uint32_t from, uint32_t n) {
+            for (uint32_t i = 0; i < n; ++i) {
+                o[i * 2] = static_cast<int16_t>(12000 * std::sin(2 * kPi * 440.0 * (from + i) / 48000.0));
+                o[i * 2 + 1] = static_cast<int16_t>(9000 * std::sin(2 * kPi * 660.0 * (from + i) / 48000.0));
+            }
+        };
+        Ring c(8192);
+        c.set_conceal(true);
+        std::vector<int16_t> src(2 * 4096), o(2 * 1024);
+        tone(src.data(), 0, 4096);
+        std::vector<int16_t> all;  // everything the pump would play
+        auto play = [&](uint32_t frames, uint32_t n) {  // feed n frames then pop `frames`
+            if (n) c.push(src.data(), n);
+            uint32_t real = c.pop_fill(o.data(), frames);
+            all.insert(all.end(), o.begin(), o.begin() + frames * 2);
+            return real;
+        };
+        // real audio, then a long starvation, then real again
+        for (int i = 0; i < 3; ++i) {
+            c.push(src.data() + i * 2048, 1024);
+            require(play(1024, 0) == 1024, "real buffer");
+        }
+        const size_t before = all.size() / 2;
+        const uint64_t silent0 = c.silent_frames();
+        for (int i = 0; i < 10; ++i) require(play(1024, 0) == 0, "starved");
+        require(c.underruns() == 10, "underruns counted");
+        require(c.concealed_frames() > 0 && c.concealed_frames() <= Ring::kMaxConceal + Ring::kFadeOut, "concealment bounded");
+        require(c.concealed_frames() + (c.silent_frames() - silent0) == 10 * 1024, "ring accounting: concealed + silent = missing");
+        // concealed part is not silence at first, and is silence after the bound + fade
+        bool loud = false;
+        for (uint32_t i = 0; i < 1024; ++i) loud |= std::abs(all[(before + i) * 2]) > 2000;
+        require(loud, "first concealed buffer repeats the audio");
+        const size_t quiet_at = before + Ring::kMaxConceal + Ring::kFadeOut;
+        for (size_t i = quiet_at; i < all.size() / 2; ++i) require(all[i * 2] == 0 && all[i * 2 + 1] == 0, "silent after bound");
+        require(c.queued() == 0, "ring empty, tail never ran ahead");
+        // data returns: partial buffer (600 real frames + conceal for the rest) and ring stays consistent
+        c.push(src.data(), 600);
+        require(c.pop_fill(o.data(), 1024) == 600 && c.queued() == 0, "partial real buffer");
+        all.insert(all.end(), o.begin(), o.begin() + 2048);
+        // continuity: no click anywhere (largest sample step bounded by a clean 660 Hz/12000 amplitude sine step)
+        // clean max step: 2*pi*660/48000*9000 ~ 778 (ch1), 440 Hz ch0 12000 -> ~ 691; allow 3x for the seams
+        int worst = 0;
+        size_t at = 0;
+        for (size_t i = 1; i < all.size() / 2; ++i)
+            for (int ch = 0; ch < 2; ++ch) {
+                int d = std::abs(all[i * 2 + ch] - all[(i - 1) * 2 + ch]);
+                if (d > worst) { worst = d; at = i; }
+            }
+        if (worst > 2400) std::fprintf(stderr, "worst step %d at frame %zu\n", worst, at);
+        require(worst <= 2400, "no clicks across loss start, loop seams, fade-out and recovery");
+        // off by default: silence on underrun, identical to before
+        Ring z(256);
+        z.push(src.data(), 100);
+        z.pop_fill(o.data(), 200);
+        require(!z.conceal() && z.concealed_frames() == 0 && o[199] != 0 && o[200] == 0 && z.silent_frames() == 100, "off = silence");
+        // nothing heard yet: nothing to repeat
+        Ring e(256);
+        e.set_conceal(true);
+        e.pop_fill(o.data(), 64);
+        require(e.concealed_frames() == 0 && e.silent_frames() == 64 && o[0] == 0, "no history = silence");
+        // gain applies to the concealed audio
+        Ring g2(256);
+        g2.set_conceal(true);
+        g2.push(src.data(), 1024 > 256 ? 256 : 0);
+        g2.pop_fill(o.data(), 256);
+        g2.pop_fill(o.data(), 256, 0.0f);
+        require(o[100] == 0, "mute covers concealment");
+    }
     std::puts("nx_audio_ring_test OK");
     return 0;
 }

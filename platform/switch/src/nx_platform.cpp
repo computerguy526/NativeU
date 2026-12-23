@@ -4,6 +4,7 @@
 //  * granules of 2 MiB are backed with svcMapPhysicalMemory, on first touch from the libnx exception
 //    handler (lazy) or on request (eager); the libnx heap is capped so physical memory stays free for this.
 #include "nx/nx_platform.h"
+#include "nx/log_policy.h"
 #include "nx/boot_log.h"
 #include "nx/env_defaults.h"
 #include "nx/granule_map.h"
@@ -329,8 +330,18 @@ bool g_early_env_lines_known();
 
 void log_open(const char* path) {
     std::lock_guard lock(g_log_mutex);
-    if (g_log == nullptr) g_log = std::fopen(path, "w");
+    if (g_log == nullptr) {
+        g_log = std::fopen(path, "w");
+        // nxproxy: 64 KiB buffer, so a buffered log (sync thread running, nx/log_policy.h) writes the card rarely
+        if (g_log != nullptr) std::setvbuf(g_log, nullptr, _IOFBF, 64 * 1024);
+    }
 }
+
+namespace {
+std::atomic<bool> g_log_sync_thread_on{false};
+}  // namespace
+void log_sync_thread_started() { g_log_sync_thread_on.store(true, std::memory_order_relaxed); }
+void log_sync_thread_stopped() { g_log_sync_thread_on.store(false, std::memory_order_relaxed); }
 
 static bool g_echo = false;
 static UsbLogQueue* g_usb_queue = nullptr;  // never freed: the writer thread may be blocked in usbCommsWrite at exit
@@ -380,15 +391,14 @@ void log(const char* fmt, ...) {
     std::lock_guard lock(g_log_mutex);
     if (g_log != nullptr) {
         std::fprintf(g_log, "%s\n", buffer);
-        std::fflush(g_log);
-        // nxhwdbg: fflush alone leaves the FAT size at 0 until close (a reset lost the whole log on the first hardware
-        // try); fsync = fsFileFlush commits data + size, at most once a second.
+        // nxproxy: buffered once the 1 s sync thread runs (nx/log_policy.h); before that every line is flushed and
+        // fsync'ed at most once a second (nxhwdbg: fflush alone leaves the FAT size at 0 until close).
         static uint64_t last_sync = 0;
-        const uint64_t now = armGetSystemTick();
-        if (now - last_sync >= armGetSystemTickFreq()) {
-            last_sync = now;
-            fsync(fileno(g_log));
-        }
+        static const bool force_line = logpolicy::force_line(std::getenv("NWIIU_NX_LOG_FLUSH"));
+        const auto act = logpolicy::on_line(g_log_sync_thread_on.load(std::memory_order_relaxed), force_line,
+                                            armGetSystemTick(), last_sync, armGetSystemTickFreq());
+        if (act.flush) std::fflush(g_log);
+        if (act.fsync) fsync(fileno(g_log));
     }
 }
 
@@ -441,13 +451,34 @@ void boot_mark(const char* stage, bool full) {
     char line[320];
     const unsigned seq = ++g_boot_seq;
     bootlog::format_line(line, sizeof line, seq, ms, stage, m, full || seq == 1);
-    mkdir("sdmc:/nxport", 0777);
-    if (FILE* f = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a")) {
-        if (seq == 1) std::fprintf(f, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
-        std::fprintf(f, "%s\n", line);
-        std::fflush(f);
-        fsync(fileno(f));
-        std::fclose(f);
+    static const bool force_line = logpolicy::force_line(std::getenv("NWIIU_NX_LOG_FLUSH"));
+    const auto act = logpolicy::on_boot_mark(g_log_sync_thread_on.load(std::memory_order_relaxed), force_line, stage);
+    static FILE* kept = nullptr;  // nxboot3: open for good once the sync thread commits it (register_sync_file)
+    if (act.keep_open && kept == nullptr) {
+        mkdir("sdmc:/nxport", 0777);
+        kept = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a");
+        if (kept != nullptr) {
+            std::setvbuf(kept, nullptr, _IOFBF, 8192);
+            register_sync_file(kept);
+        }
+    }
+    if (act.keep_open && kept != nullptr) {
+        if (seq == 1) std::fprintf(kept, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
+        std::fprintf(kept, "%s\n", line);
+        if (act.commit) {
+            std::fflush(kept);
+            fsync(fileno(kept));
+        }
+    } else {
+        if (kept != nullptr) std::fflush(kept);  // keep order if the rule changes mid-run
+        mkdir("sdmc:/nxport", 0777);
+        if (FILE* f = std::fopen(nwii::nx::title::log_file("boot.txt").c_str(), "a")) {
+            if (seq == 1) std::fprintf(f, "=== boot run (build " __DATE__ " " __TIME__ ")\n");
+            std::fprintf(f, "%s\n", line);
+            std::fflush(f);
+            fsync(fileno(f));
+            std::fclose(f);
+        }
     }
     svcOutputDebugString(line, std::strlen(line));
     mutexUnlock(&g_boot_mu);
@@ -493,6 +524,7 @@ __attribute__((constructor(101))) void nx_early_env() {
                        [](const char* n, const char* v) { setenv(n, v, 0); });
     // nxmem: the guest window needs the fast arena (memory.cpp mode) unless env.txt chose a mode itself.
     if (parse_guest_window(std::getenv("NWIIU_NX_GUEST_WINDOW"), nullptr).on()) setenv("NWIIU_GMEM_FAST", "1", 0);
+    sd_model_install();  // nxproxy: no-op unless NWIIU_NX_SD_MODEL is set
     boot_markf("ctor101: env.txt lines=%d NWIIU_NX_USBLOG=%s NWIIU_NX_ASYNC_SUBMIT=%s NWIIU_NX_WINDOW=%s", g_early_env_lines,
                std::getenv("NWIIU_NX_USBLOG") ? std::getenv("NWIIU_NX_USBLOG") : "-",
                std::getenv("NWIIU_NX_ASYNC_SUBMIT") ? std::getenv("NWIIU_NX_ASYNC_SUBMIT") : "-",
