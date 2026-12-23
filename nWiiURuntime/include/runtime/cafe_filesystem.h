@@ -105,6 +105,10 @@ private:
         bool namespace_writable{};
         bool system_language{};
         std::string save_quota;
+        // pmnx3 NWIIU_MOVIE_SKIP: the shortened moov (+ free padding) the guest sees from movie_tail_off to the end.
+        std::vector<uint8_t> movie_tail;
+        uint64_t movie_tail_off{};
+        bool movie_tail_tried{};
     };
 
     struct DirectoryEntry {

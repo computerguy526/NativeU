@@ -27,6 +27,57 @@
 
 namespace nwii::runtime {
 namespace {
+
+// pmnx3 NWIIU_MOVIE_SKIP: find the top-level moov through the stream (a .wua member has no host path), build the shortened
+// moov + free padding once per open file. Declines (leaves the file untouched) on anything unexpected.
+template <class F>
+void movie_prepare(F& file) {
+    if (file.movie_tail_tried) return;
+    file.movie_tail_tried = true;
+    auto& in = file.stream;
+    in.clear();
+    in.seekg(0, std::ios::end);
+    const auto end_pos = in.tellg();
+    if (end_pos <= 16) { in.clear(); return; }
+    const uint64_t size = static_cast<uint64_t>(end_pos);
+    uint64_t off = 0;
+    while (off + 8 <= size) {
+        uint8_t h[8];
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+        in.read(reinterpret_cast<char*>(h), 8);
+        if (in.gcount() != 8) break;
+        const uint64_t box = (uint64_t(h[0]) << 24) | (uint64_t(h[1]) << 16) | (uint64_t(h[2]) << 8) | h[3];
+        if (box < 8 || off + box > size) break;
+        if (h[4] == 'm' && h[5] == 'o' && h[6] == 'o' && h[7] == 'v') {
+            if (box > (64u << 20)) break;
+            std::vector<uint8_t> moov(box);
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+            in.read(reinterpret_cast<char*>(moov.data()), static_cast<std::streamsize>(box));
+            if (static_cast<uint64_t>(in.gcount()) != box) break;
+            file.movie_tail = movie_skip::build_tail(moov.data(), moov.size(), size, off, movie_skip::keep_seconds());
+            file.movie_tail_off = off;
+            std::fprintf(stderr, "MOVIE-SKIP path=%s keep=%us moov@%llu %s tail=%zu bytes\n", file.path.string().c_str(),
+                         movie_skip::keep_seconds(), static_cast<unsigned long long>(off),
+                         file.movie_tail.empty() ? "DECLINED" : "shortened", file.movie_tail.size());
+            break;
+        }
+        off += box;
+    }
+    in.clear();
+}
+
+// Overwrite the part of a just-read range [position, position + transferred) that lies in the shortened tail.
+template <class F>
+void movie_patch(F& file, GuestMemory& memory, uint64_t position, uint32_t dest, uint64_t transferred, uint32_t pc) {
+    const uint64_t lo = std::max<uint64_t>(position, file.movie_tail_off);
+    const uint64_t hi = std::min<uint64_t>(position + transferred, file.movie_tail_off + file.movie_tail.size());
+    if (lo >= hi) return;
+    fsbulk::copy_to_guest(memory, dest + static_cast<uint32_t>(lo - position),
+                          file.movie_tail.data() + (lo - file.movie_tail_off), static_cast<size_t>(hi - lo), pc,
+                          fsbulk::on());
+}
 constexpr int32_t kStatusOk = 0;
 constexpr int32_t kStatusEnd = -2;
 constexpr int32_t kStatusAlreadyOpen = -4;
@@ -1562,29 +1613,14 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
                                 (trace_count++ < 128 || movie_read);
         const uint64_t trace_position = file.position;
-        uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
+        const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
             return success(client);
         }
         if (cpu.gpr[5] == 0 || total > std::numeric_limits<uint32_t>::max()) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
-        if (movie_read && movie_skip::cut_bytes() != 0) {  // pmnx3 NWIIU_MOVIE_SKIP
-            // Size from the stream (a .wua member has no host path); the read below re-seeks.
-            file.stream.clear();
-            file.stream.seekg(0, std::ios::end);
-            const auto end_pos = file.stream.tellg();
-            file.stream.clear();
-            const uint64_t size = end_pos > 0 ? static_cast<uint64_t>(end_pos) : 0;
-            if (size != 0) {
-                total = movie_skip::allowed_bytes(movie_skip::cut_bytes(), size, file.position, total);
-                total -= total % cpu.gpr[6];
-                if (total == 0) {
-                    finish(client, kErrorEndFile, mask);
-                    return kStatusOk;
-                }
-            }
-        }
+        if (movie_read && movie_skip::keep_seconds() != 0) movie_prepare(file);  // pmnx3 NWIIU_MOVIE_SKIP
         uint64_t transferred{};
         // hitches NWIIU_FS_READ_BULK: one validated memcpy per chunk
         const bool bulk = fsbulk::on();
@@ -1606,6 +1642,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                                           data, n, cpu.pc, bulk);
                 });
         }
+        if (!file.movie_tail.empty()) movie_patch(file, memory_, file.position, cpu.gpr[5], transferred, cpu.pc);
         file.position += transferred;
         file.stream.clear();
         if (transferred >= 65536 && transferred == total && fsbulk::read_ahead_enabled() &&
@@ -1665,7 +1702,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const bool movie_read = file.path.extension() == ".mp4";
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
                                 (trace_count++ < 128 || movie_read);
-        uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
+        const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
             return success(client);
         }
@@ -1673,22 +1710,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
         const uint64_t position = cpu.gpr[8];
-        if (movie_read && movie_skip::cut_bytes() != 0) {  // pmnx3 NWIIU_MOVIE_SKIP
-            // Size from the stream (a .wua member has no host path); the read below re-seeks.
-            file.stream.clear();
-            file.stream.seekg(0, std::ios::end);
-            const auto end_pos = file.stream.tellg();
-            file.stream.clear();
-            const uint64_t size = end_pos > 0 ? static_cast<uint64_t>(end_pos) : 0;
-            if (size != 0) {
-                total = movie_skip::allowed_bytes(movie_skip::cut_bytes(), size, position, total);
-                total -= total % cpu.gpr[6];
-                if (total == 0) {
-                    file.position = position;
-                    return finish(client, kErrorEndFile, mask);
-                }
-            }
-        }
+        if (movie_read && movie_skip::keep_seconds() != 0) movie_prepare(file);  // pmnx3 NWIIU_MOVIE_SKIP
         const bool bulk = fsbulk::on();  // hitches NWIIU_FS_READ_BULK
         if (file.system_language) {
             const auto count = copy_buffered_read(memory_, cpu.gpr[5], file.decoded_contents,
@@ -1712,6 +1734,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                 fsbulk::copy_to_guest(memory_, cpu.gpr[5] + static_cast<uint32_t>(offset),
                                       data, n, cpu.pc, bulk);
             });
+        if (!file.movie_tail.empty()) movie_patch(file, memory_, position, cpu.gpr[5], transferred, cpu.pc);
         file.position = position + transferred;
         file.stream.clear();
         if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {
