@@ -11,6 +11,7 @@
 #include "runtime/idle_skip.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
+#include "runtime/thread_dump_request.h"
 #include <map>
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <chrono>
 #include <iostream>
+#include <sstream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -377,6 +379,15 @@ uint32_t Machine::active_thread_count() const {
 
 extern std::atomic<bool> nwii_ring_dump_req;
 static std::atomic<bool> g_dump_threads_req{false};
+// nxreview: another host thread asked for a dump (thread_dump_mailbox); runs where this thread owns the scheduler
+// state (run loop top; host_worker under the HLE gate).
+void service_thread_dump_request(const Machine& machine) {
+    thread_dump_mailbox().service([&machine] {
+        std::ostringstream os;
+        machine.dump_threads(os);
+        return os.str();
+    });
+}
 void Machine::dump_threads(std::ostream& output) const {
     for (const auto& item : threads_) {
         // Other host cores may be updating a running CPU context. Scheduler
@@ -1338,6 +1349,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
     (void)sig_dump_on;
     while (executed < global_instruction_budget) {
         if (g_dump_threads_req.exchange(false)) { std::cerr << "THREADDUMP\n"; dump_threads(std::cerr); std::cerr << std::dec; }
+        service_thread_dump_request(*this);  // nxreview: cross-thread dump requests (runtime/thread_dump_request.h)
         wake_elapsed_sleepers();
         fire_due_alarms();
         current_ = select_ready();

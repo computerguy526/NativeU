@@ -118,15 +118,19 @@ struct PressStretch {
 struct FrameLatch {
     static constexpr unsigned kMaxQueue = 4;
     static constexpr unsigned kMaxReadsPerFrame = 24;  // no swap for this many reads: treat as a new frame
+    // nxreview: an edge seen without its pad-thread count waits this many reads for the count (a game may read VPAD
+    // several times within microseconds, before the 1 ms pad thread has counted the press the sample already shows)
+    static constexpr uint8_t kUncountedReads = 16;
     enum Phase : uint8_t { idle, hold, gap };
     struct Btn {
         Phase phase{idle};
         uint8_t q{0};
         uint8_t adv{0};
+        uint8_t pend{0};      // nxreview: queued edges not matched by a pad-thread count yet
+        uint8_t pend_age{0};  // reads since the last such edge
     };
     Btn btn[32]{};
     uint32_t prev{0};
-    uint32_t unc{0};  // held edges seen without a pad-thread count yet (the count may arrive one read later)
     uint32_t frame{0};
     bool have_frame{false};
     unsigned reads_in_frame{0};
@@ -151,14 +155,19 @@ struct FrameLatch {
             if (counts == nullptr) {
                 add = edge ? 1u : 0u;
             } else if (n > 0) {
-                // a count for a press whose held edge already went by on the previous read is not a new press
-                add = (!edge && h && (unc & m)) ? 0u : n;
-                unc &= ~m;
+                // nxreview: the first counts of presses whose held edges already went by without a count (queued
+                // then) are those presses - held or already released now; any further count is a further press
+                const unsigned matched = n < s.pend ? n : s.pend;
+                add = n - matched;
+                s.pend = static_cast<uint8_t>(s.pend - matched);
+                s.pend_age = 0;
             } else if (edge) {
                 add = 1;
-                unc |= m;
-            } else {
-                unc &= ~m;
+                if (s.pend < kMaxQueue) ++s.pend;
+                s.pend_age = 0;
+            } else if (s.pend > 0 && ++s.pend_age >= kUncountedReads) {
+                s.pend = 0;  // the pad thread never counted it (a tap shorter than its poll): forget
+                s.pend_age = 0;
             }
             if (add != 0) s.q = static_cast<uint8_t>(s.q + add > kMaxQueue ? kMaxQueue : s.q + add);
             const bool was_hold = s.phase == hold;

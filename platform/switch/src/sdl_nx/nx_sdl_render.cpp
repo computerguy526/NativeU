@@ -266,8 +266,11 @@ void sp_exit() {
     if (g_sp.th.joinable()) g_sp.th.join();
 }
 void sp_init(SDL_Renderer* r) {
-    // scripted rig runs (EXIT_SWAP>0 / pad script / fake HID) never see the splash; BENCH alone is passive logging
-    if (!env_is("NWIIU_SPLASH", "1") || nwii::nx::splash::scripted_run([](const char* k) { return static_cast<const char*>(std::getenv(k)); })) return;
+    // scripted rig runs (EXIT_SWAP>0 / pad script / fake HID) never see the splash (BENCH alone is passive logging);
+    // once per process (a second renderer must not start a second tick thread over the running one = std::terminate)
+    if (!sp::should_start(g_sp.on || g_sp.th.joinable(), std::getenv("NWIIU_SPLASH"),
+                          nwii::nx::splash::scripted_run([](const char* k) { return static_cast<const char*>(std::getenv(k)); })))
+        return;
     if (const char* f = std::getenv("NWIIU_SPLASH_FILE")) g_sp.path = f;
     if (const char* v = std::getenv("NWIIU_SPLASH_SWAP")) g_sp.pick.exact_swap = std::strtoull(v, nullptr, 10);
     if (const char* v = std::getenv("NWIIU_SPLASH_AFTER")) g_sp.pick.after = std::strtoull(v, nullptr, 10);
