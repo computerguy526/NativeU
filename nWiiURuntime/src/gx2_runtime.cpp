@@ -5734,12 +5734,10 @@ runtime.register_handler(
                 }
             }
             // nxgen (write_gen.h): the title's "the GPU may read this now"
-            // notification. No usable range = everything may have changed.
-            if (size == 0xFFFFFFFFu || size == 0) {
-                wgen::note_all(wgen::kSrcGx2InvalAll);
-            } else {
-                wgen::note_write(buffer, size, wgen::kSrcGx2Inval);
-            }
+            // notification. Policy all (default): no usable range = everything
+            // may have changed. nxgen2 NWIIU_NX_GEN_INVAL=narrow|cpu: only the
+            // CPU bit (0x40) means new CPU data (wgen::inval_action).
+            wgen::note_invalidate(mode, buffer, size);
             const uint32_t aligned = (size == 0xFFFFFFFFu)
                                          ? size
                                          : ((size + 0xFFu) & ~0xFFu);

@@ -313,6 +313,7 @@ public:
         gen_cfg_ = wgen::config_from_env();
         if (gen_cfg_.on()) {
             gen_map_ = wgen::activate();
+            gen_map_->set_inval_policy(gen_cfg_.inval);  // nxgen2 NWIIU_NX_GEN_INVAL
             if (gen_cfg_.has(wgen::kSpan))
                 stream_cache_.set_gen(gen_map_, gen_cfg_.fast, gen_cfg_.verify, &gen_render_);
             gen_tex_on_ = gen_cfg_.has(wgen::kTexture);
@@ -322,8 +323,9 @@ public:
                 if (kinds[0] != '\0') std::strncat(kinds, ",", sizeof kinds - std::strlen(kinds) - 1);
                 std::strncat(kinds, wgen::kKindNames[k], sizeof kinds - std::strlen(kinds) - 1);
             }
-            std::fprintf(stderr, "nxgen: on mode=%s kinds=%s\n",
-                         gen_cfg_.fast ? (gen_cfg_.verify ? "fast+verify" : "fast") : "verify", kinds);
+            std::fprintf(stderr, "nxgen: on mode=%s kinds=%s inval=%s\n",
+                         gen_cfg_.fast ? (gen_cfg_.verify ? "fast+verify" : "fast") : "verify", kinds,
+                         wgen::kInvalPolicyNames[static_cast<int>(gen_cfg_.inval)]);
         }
         // csrender NWIIU_RENDER_THREAD=1|serial (default off): live-read
         // render thread (render_thread.h). The guest thread queues events
@@ -13217,6 +13219,7 @@ private:
             if (v != gen_bumps_prev_[i] && room()) n += std::snprintf(text + n, room(), " %s=%.1f", wgen::kSourceNames[i], (v - gen_bumps_prev_[i]) / kF);
             gen_bumps_prev_[i] = v;
         }
+        if (room()) n += wgen::format_inval_modes(*gen_map_, gen_inv_prev_, kF, text + n, room());  // nxgen2
         // reuse / fresh: count and KB per frame since the last line
         auto& prev = gen_prev_;
         if (room()) n += std::snprintf(text + n, room(), " | kind(reuse/f,KB/f fresh/f,KB/f checked bad):");
@@ -13960,6 +13963,7 @@ private:
     } gen_index_hit_{};                                 // guest thread only
     uint64_t gen_completed_{}, gen_scan_hits_{}, gen_scan_fills_{}, gen_swaps_{};  // guest thread only
     std::array<uint64_t, wgen::kSources> gen_bumps_prev_{};  // guest thread only
+    std::array<uint64_t, wgen::kInvModeMask + 1> gen_inv_prev_{};  // guest thread only (nxgen2)
     std::array<std::array<uint64_t, 4>, wgen::kKinds> gen_prev_{};  // guest thread only
     wgen::KindCounters gen_guest_;   // guest side (ublock / index / vertex)
     wgen::KindCounters gen_render_;  // render side (tex / span)

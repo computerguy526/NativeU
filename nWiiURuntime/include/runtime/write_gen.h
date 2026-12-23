@@ -32,10 +32,18 @@
 //   NWIIU_NX_GEN_MB        retained-copy store, MiB (default 16; taken from the
 //                          snapshot arena when NWIIU_RENDER_THREAD_SNAP_MB is unset)
 //   NWIIU_NX_GEN_MIN       smallest range served by the store (default 256 B)
+//   NWIIU_NX_GEN_INVAL     which GX2Invalidate calls bump (nxgen2, see inval_action):
+//                          unset/"all" = every call (no range = everything, the
+//                          nxgen behaviour); "narrow" = only CPU-mode calls (bit
+//                          0x40) bump as before, GPU-cache-only calls bump just
+//                          their range and never everything; "cpu" = GPU-cache-only
+//                          calls never bump.
 // Both default off. With both off nothing here is allocated and every hook is
 // one relaxed load of a null pointer.
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -59,11 +67,47 @@ enum Source : uint8_t {
     kSrcStreamOut,   // stream-out landing in guest memory
     kSrcFs,          // FS reads (byte-loop fallback; the bulk path is kSrcMemWrite)
     kSrcOther,
+    kSrcGx2InvalSkip, // nxgen2: GX2Invalidate that bumped nothing (counted only, NWIIU_NX_GEN_INVAL)
     kSources
 };
 inline constexpr const char* kSourceNames[kSources] = {
     "dcflush", "dcstore", "dcinval", "dczero", "gx2inv", "gx2inv_all",
-    "memwrite", "dma", "streamout", "fs", "other"};
+    "memwrite", "dma", "streamout", "fs", "other", "gx2inv_skip"};
+
+// ---------------------------------------------------------------- GX2Invalidate (nxgen2)
+// GX2InvalidateMode bits (WUT gx2/enum.h, Decaf gx2_enum.h). Only CPU (0x40)
+// is "the CPU wrote this range, flush it to RAM" (Decaf: DCFlushRange on the
+// range). Every other bit is a GPU-side cache action (SurfaceSync: vertex /
+// texture / constant / shader caches, CB/DB, stream-out, export): it makes the
+// GPU re-read RAM but moves no data. RAM only changes through a writer, and
+// every GPU-side writer of guest RAM bumps at its own hook (stream-out landing,
+// DMAE, surface copy / clear / depth-convert fallbacks and readbacks through
+// GuestMemory's bulk writers, movie frames). Render-to-texture without a
+// readback never writes guest RAM (the host texture owns the data).
+inline constexpr uint32_t kInvAttrib = 0x01, kInvTexture = 0x02, kInvUniform = 0x04,
+                          kInvShader = 0x08, kInvColor = 0x10, kInvDepth = 0x20, kInvCpu = 0x40,
+                          kInvStreamOut = 0x80, kInvExport = 0x100, kInvModeMask = 0x1FF;
+enum class InvalPolicy : uint8_t { all = 0, narrow = 1, cpu = 2 };
+inline constexpr const char* kInvalPolicyNames[3] = {"all", "narrow", "cpu"};
+enum class InvalAction : uint8_t { none, range, all };
+// size 0 / 0xFFFFFFFF = no usable range (Decaf: -1 flushes everything; size 0
+// carries no range either). mode 0 = GX2_INVALIDATE_MODE_NONE (returns early).
+inline constexpr bool inval_has_range(uint32_t size) { return size != 0 && size != 0xFFFFFFFFu; }
+inline constexpr InvalAction inval_action(InvalPolicy p, uint32_t mode, uint32_t size) {
+    if ((mode & kInvModeMask) == 0) return InvalAction::none;
+    const bool ranged = inval_has_range(size);
+    if (p == InvalPolicy::all || (mode & kInvCpu) != 0) return ranged ? InvalAction::range : InvalAction::all;
+    if (p == InvalPolicy::narrow && ranged) return InvalAction::range;
+    return InvalAction::none;
+}
+// unset / unknown -> all (the nxgen default)
+inline InvalPolicy parse_inval(const char* v) {
+    if (v == nullptr) return InvalPolicy::all;
+    const std::string_view s(v);
+    if (s == "narrow") return InvalPolicy::narrow;
+    if (s == "cpu") return InvalPolicy::cpu;
+    return InvalPolicy::all;
+}
 
 // ---------------------------------------------------------------- kinds
 // 0..4 are the snapshot kinds of live_snap_capture (rthread kSnap*).
@@ -89,6 +133,7 @@ struct Config {
     uint32_t kinds{};
     uint32_t store_mb{16};
     uint32_t min_bytes{256};
+    InvalPolicy inval{InvalPolicy::all};
     bool on() const { return fast || verify; }
     bool has(Kind k) const { return on() && (kinds & bit(k)) != 0; }
 };
@@ -132,9 +177,11 @@ inline Config parse(const char* gen, const char* verify, const char* kinds, cons
 }
 
 inline Config config_from_env() {
-    return parse(std::getenv("NWIIU_NX_GEN"), std::getenv("NWIIU_NX_GEN_VERIFY"),
-                 std::getenv("NWIIU_NX_GEN_KINDS"), std::getenv("NWIIU_NX_GEN_MB"),
-                 std::getenv("NWIIU_NX_GEN_MIN"));
+    Config c = parse(std::getenv("NWIIU_NX_GEN"), std::getenv("NWIIU_NX_GEN_VERIFY"),
+                     std::getenv("NWIIU_NX_GEN_KINDS"), std::getenv("NWIIU_NX_GEN_MB"),
+                     std::getenv("NWIIU_NX_GEN_MIN"));
+    c.inval = parse_inval(std::getenv("NWIIU_NX_GEN_INVAL"));
+    return c;
 }
 
 // ---------------------------------------------------------------- the map
@@ -188,6 +235,29 @@ public:
     uint32_t now() const { return clock_.load(std::memory_order_acquire); }
     bool usable() const { return now() < kLimit; }
 
+    // Counted under `src`, nothing bumped (a GX2Invalidate the policy filtered out).
+    void count_only(Source src) { bumps_[src].fetch_add(1, std::memory_order_relaxed); }
+    // nxgen2: GX2Invalidate per policy (set once by the renderer before any
+    // entry is keyed; relaxed is enough, a policy change is not ordered with data).
+    InvalAction invalidate(uint32_t mode, uint32_t buffer, uint32_t size) {
+        const InvalAction a = inval_action(inval_policy(), mode, size);
+        const uint32_t m = mode & kInvModeMask;
+        if (a == InvalAction::all) {
+            inv_all_mode_[m].fetch_add(1, std::memory_order_relaxed);
+            bump_all(kSrcGx2InvalAll);
+        } else if (a == InvalAction::range) {
+            bump(buffer, size, kSrcGx2Inval);
+        } else if (m != 0) {
+            if (!inval_has_range(size)) inv_all_mode_[m].fetch_add(1, std::memory_order_relaxed);
+            count_only(kSrcGx2InvalSkip);
+        }
+        return a;
+    }
+    void set_inval_policy(InvalPolicy p) { inval_policy_.store(static_cast<uint8_t>(p), std::memory_order_relaxed); }
+    InvalPolicy inval_policy() const { return static_cast<InvalPolicy>(inval_policy_.load(std::memory_order_relaxed)); }
+    // GX2Invalidate calls without a usable range, per mode (bumped or skipped), cumulative.
+    uint64_t inval_all_mode(uint32_t mode) const { return inv_all_mode_[mode & kInvModeMask].load(std::memory_order_relaxed); }
+
     uint64_t bumps(Source s) const { return bumps_[s].load(std::memory_order_relaxed); }
     uint64_t pages_bumped() const { return pages_bumped_.load(std::memory_order_relaxed); }
 
@@ -206,6 +276,8 @@ private:
     std::atomic<uint32_t> all_{0};
     std::atomic<uint64_t> bumps_[kSources]{};
     std::atomic<uint64_t> pages_bumped_{};
+    std::atomic<uint8_t> inval_policy_{0};
+    std::atomic<uint64_t> inv_all_mode_[kInvModeMask + 1]{};
 };
 
 // The process-wide map (null = off). Set once by the renderer before it
@@ -231,6 +303,32 @@ inline void note_write(uint32_t address, uint64_t size, Source src) {
 }
 inline void note_all(Source src) {
     if (Map* m = active()) m->bump_all(src);
+}
+// GX2Invalidate(mode, buffer, size), per the map's policy (NWIIU_NX_GEN_INVAL).
+inline void note_invalidate(uint32_t mode, uint32_t buffer, uint32_t size) {
+    if (Map* m = active()) m->invalidate(mode, buffer, size);
+}
+
+// nxgen2 census: the `top` most frequent modes of no-range GX2Invalidate calls
+// since `prev` as " inv_all=0x41:20.0,0x2:14.0" (per frame); updates `prev`.
+// Returns the snprintf count (0 when there were none).
+inline int format_inval_modes(const Map& m, std::array<uint64_t, kInvModeMask + 1>& prev,
+                              double frames, char* out, size_t room, unsigned top = 4) {
+    std::array<std::pair<uint64_t, uint32_t>, kInvModeMask + 1> d{};
+    for (uint32_t i = 0; i <= kInvModeMask; ++i) {
+        const uint64_t v = m.inval_all_mode(i);
+        d[i] = {v - prev[i], i};
+        prev[i] = v;
+    }
+    std::sort(d.begin(), d.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+    if (room == 0 || d[0].first == 0) return 0;
+    int n = std::snprintf(out, room, " inv_all=");
+    for (unsigned k = 0; k < top && d[k].first != 0; ++k) {
+        if (n < 0 || static_cast<size_t>(n) >= room) break;
+        n += std::snprintf(out + n, room - n, "%s0x%x:%.1f", k ? "," : "", d[k].second,
+                           d[k].first / (frames > 0 ? frames : 1.0));
+    }
+    return n;
 }
 
 // Address class of a mismatch, for the log (where the unnotified writer lives).
