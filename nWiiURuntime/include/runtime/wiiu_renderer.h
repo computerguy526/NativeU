@@ -3727,10 +3727,10 @@ private:
                              std::span<const uint32_t> registers,
                              std::span<const Gx2UniformBlockState> blocks,
                              std::span<const LatteUniformBlockRef> refs,
-                             std::span<const uint32_t> fetch_blocks, size_t tail_words) {
+                             std::span<const uint32_t> fetch_blocks, size_t tail_words,
+                             unidirect::ZeroTails& zero) {
         CostScope cost(render_timing_ ? &render_cost_.uniform_ns : nullptr);
-        unidirect::assemble(out, registers, blocks, refs, fetch_blocks, tail_words,
-                            [this](uint32_t address, std::span<uint32_t> words) {
+        const auto upload = [this](uint32_t address, std::span<uint32_t> words) {
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, words.size_bytes())) {
                     std::memcpy(words.data(), bytes, words.size_bytes());
@@ -3746,7 +3746,11 @@ private:
             uni_up_words_[mem_.plain_live() ? 2 : 3] += words.size();
             for (size_t i = 0; i < words.size(); ++i)
                 words[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
-        });
+        };
+        if (zfill_skip_)
+            unidirect::assemble_reuse(out, zero, registers, blocks, refs, fetch_blocks, tail_words, upload);
+        else
+            unidirect::assemble(out, registers, blocks, refs, fetch_blocks, tail_words, upload);
     }
 
 
@@ -6515,12 +6519,12 @@ private:
                 gpu_uniforms_direct(uni_scratch_vs_, state.uniforms.vertex(),
                                     state.vertex_uniform_blocks,
                                     translated.vertex_uniform_blocks,
-                                    translated.vertex_fetch_blocks, 4u);
+                                    translated.vertex_fetch_blocks, 4u, uni_zero_vs_);
                 gpu_uniforms_direct(uni_scratch_ps_, state.uniforms.pixel(),
                                     state.pixel_uniform_blocks,
                                     translated.fragment_uniform_blocks,
                                     translated.fragment_fetch_blocks,
-                                    4u + kLatteRtCompMapSlots + kLatteShadowSlots);
+                                    4u + kLatteRtCompMapSlots + kLatteShadowSlots, uni_zero_ps_);
                 if (uniform_direct_mode_ == unidirect::Mode::Verify) {
                     ++uni_verify_draws_;
                     if (uni_scratch_vs_ != vertex_uniforms_local ||
@@ -7218,6 +7222,7 @@ private:
                                            translated.vs_sampler_slots.size())) {
             float in[16]{};
             if (vertex_uniforms.size() >= 16) std::memcpy(in, vertex_uniforms.data(), sizeof in);
+            uni_zero_vs_.reset();  // nxzfill: writes inside the image
             window_rect = specialstate::window_rect_to_clip(
                 vertex_uniforms.data(), vertex_uniforms.size(),
                 static_cast<float>(pass_output.width), static_cast<float>(pass_output.height));
@@ -14654,6 +14659,12 @@ private:
     unidirect::Mode uniform_direct_mode_{
         unidirect::parse_mode(NWII_CACHED_GETENV("NWIIU_UNIFORM_DIRECT"))};
     std::vector<uint32_t> uni_scratch_vs_, uni_scratch_ps_;
+    // nxzfill NWIIU_NX_ZFILL_SKIP=1: what of each scratch image is already zero.
+    unidirect::ZeroTails uni_zero_vs_, uni_zero_ps_;
+    const bool zfill_skip_{[] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_NX_ZFILL_SKIP");
+        return v != nullptr && v[0] == '1';
+    }()};
     uint64_t uni_verify_draws_{}, uni_verify_bad_{};
     // nucp S1 NWIIU_DRAW_SCRATCH=1: gpu_draw's per-draw vectors reused.
     bool draw_scratch_on_{[] {
