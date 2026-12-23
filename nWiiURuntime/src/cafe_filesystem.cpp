@@ -3,6 +3,7 @@
 #include "runtime/title_config.h"
 #include "runtime/frame_cost.h"
 #include "runtime/fs_read_bulk.h"
+#include "runtime/movie_skip.h"
 #include "runtime/fs_read_ahead.h"
 #include "runtime/load_block.h"
 #include "runtime/cafe_filesystem.h"
@@ -1561,12 +1562,24 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
                                 (trace_count++ < 128 || movie_read);
         const uint64_t trace_position = file.position;
-        const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
+        uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
             return success(client);
         }
         if (cpu.gpr[5] == 0 || total > std::numeric_limits<uint32_t>::max()) {
             return finish(client, kErrorInvalidBuffer, mask);
+        }
+        if (movie_read && movie_skip::cut_bytes() != 0) {  // pmnx3 NWIIU_MOVIE_SKIP
+            std::error_code size_ec;
+            const uint64_t size = std::filesystem::file_size(file.path, size_ec);
+            if (!size_ec) {
+                total = movie_skip::allowed_bytes(movie_skip::cut_bytes(), size, file.position, total);
+                total -= total % cpu.gpr[6];
+                if (total == 0) {
+                    finish(client, kErrorEndFile, mask);
+                    return kStatusOk;
+                }
+            }
         }
         uint64_t transferred{};
         // hitches NWIIU_FS_READ_BULK: one validated memcpy per chunk
@@ -1648,7 +1661,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const bool movie_read = file.path.extension() == ".mp4";
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
                                 (trace_count++ < 128 || movie_read);
-        const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
+        uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
             return success(client);
         }
@@ -1656,6 +1669,18 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
         const uint64_t position = cpu.gpr[8];
+        if (movie_read && movie_skip::cut_bytes() != 0) {  // pmnx3 NWIIU_MOVIE_SKIP
+            std::error_code size_ec;
+            const uint64_t size = std::filesystem::file_size(file.path, size_ec);
+            if (!size_ec) {
+                total = movie_skip::allowed_bytes(movie_skip::cut_bytes(), size, position, total);
+                total -= total % cpu.gpr[6];
+                if (total == 0) {
+                    file.position = position;
+                    return finish(client, kErrorEndFile, mask);
+                }
+            }
+        }
         const bool bulk = fsbulk::on();  // hitches NWIIU_FS_READ_BULK
         if (file.system_language) {
             const auto count = copy_buffered_read(memory_, cpu.gpr[5], file.decoded_contents,
