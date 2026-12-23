@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/write_gen.h"
+#include "runtime/flat_table.h"
+#include "runtime/nx_malloc_mode.h"
 #include "runtime/env_parse.h"
 // Pure draw-preparation helpers for the GX2 -> SDL_GPU path (pmrender2
 // package B). Nothing here touches SDL, the GPU or renderer state; guest
@@ -939,11 +941,17 @@ private:
                                   uint64_t swap, bool fresh) {
         if (memo_swap_ != swap) {
             memo_.clear();
+            flat_memo_.clear();
             memo_swap_ = swap;
         }
         const auto id = std::make_pair(lo, hi);
         if (!fresh) {
-            if (const auto it = memo_.find(id); it != memo_.end()) {
+            if (flat_memo_on_) {
+                if (const auto* hit = flat_memo_.find(id)) {
+                    ++stats_.span_memo_hits;
+                    return *hit;
+                }
+            } else if (const auto it = memo_.find(id); it != memo_.end()) {
                 ++stats_.span_memo_hits;
                 return it->second;
             }
@@ -953,7 +961,10 @@ private:
             return raw_stream_signature(mem, key);
         }
         ++stats_.span_hashes;
-        memo_[id] = *sig;
+        if (flat_memo_on_)
+            flat_memo_.insert_or_assign(id, *sig);
+        else
+            memo_[id] = *sig;
         return *sig;
     }
 
@@ -988,6 +999,7 @@ public:
     // hub: invalidate_range + map iteration ~15 % of the render thread).
     void invalidate_range(uint32_t begin, uint32_t end) {
         memo_.clear();
+        flat_memo_.clear();
         if (indexed_) {
             invalidate_indexed(begin, end);
             return;
@@ -1046,6 +1058,7 @@ private:
 public:
     void invalidate_all() {
         memo_.clear();
+        flat_memo_.clear();
         stats_.invalidated += map_.size();
         map_.clear();
         lru_.clear();
@@ -1155,6 +1168,9 @@ private:
     }();
     std::set<StreamKey> dynamic_;  // keys that went stale at least once
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> memo_;
+    // nxmalloc NWIIU_NX_MALLOC=1: the span memo without a tree node per insert (capacity kept across clears).
+    bool flat_memo_on_{nxmalloc::on()};
+    flat::FlatMap<std::pair<uint64_t, uint64_t>, uint64_t> flat_memo_;
     uint64_t memo_swap_{~uint64_t{0}};
     StreamCacheStats stats_;
     // nxgen (write_gen.h), render thread only

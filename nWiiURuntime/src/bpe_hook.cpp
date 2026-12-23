@@ -1,4 +1,5 @@
 #include "runtime/bpe_hook.h"
+#include "runtime/nx_malloc_mode.h"
 
 #include <algorithm>
 #include <array>
@@ -129,9 +130,15 @@ Outcome run(const Params& p, CPUContext& cpu, GuestMemory& m, uint32_t hook, uin
     m.read_bytes(sp + p.left, left, hook);
     m.read_bytes(sp + p.right, right, hook);
     uint32_t avail = std::min({count, rem, size - pos});
-    std::vector<uint8_t> in(avail);
+    // nxmalloc NWIIU_NX_MALLOC=1: per-thread scratch kept between calls (two heap allocations per call before).
+    thread_local std::vector<uint8_t> t_in, t_out;
+    std::vector<uint8_t> in_local, out_local;
+    const bool reuse = nxmalloc::on();
+    std::vector<uint8_t>& in = reuse ? t_in : in_local;
+    std::vector<uint8_t>& out = reuse ? t_out : out_local;
+    in.resize(avail);
     m.read_bytes(ptr, in, hook);
-    std::vector<uint8_t> out;
+    out.clear();
     out.reserve(static_cast<size_t>(avail) * 4);
     uint64_t instr = 0;
     uint32_t used = 0;

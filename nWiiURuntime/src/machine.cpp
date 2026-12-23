@@ -10,6 +10,7 @@
 #include "runtime/idle_census.h"
 #include "runtime/idle_skip.h"
 #include "runtime/env_cache.h"
+#include "runtime/nx_malloc_mode.h"
 #include "runtime/startup_trace.h"
 #include "runtime/thread_dump_request.h"
 #include <map>
@@ -1044,7 +1045,8 @@ bool Machine::return_from_callback() {
     const auto synchronous = synchronous_callbacks_.find(current_->address);
     const bool borrowed = callback_saved_context_ &&
                           current_->address == callback_thread_address_;
-    if (synchronous != synchronous_callbacks_.end() &&
+    // nxmalloc: with NWIIU_NX_MALLOC=1 a thread's (empty) batch vector stays in the map, so test for a batch.
+    if (synchronous != synchronous_callbacks_.end() && !synchronous->second.empty() &&
         (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
         auto& batch = synchronous->second.back();
         batch.calls.pop_front();
@@ -1057,7 +1059,8 @@ bool Machine::return_from_callback() {
             current_->cpu = std::move(batch.saved);
             current_->cpu.instruction_count = instructions;
             synchronous->second.pop_back();
-            if (synchronous->second.empty()) {
+            if (synchronous->second.empty() && !nxmalloc::on()) {
+                // nxmalloc keeps the entry: no map node + vector allocation per default-heap hook / MP task.
                 synchronous_callbacks_.erase(synchronous);
             }
             if (complete) {

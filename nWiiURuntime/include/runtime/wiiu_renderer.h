@@ -12977,7 +12977,9 @@ private:
             live_uses_.publish(key, std::move(use));
             return;
         }
-        std::vector<uint8_t> instance(translated.vertex_inputs.size(), 0);
+        std::vector<uint8_t> instance_local;
+        std::vector<uint8_t>& instance = nxmalloc::on() ? live_use_instance_ : instance_local;  // nxmalloc
+        instance.assign(translated.vertex_inputs.size(), 0);
         if (instance_fetch_on()) {
             const auto& rates = fetch_rates(state);
             for (size_t i = 0; i < instance.size(); ++i)
@@ -14856,7 +14858,7 @@ private:
     // nucp S1 NWIIU_DRAW_SCRATCH=1: gpu_draw's per-draw vectors reused.
     bool draw_scratch_on_{[] {
         const char* v = NWII_CACHED_GETENV("NWIIU_DRAW_SCRATCH");
-        return v != nullptr && v[0] == '1';
+        return (v != nullptr && v[0] == '1') || nxmalloc::on();  // nxmalloc NWIIU_NX_MALLOC=1 implies it
     }()};
     struct DrawScratch {
         std::vector<WiiUGpu::VertexStream> streams;
@@ -14865,6 +14867,7 @@ private:
         std::vector<WiiUGpu::Texture> vertex_sampled, sampled, mrt_targets;
         std::vector<SDL_GPUSampler*> ps_samplers;
     } draw_scratch_;
+    std::vector<uint8_t> live_use_instance_;  // nxmalloc NWIIU_NX_MALLOC=1: live_use_publish's instance flags
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
     bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||

@@ -1339,7 +1339,7 @@ public:
         align_before_draw(target, extras, raster, vertex_sampled, sampled);
         cpprof::mark(cpprof::Align);
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -1385,7 +1385,7 @@ public:
         }
         align_before_draw(target, extras, raster, vertex_sampled, sampled);
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -1559,7 +1559,10 @@ public:
                     pass = SDL_BeginGPURenderPass(command, color.data(),
                                                   rec.color_count, nullptr);
                 }
-                bound = stream::BindState{};
+                if (nxmalloc::on())
+                    bound.reset();  // nxmalloc: keep the vectors' capacity
+                else
+                    bound = stream::BindState{};
                 ++stat_passes_;
                 break;
             }
@@ -1835,7 +1838,7 @@ public:
               const DrawExtras& extras = {},
               const Raster* raster = nullptr) {
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -1934,7 +1937,7 @@ public:
             throw std::runtime_error("short GX2 rect vertex uniform table");
         }
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -3193,6 +3196,30 @@ private:
             formats.push_back(t.format);
         }
         return formats;
+    }
+
+    // nxmalloc NWIIU_NX_MALLOC=1: the same formats without a heap vector per draw (inline up to 8 colours).
+    struct TargetFormats {
+        std::array<HostFormat, 8> inline_formats{};
+        size_t count{};
+        std::vector<HostFormat> heap;
+        bool on_heap{};
+        std::span<const HostFormat> span() const {
+            return on_heap ? std::span<const HostFormat>{heap}
+                           : std::span<const HostFormat>{inline_formats.data(), count};
+        }
+    };
+    static TargetFormats target_formats_list(const Texture& target,
+                                             const DrawExtras& extras) {
+        TargetFormats f;
+        if (!nxmalloc::on() || extras.mrt.size() + 1 > f.inline_formats.size()) {
+            f.heap = target_formats(target, extras);
+            f.on_heap = true;
+            return f;
+        }
+        f.inline_formats[f.count++] = target.format;
+        for (const auto& t : extras.mrt) f.inline_formats[f.count++] = t.format;
+        return f;
     }
 
     static uint32_t fill_color_targets(std::array<SDL_GPUColorTargetInfo, 8>& out,

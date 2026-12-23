@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/call_queue.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_olv.h"
 #include "runtime/cafe_nfp.h"
@@ -215,7 +216,7 @@ private:
     bool callback_cost_enabled_{};
     struct SynchronousCallbacks {
         CPUContext saved;
-        std::deque<std::pair<uint32_t, uint32_t>> calls;
+        CallQueue calls;  // nxmalloc: inline for 1-2 calls (was a std::deque)
         std::optional<uint32_t> second_argument;
         std::function<void(CPUContext&, uint32_t)> complete;
     };

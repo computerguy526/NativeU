@@ -224,8 +224,9 @@ std::optional<std::string> Machine::state_refusal() const {
     // then), which is a stop-the-world safe point; refuse only if a worker could still be inside a slice.
     if (host_thread_count_ != 0 && !host_threads_parked())
         return "host-thread workers are not parked";
-    if (!synchronous_callbacks_.empty())
-        return "a synchronous guest callback is running";
+    // nxmalloc (NWIIU_NX_MALLOC=1) leaves empty per-thread entries behind: only a pending batch counts.
+    for (const auto& [thread, batches] : synchronous_callbacks_)
+        if (!batches.empty()) return "a synchronous guest callback is running";
     if (zlib_.open_streams() != 0)
         return "a zlib stream is open";
     return std::nullopt;
