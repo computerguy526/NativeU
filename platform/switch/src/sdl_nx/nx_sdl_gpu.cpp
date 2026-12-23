@@ -473,11 +473,13 @@ void uniform_bind(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, DkGpuAddr 
 
 bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* data, uint32_t length) {
     if (slot >= 4) return false;
+    bool trimmed = false;
     if (g_uniform_trim && stage < 2 && length > 16) {  // nxdraw: graphics stages only (see trimmed_length)
         const uint32_t t = nwii::nx::shadow::trimmed_length(data, length);
         nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(
             align_up32(length, DK_UNIFORM_BUF_ALIGNMENT) - align_up32(std::max<uint32_t>(t, 16), DK_UNIFORM_BUF_ALIGNMENT),
             std::memory_order_relaxed);
+        trimmed = t < length;
         length = t;
     }
     const uint32_t size = align_up32(std::max<uint32_t>(length, 16), DK_UNIFORM_BUF_ALIGNMENT);
@@ -498,7 +500,7 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     uint8_t* cpu = uniform_alloc(cb, size, gpu);
     if (cpu == nullptr) return false;
     std::memcpy(cpu, data, length);
-    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip);
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip, trimmed);
     if (zero_to > length) std::memset(cpu + length, 0, zero_to - length);
     if (g_uniform_skip && g_uniform_hash) {
         cb->uni_hash.record(uint32_t(stage), slot, h, length);
@@ -540,7 +542,9 @@ bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t sl
     if (l.zero_to > l.zero_from) std::memset(cpu + l.zero_from, 0, l.zero_to - l.zero_from);
     if (l.tail_len != 0) std::memcpy(cpu + l.tail_at, tail, l.tail_len);
     const uint32_t end = l.tail_len != 0 ? l.tail_at + l.tail_len : head_bytes;
-    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(std::max(end, l.length), size, g_uniform_skip);
+    // nxface (best4 merge): a trimmed sparse push also zeroes the whole bound range (same stale-ring rule as uniform_push).
+    const bool trimmed = g_uniform_trim && l.length < head_bytes + hole_bytes + tail_bytes;
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(std::max(end, l.length), size, g_uniform_skip, trimmed);
     if (zero_to > end && end >= l.length) std::memset(cpu + end, 0, zero_to - end);
     cb->uni_shadow.forget(uint32_t(stage), slot);
     cb->uni_hash.record(uint32_t(stage), slot, h, l.length);
