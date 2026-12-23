@@ -15,6 +15,7 @@
 #include "runtime/machine.h"
 #include "runtime/patch_bypass.h"
 #include "runtime/cafe_thread_join.h"
+#include "runtime/write_gen.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4145,6 +4146,7 @@ runtime.register_handler(
                                   memory.read8(source + index, cpu.pc), cpu.pc);
                 }
             }
+            wgen::note_write(destination, count, wgen::kSrcMemWrite);  // nxgen: byte-loop paths
             runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
@@ -4164,6 +4166,7 @@ runtime.register_handler(
                     memory.write8(destination + index, value, cpu.pc);
                 }
             }
+            wgen::note_write(destination, count, wgen::kSrcMemWrite);  // nxgen: byte-loop paths
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
         });
@@ -4183,24 +4186,32 @@ runtime.register_handler(
                     memory.write8(cpu.gpr[3] + index, 0, cpu.pc);
                 }
             }
+            wgen::note_write(cpu.gpr[3], cpu.gpr[4], wgen::kSrcDcZero);  // nxgen
             return HleAction::return_to_lr;
         });
-    const auto flush_range = [](CPUContext& cpu, GuestMemory& memory) {
-        // The host runtime has unified CPU/GPU memory and no emulated data
-        // cache, so Cafe cache range operations only preflight their source.
-        const WatchQuiet quiet;  // sogpu: no data moves (memory_watch.h)
-        memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
-                              MemoryAccess::read);
-        return HleAction::return_to_lr;
+    // nxgen (write_gen.h): a cache range operation is the title's "the GPU may
+    // read this now" notification, so it bumps the range's write generation
+    // (lock-free: these are gate-free leaf imports).
+    const auto flush_range_as = [](wgen::Source source) {
+        return [source](CPUContext& cpu, GuestMemory& memory) {
+            // The host runtime has unified CPU/GPU memory and no emulated data
+            // cache, so Cafe cache range operations only preflight their source.
+            const WatchQuiet quiet;  // sogpu: no data moves (memory_watch.h)
+            memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
+                                  MemoryAccess::read);
+            wgen::note_write(cpu.gpr[3], cpu.gpr[4], source);
+            return HleAction::return_to_lr;
+        };
     };
+    const auto flush_range = flush_range_as(wgen::kSrcDcFlush);
     // AXPrepareEfxData publishes the same guest sample range to the
     // audio hardware. The mixer reads the unified guest memory directly.
-    runtime.register_handler("snd_core", "AXPrepareEfxData", flush_range);
+    runtime.register_handler("snd_core", "AXPrepareEfxData", flush_range_as(wgen::kSrcOther));
     runtime.register_handler("coreinit", "DCFlushRange", flush_range);
     runtime.register_handler("coreinit", "DCFlushRangeNoSync", flush_range);
-    runtime.register_handler("coreinit", "DCStoreRange", flush_range);
-    runtime.register_handler("coreinit", "DCStoreRangeNoSync", flush_range);
-    runtime.register_handler("coreinit", "DCInvalidateRange", flush_range);
+    runtime.register_handler("coreinit", "DCStoreRange", flush_range_as(wgen::kSrcDcStore));
+    runtime.register_handler("coreinit", "DCStoreRangeNoSync", flush_range_as(wgen::kSrcDcStore));
+    runtime.register_handler("coreinit", "DCInvalidateRange", flush_range_as(wgen::kSrcDcInval));
     runtime.register_handler(
         "coreinit", "OSIsAddressRangeDCValid",
         [](CPUContext& cpu, GuestMemory&) {

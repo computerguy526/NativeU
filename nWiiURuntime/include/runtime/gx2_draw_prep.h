@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/write_gen.h"
 #include "runtime/env_parse.h"
 // Pure draw-preparation helpers for the GX2 -> SDL_GPU path (pmrender2
 // package B). Nothing here touches SDL, the GPU or renderer state; guest
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -894,6 +896,47 @@ public:
         if (!stream_span(key, lo, hi)) {
             return raw_stream_signature(mem, key);
         }
+        // nxgen (write_gen.h): a span whose write generation did not move
+        // since its last signature, and whose bytes are the ones at that
+        // generation (gen <= the command's capture epoch), reuses it.
+        if (gen_map_ != nullptr && hi - lo <= 0xFFFFFFFFull && gen_map_->usable()) {
+            const auto address = static_cast<uint32_t>(lo);
+            const auto size = static_cast<uint32_t>(hi - lo);
+            const uint32_t gen = gen_map_->range_gen(address, size);
+            bool bad = false;
+            const uint64_t sig = wgen::gen_signature(
+                gen_memo_, address, size, gen, gen <= gen_epoch_, gen_fast_, gen_verify_,
+                wgen::kSpan, *gen_counters_,
+                // verify compares with a true re-hash (no per-swap memo)
+                [&] { return span_signature_plain(mem, key, lo, hi, swap, fresh || gen_verify_); },
+                &bad);
+            if (bad && wgen::mismatch_log_slot()) {
+                std::fprintf(stderr, "nxgen-mismatch kind=span addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                             address, size, gen, wgen::address_class(address),
+                             static_cast<unsigned long long>(swap));
+            }
+            return sig;
+        }
+        return span_signature_plain(mem, key, lo, hi, swap, fresh);
+    }
+
+    // nxgen: generation-keyed span signatures. `fast` reuses, `verify`
+    // compares every possible reuse with a fresh hash (counters shared with
+    // the renderer's nxgen line). Off when map is null (default).
+    void set_gen(const wgen::Map* map, bool fast, bool verify, wgen::KindCounters* counters) {
+        gen_map_ = counters != nullptr ? map : nullptr;
+        gen_fast_ = fast;
+        gen_verify_ = verify;
+        gen_counters_ = counters;
+    }
+    // Render thread, per command: generation clock at the command's capture
+    // (~0u = bytes are read now: sync mode).
+    void set_gen_epoch(uint32_t epoch) { gen_epoch_ = epoch; }
+
+private:
+    template <class Mem>
+    uint64_t span_signature_plain(const Mem& mem, const StreamKey& key, uint64_t lo, uint64_t hi,
+                                  uint64_t swap, bool fresh) {
         if (memo_swap_ != swap) {
             memo_.clear();
             memo_swap_ = swap;
@@ -913,6 +956,8 @@ public:
         memo_[id] = *sig;
         return *sig;
     }
+
+public:
 
     void insert(const StreamKey& key, std::vector<uint8_t> data, uint64_t signature,
                 uint64_t swap) {
@@ -1112,6 +1157,12 @@ private:
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> memo_;
     uint64_t memo_swap_{~uint64_t{0}};
     StreamCacheStats stats_;
+    // nxgen (write_gen.h), render thread only
+    const wgen::Map* gen_map_{};
+    wgen::KindCounters* gen_counters_{};
+    wgen::SigMemo gen_memo_{4096};
+    uint32_t gen_epoch_{~0u};
+    bool gen_fast_{}, gen_verify_{};
     bool indexed_ = [] {  // nxrcpu NWIIU_RCPU_INVAL=1 (default off)
         const char* v = std::getenv("NWIIU_RCPU_INVAL");
         return v != nullptr && v[0] == '1';

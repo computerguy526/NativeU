@@ -307,6 +307,24 @@ public:
                          "ASYNC-RENDER on: ring, <= %u frames in flight\n",
                          async_frames_);
         }
+        // nxgen (write_gen.h) NWIIU_NX_GEN / NWIIU_NX_GEN_VERIFY (default off):
+        // write generations per guest page; unchanged ranges are neither
+        // copied (guest side, retained store) nor re-hashed (render side).
+        gen_cfg_ = wgen::config_from_env();
+        if (gen_cfg_.on()) {
+            gen_map_ = wgen::activate();
+            if (gen_cfg_.has(wgen::kSpan))
+                stream_cache_.set_gen(gen_map_, gen_cfg_.fast, gen_cfg_.verify, &gen_render_);
+            gen_tex_on_ = gen_cfg_.has(wgen::kTexture);
+            char kinds[96] = "";
+            for (uint32_t k = wgen::kUblock; k < wgen::kKinds; ++k) {
+                if ((gen_cfg_.kinds & (1u << k)) == 0) continue;
+                if (kinds[0] != '\0') std::strncat(kinds, ",", sizeof kinds - std::strlen(kinds) - 1);
+                std::strncat(kinds, wgen::kKindNames[k], sizeof kinds - std::strlen(kinds) - 1);
+            }
+            std::fprintf(stderr, "nxgen: on mode=%s kinds=%s\n",
+                         gen_cfg_.fast ? (gen_cfg_.verify ? "fast+verify" : "fast") : "verify", kinds);
+        }
         // csrender NWIIU_RENDER_THREAD=1|serial (default off): live-read
         // render thread (render_thread.h). The guest thread queues events
         // without snapshots; this (SDL main) thread reads guest memory when
@@ -394,11 +412,27 @@ public:
                     const char* dedup = NWII_CACHED_GETENV("NWIIU_SNAP_UNIQUE_TEXTURES");
                     unique_textures_ = !desc_on && dedup && std::string_view(dedup) == "1";
                     constexpr uint32_t kDescSlots = 16384;
-                    live_snap_ = std::make_unique<rthread::SnapArena>(
-                        mb << 20, desc_on ? rthread::DescCache::storage_bytes(kDescSlots) : 0);
+                    // nxgen (write_gen.h): retained copies after the descriptor slots
+                    const size_t desc_bytes = desc_on ? rthread::DescCache::storage_bytes(kDescSlots) : 0;
+                    const bool gen_store_on = gen_cfg_.on() &&
+                        (gen_cfg_.kinds & (wgen::bit(wgen::kUblock) | wgen::bit(wgen::kIndex) |
+                                           wgen::bit(wgen::kVertex))) != 0;
+                    const size_t gen_bytes = gen_store_on ? size_t{gen_cfg_.store_mb} << 20 : 0;
+                    size_t arena_mb = mb;
+                    if (gen_store_on && gen_cfg_.fast &&
+                        NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_MB") == nullptr)
+                        arena_mb = std::max<size_t>(16, mb > gen_cfg_.store_mb ? mb - gen_cfg_.store_mb : 16);
+                    live_snap_ = std::make_unique<rthread::SnapArena>(arena_mb << 20, desc_bytes + gen_bytes);
                     if (desc_on)
                         live_desc_ = std::make_unique<rthread::DescCache>(
                             live_snap_->extra(), live_snap_->extra_offset(), kDescSlots);
+                    if (gen_store_on) {
+                        gen_store_ = std::make_unique<wgen::Store>(
+                            live_snap_->extra() + desc_bytes, gen_bytes,
+                            live_snap_->extra_offset() + desc_bytes);
+                        std::fprintf(stderr, "nxgen: store %zu MiB, snapshot arena %zu MiB, min %u B\n",
+                                     gen_bytes >> 20, arena_mb, gen_cfg_.min_bytes);
+                    }
                     // VERIFY with level 2: a record-time copy of the stage 2c
                     // ranges (vertex buffers up to 8 MB) that every renderer
                     // read is compared with (rthread::ReadCheck).
@@ -3614,6 +3648,23 @@ private:
         if (snapshot_async()) {
             changed = current_async_ != nullptr &&
                       current_async_->refresh.count(key) != 0;
+        } else if (gen_tex_on_ && gen_map_->usable()) {
+            // nxgen: the image range's write generation, read before hashing
+            const uint32_t bytes = std::min<uint32_t>(
+                value.image_size != 0 ? value.image_size : value.pitch * value.height, 16u << 20);
+            const uint32_t gen = gen_map_->range_gen(value.image, bytes);
+            bool bad = false;
+            changed = validate_texture_signature_gen(
+                          gpu_texture_sigs_[key], swap_count_, gen, gen_cfg_.fast, gen_cfg_.verify,
+                          gen_render_,
+                          [&] {
+                              return content_signature(mem_, value, nullptr, live_tex_memo_.get());
+                          },
+                          &bad) == TextureValidation::changed;
+            if (bad && wgen::mismatch_log_slot())
+                std::fprintf(stderr, "nxgen-mismatch kind=tex addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                             value.image, bytes, gen, wgen::address_class(value.image),
+                             static_cast<unsigned long long>(swap_count_));
         } else {
             changed = validate_texture_signature(
                           gpu_texture_sigs_[key], swap_count_,
@@ -8599,7 +8650,7 @@ private:
                 for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
                     if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
                     const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + fparams[4 + b]);
-                    image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+                    image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0); wgen::note_write(so.draw_address[b], so.draw_bytes[b], wgen::kSrcStreamOut);
                     stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
                 }
                 cpprof::count(cpprof::SoDraws);
@@ -9304,7 +9355,7 @@ private:
                 for (uint32_t i = 0; i < job.write_count; ++i) {
                     const auto& w = job.writes[i];
                     const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + w.out_dword);
-                    image_.memory.write_bytes(w.address, std::span<const uint8_t>(bytes, w.bytes), 0);
+                    image_.memory.write_bytes(w.address, std::span<const uint8_t>(bytes, w.bytes), 0); wgen::note_write(w.address, w.bytes, wgen::kSrcStreamOut);
                     stream_cache_.invalidate_range(w.address, w.address + w.bytes);
                     if (so_audit_) so_audit_land(job.vs, job.ticket, job.uni_fnv, w.address, bytes, w.bytes);
                 }
@@ -12220,6 +12271,9 @@ private:
         // draw's records (=1), or its records to compare with (=2, so_check)
         bool so_inline{};
         std::shared_ptr<std::vector<uint32_t>> so_check;
+        // nxgen: write-generation clock read before this command's copies
+        // (write_gen.h; ~0u when the map is off)
+        uint32_t gen_epoch{~0u};
     };
 
     // NWIIU_RENDER_THREAD_VERIFY=1: content hash of the by-reference ranges
@@ -12670,7 +12724,7 @@ private:
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
             const auto* bytes = reinterpret_cast<const uint8_t*>(out->data() + params[4 + b]);
-            memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+            memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0); wgen::note_write(so.draw_address[b], so.draw_bytes[b], wgen::kSrcStreamOut);
         }
         const uint64_t t5 = cpprof::now_ns();
         so_in_stats_.land_ns += t5 - t4;
@@ -12812,6 +12866,8 @@ private:
             dd_ring_full_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - full_t0).count());
         }
+        // nxgen: the clock before any copy of this command (write_gen.h)
+        command.gen_epoch = gen_map_ != nullptr ? gen_map_->now() : ~0u;
         command.surface = false;
         command.event = event;
         command.state = state;
@@ -12860,6 +12916,7 @@ private:
 #endif
             if (live_snap_) command.snapshot_stats = std::exchange(snap_batch_, {});
             if (live_desc_) live_desc_end_frame();
+            if (gen_map_ != nullptr) gen_end_frame();
             command.invalidates = gx2_.take_texture_invalidates();
             command.recheck = gx2_.take_texture_recheck();
             std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
@@ -12961,6 +13018,9 @@ private:
         uint64_t planned_bytes = 0;
         // plan a range (copied at the next flush)
         note_stream_out_targets(event, state);
+        // nxgen: one consumer-completed read per command for the store
+        gen_index_hit_ = {};
+        if (gen_store_) gen_completed_ = live_ring_->completed();
         const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
             if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
             if (so_live_range(address, size)) {  // read live (NWIIU_STREAM_OUT_LIVE)
@@ -12971,6 +13031,11 @@ private:
                 size <= rthread::DescCache::kStride &&
                 live_desc_add(command, desc_first, address, static_cast<uint32_t>(size),
                               ticket, desc_done))
+                return;
+            // nxgen: an unchanged range is served from its retained copy
+            if (gen_store_ && kind >= wgen::kUblock && kind <= wgen::kVertex &&
+                (gen_cfg_.kinds & (1u << kind)) != 0 && size >= gen_cfg_.min_bytes &&
+                gen_add(command, kind, address, size, ticket))
                 return;
             if (!plan.empty() && plan.back().address == address && plan.back().size >= size)
                 return;  // same binding again
@@ -13094,6 +13159,93 @@ private:
         live_desc_mapped_.store(live_desc_->mapped(), std::memory_order_relaxed);
     }
 
+    // nxgen (write_gen.h), guest thread: serve one ublock / index / vertex
+    // range of the command with `ticket` from the retained store. true = the
+    // range is in command.snaps (fast mode); false = plan the copy as before
+    // (verify-only mode, store miss, fault).
+    bool gen_add(LiveCommand& command, uint32_t kind, uint32_t address, uint64_t size, uint64_t ticket) {
+        if (!gen_map_->usable()) return false;
+        const uint32_t gen = gen_map_->range_gen(address, size);  // before the copy
+        auto& memory = image_.memory;
+        const auto n = static_cast<uint32_t>(size);
+        const auto copy = [&](uint8_t* dest) {
+            if (const uint8_t* src = memory.fast_read_span(address, n)) std::memcpy(dest, src, n);
+            else memory.read_bytes(address, {dest, n}, 0);
+        };
+        bool hit = false, bad = false;
+        const uint64_t off = gen_store_->get(address, n, gen, ticket, gen_completed_, gen_cfg_.verify,
+                                             copy, &hit, &bad);
+        if (gen_cfg_.verify && (hit || bad)) wgen::KindCounters::inc(gen_guest_.checked[kind]);
+        if (bad) {
+            wgen::KindCounters::inc(gen_guest_.bad[kind]);
+            if (wgen::mismatch_log_slot())
+                std::fprintf(stderr, "nxgen-mismatch kind=%s addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                             wgen::kKindNames[kind], address, n, gen, wgen::address_class(address),
+                             static_cast<unsigned long long>(state_swap_for_log()));
+        }
+        if (hit) {
+            wgen::KindCounters::inc(gen_guest_.reuse[kind]);
+            wgen::KindCounters::inc(gen_guest_.reuse_bytes[kind], n);
+        } else {
+            wgen::KindCounters::inc(gen_guest_.fresh[kind]);
+            wgen::KindCounters::inc(gen_guest_.fresh_bytes[kind], n);
+        }
+        if (off == wgen::Store::kMiss || !gen_cfg_.fast) return false;
+        command.snaps.push_back({address, n, off});
+        if (kind == wgen::kIndex) gen_index_hit_ = {address, n, gen, gen_store_->bytes_at(off)};
+        return true;
+    }
+    uint64_t state_swap_for_log() const { return dd_swaps_; }
+    // Guest thread, at each swap: store housekeeping; every 300 swaps one
+    // "nxgen:" line (per frame: bumps by source, reuse vs fresh per kind,
+    // store traffic; cumulative: verify checks and mismatches per kind).
+    void gen_end_frame() {
+        if (gen_store_) gen_store_->end_frame(live_ring_->completed());
+        if (++gen_swaps_ % 300 != 0) return;
+        constexpr double kF = 300.0;
+        char text[1600];
+        int n = std::snprintf(text, sizeof text, "nxgen: swap=%llu mode=%s clock=%u bumps/f",
+                              static_cast<unsigned long long>(gen_swaps_),
+                              gen_cfg_.fast ? (gen_cfg_.verify ? "fast+verify" : "fast") : "verify",
+                              gen_map_->now());
+        // room left in `text` (0 once full or after an encoding error)
+        const auto room = [&]() -> size_t {
+            return n > 0 && static_cast<size_t>(n) < sizeof text ? sizeof text - n : 0;
+        };
+        for (uint32_t i = 0; i < wgen::kSources; ++i) {
+            const uint64_t v = gen_map_->bumps(static_cast<wgen::Source>(i));
+            if (v != gen_bumps_prev_[i] && room()) n += std::snprintf(text + n, room(), " %s=%.1f", wgen::kSourceNames[i], (v - gen_bumps_prev_[i]) / kF);
+            gen_bumps_prev_[i] = v;
+        }
+        // reuse / fresh: count and KB per frame since the last line
+        auto& prev = gen_prev_;
+        if (room()) n += std::snprintf(text + n, room(), " | kind(reuse/f,KB/f fresh/f,KB/f checked bad):");
+        for (uint32_t k = wgen::kUblock; k < wgen::kKinds; ++k) {
+            if ((gen_cfg_.kinds & (1u << k)) == 0) continue;
+            auto& c = k >= wgen::kTexture ? gen_render_ : gen_guest_;
+            const std::array<uint64_t, 4> now{c.reuse[k].load(std::memory_order_relaxed),
+                                              c.reuse_bytes[k].load(std::memory_order_relaxed),
+                                              c.fresh[k].load(std::memory_order_relaxed),
+                                              c.fresh_bytes[k].load(std::memory_order_relaxed)};
+            if (room()) n += std::snprintf(text + n, room(), " %s=%.1f,%.1f %.1f,%.1f %llu %llu", wgen::kKindNames[k], (now[0] - prev[k][0]) / kF,
+                (now[1] - prev[k][1]) / kF / 1024.0, (now[2] - prev[k][2]) / kF,
+                (now[3] - prev[k][3]) / kF / 1024.0,
+                static_cast<unsigned long long>(c.checked[k].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c.bad[k].load(std::memory_order_relaxed)));
+            prev[k] = now;
+        }
+        if (gen_store_) {
+            const auto st = gen_store_->take_stats();
+            if (room()) n += std::snprintf(text + n, room(), " | store mapped=%zu used_mb=%.1f fills/f=%.1f refills/f=%.1f misses/f=%.1f faults=%llu resets=%llu"
+                " scan(hit/fill per f)=%.1f/%.1f",
+                gen_store_->mapped(), gen_store_->used_bytes() / 1048576.0, st.fills / kF, st.refills / kF,
+                st.misses / kF, static_cast<unsigned long long>(st.faults),
+                static_cast<unsigned long long>(st.resets), gen_scan_hits_ / kF, gen_scan_fills_ / kF);
+            gen_scan_hits_ = gen_scan_fills_ = 0;
+        }
+        std::fprintf(stderr, "%s\n", text);
+    }
+
     // colour / depth buffer descriptors (GX2ColorBuffer 0x9C, GX2DepthBuffer
     // 0xAC) for every event, as the snapshot capture of NWIIU_ASYNC_RENDER
     // takes them (a clear and a later draw must read the same bytes).
@@ -13188,9 +13340,23 @@ private:
                                    live_snap_plan_.back().size >= index_bytes;
         const auto* indices = flush();
         drawprep::IndexRange range;
+        // nxgen: indices served from the retained store (same bytes); the scan
+        // result is memoised per (indices, count, type, base, generation)
+        const bool gen_index = copy_indices && !index_planned && gen_index_hit_.bytes != nullptr &&
+                               gen_index_hit_.address == draw.indices && gen_index_hit_.size >= index_bytes;
         if (draw.indexed) {
             if (index_planned && indices) {
                 range = rthread::scan_index_range(desc, indices);
+            } else if (gen_index) {
+                if (gen_scan_memo_.find(draw.indices, draw.count, desc.index_type, desc.offset,
+                                        gen_index_hit_.gen, range)) {
+                    ++gen_scan_hits_;
+                } else {
+                    range = rthread::scan_index_range(desc, gen_index_hit_.bytes);
+                    gen_scan_memo_.put(draw.indices, draw.count, desc.index_type, desc.offset,
+                                       gen_index_hit_.gen, range);
+                    ++gen_scan_fills_;
+                }
             } else if (draw.count != 0) {
                 // not copied (too large / overflow): the range from live bytes,
                 // as the renderer will read them
@@ -13340,6 +13506,7 @@ private:
         const bool trusted = queue_async &&
             ddfast::surface_trusted(dd_surface_trust_, streak, op.kind == Gx2SurfaceOp::Kind::query);
         LiveCommand& command = live_ring_->begin();
+        command.gen_epoch = gen_map_ != nullptr ? gen_map_->now() : ~0u;  // nxgen
         command.surface = true;
         command.so_inline = false;  // yarn2
         command.so_check.reset();
@@ -13476,6 +13643,7 @@ private:
                             mem_.check(&live_check_);
                         }
                         swap = command->event == Gx2Event::swap_scan_buffers;
+                        stream_cache_.set_gen_epoch(command->gen_epoch);  // nxgen
                         current_live_ = command;
                         current_view_ = &view;
                         current_ticket_ = live_ring_->completed() + 1;
@@ -13780,6 +13948,21 @@ private:
     // stage 2c (NWIIU_RENDER_THREAD_SNAP=1): arena of by-value draw inputs
     // (allocated by the guest thread, read by the render thread).
     std::unique_ptr<rthread::SnapArena> live_snap_;
+    // nxgen (write_gen.h, NWIIU_NX_GEN / NWIIU_NX_GEN_VERIFY): write generations
+    wgen::Config gen_cfg_{};
+    wgen::Map* gen_map_{};
+    bool gen_tex_on_{};
+    std::unique_ptr<wgen::Store> gen_store_;            // guest thread only
+    wgen::ScanMemo<drawprep::IndexRange> gen_scan_memo_;  // guest thread only
+    struct GenIndexHit {
+        uint32_t address{}, size{}, gen{};
+        const uint8_t* bytes{};
+    } gen_index_hit_{};                                 // guest thread only
+    uint64_t gen_completed_{}, gen_scan_hits_{}, gen_scan_fills_{}, gen_swaps_{};  // guest thread only
+    std::array<uint64_t, wgen::kSources> gen_bumps_prev_{};  // guest thread only
+    std::array<std::array<uint64_t, 4>, wgen::kKinds> gen_prev_{};  // guest thread only
+    wgen::KindCounters gen_guest_;   // guest side (ublock / index / vertex)
+    wgen::KindCounters gen_render_;  // render side (tex / span)
     std::vector<rthread::SnapView::Sorted> live_snap_sorted_;  // render thread only
     uint32_t live_snap_vtx_max_{1u << 20};
     bool snap_clock_off_{}, snap_batch_ranges_{};

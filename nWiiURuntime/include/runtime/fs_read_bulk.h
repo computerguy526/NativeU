@@ -11,6 +11,7 @@
 // memory without an arena, a memory trace env, or a range that would fault
 // takes the byte loop (same partial write and fault as before).
 
+#include "runtime/write_gen.h"
 #include "runtime/memory.h"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ inline void copy_to_guest(GuestMemory& memory, uint32_t dest, const uint8_t* dat
     for (size_t i = 0; i < n; ++i) {
         memory.write8(dest + static_cast<uint32_t>(i), data[i], pc);
     }
+    wgen::note_write(dest, n, wgen::kSrcFs);  // nxgen: the byte loop is not a bulk writer
 }
 
 // Reads up to `total` bytes from the stream's current position in chunks of

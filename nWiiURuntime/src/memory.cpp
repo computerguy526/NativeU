@@ -3,6 +3,7 @@
 #include "runtime/memory_watch.h"
 #include "runtime/gmem_census.h"
 #include "runtime/env_cache.h"
+#include "runtime/write_gen.h"
 
 #include <algorithm>
 #include <cstring>
@@ -16,6 +17,13 @@
 
 namespace nwii::runtime {
 namespace {
+// nxgen (write_gen.h): a bulk host write into guest memory bumps the write generation of its pages AFTER the bytes
+// are stored (also when the write faults part way), so a reader that sees the old generation copied the old bytes.
+struct GenNoteWrite {
+    uint32_t address;
+    uint64_t size;
+    ~GenNoteWrite() { wgen::note_write(address, size, wgen::kSrcMemWrite); }
+};
 // nxmem memory_commit.h: platform hook that backs arena ranges (Horizon). Default: none (Mac, Linux, tests).
 ArenaCommitHooks g_commit_hooks{};
 bool commit_on_touch() {
@@ -609,6 +617,8 @@ void GuestMemory::touch_page(uint32_t page_index) {
 }
 
 void GuestMemory::mark_written(uint32_t address, uint32_t size) {
+    // nxgen: checked_span writers (FS direct reads, lzma, scan copies) call this after their write
+    wgen::note_write(address, size, wgen::kSrcMemWrite);
     if (arena_ == nullptr || size == 0) {
         return;
     }
@@ -1063,6 +1073,7 @@ void GuestMemory::read_bytes(uint32_t address, std::span<uint8_t> output,
 
 void GuestMemory::write_bytes(uint32_t address,
                               std::span<const uint8_t> input, uint32_t pc) {
+    const GenNoteWrite gen_note{address, input.size()};
     if (flat_base_ != nullptr) {
         std::memcpy(mutable_flat() + address, input.data(), input.size());
         return;
@@ -1112,6 +1123,7 @@ bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
     }
     validate_range(source, count, pc, MemoryAccess::read);
     validate_range(destination, count, pc, MemoryAccess::write);
+    const GenNoteWrite gen_note{destination, count};
     if (count != 0) {
         mark_written(destination, count);
         std::memmove(arena_ + kAttrBytes + destination,
@@ -1139,6 +1151,7 @@ bool GuestMemory::write_bytes_bulk(uint32_t address,
     } catch (const GuestFault&) {
         return false;  // the byte loop reproduces the partial write + fault
     }
+    const GenNoteWrite gen_note{address, input.size()};
     if (arena_ == nullptr) {
         for (std::size_t copied = 0; copied < input.size();) {
             const uint32_t current = address + static_cast<uint32_t>(copied);
@@ -1156,6 +1169,7 @@ bool GuestMemory::write_bytes_bulk(uint32_t address,
 
 void GuestMemory::fill(uint32_t address, uint32_t size,
                        std::span<const uint8_t> pattern, uint32_t pc) {
+    const GenNoteWrite gen_note{address, size};
     if (external()) {
         if (size != 0 && pattern.empty()) {
             throw std::invalid_argument("guest memory fill pattern is empty");

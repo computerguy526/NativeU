@@ -62,6 +62,7 @@
 #include <string_view>
 #include <vector>
 #include <cmath>
+#include "runtime/write_gen.h"
 #include <chrono>
 #include <thread>
 
@@ -3756,6 +3757,7 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
                 }
                 memory_.write32(dst + i * 4, v, cpu.pc);
             }
+            wgen::note_write(dst, uint64_t{count} * 4, wgen::kSrcDma);  // nxgen
             cpu.gpr[3] = 0;
             cpu.gpr[4] = 1;
             return HleAction::return_to_lr;
@@ -3766,6 +3768,7 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
             for (uint32_t i = 0; i < cpu.gpr[5]; ++i) {
                 memory_.write32(dst + i * 4, pattern, cpu.pc);
             }
+            wgen::note_write(dst, uint64_t{cpu.gpr[5]} * 4, wgen::kSrcDma);  // nxgen
             cpu.gpr[3] = 0;
             cpu.gpr[4] = 1;
             return HleAction::return_to_lr;
@@ -5724,6 +5727,13 @@ runtime.register_handler(
                 } catch (const GuestFault&) {
                     return HleAction::return_to_lr;
                 }
+            }
+            // nxgen (write_gen.h): the title's "the GPU may read this now"
+            // notification. No usable range = everything may have changed.
+            if (size == 0xFFFFFFFFu || size == 0) {
+                wgen::note_all(wgen::kSrcGx2InvalAll);
+            } else {
+                wgen::note_write(buffer, size, wgen::kSrcGx2Inval);
             }
             const uint32_t aligned = (size == 0xFFFFFFFFu)
                                          ? size
