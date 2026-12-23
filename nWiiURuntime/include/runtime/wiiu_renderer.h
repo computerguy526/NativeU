@@ -317,6 +317,9 @@ public:
             if (gen_cfg_.has(wgen::kSpan))
                 stream_cache_.set_gen(gen_map_, gen_cfg_.fast, gen_cfg_.verify, &gen_render_);
             gen_tex_on_ = gen_cfg_.has(wgen::kTexture);
+            if (wgen::parse_flag(std::getenv("NWIIU_NX_GEN_WHO"))) gen_map_->enable_who();  // nxL1 diag
+            if (gen_cfg_.has(wgen::kShader))  // nxL1: only with NWIIU_SHADER_MEMO (resolve is its only caller)
+                shader_memo_.set_gen(gen_map_, gen_cfg_.fast, gen_cfg_.verify, &gen_render_);
             char kinds[96] = "";
             for (uint32_t k = wgen::kUblock; k < wgen::kKinds; ++k) {
                 if ((gen_cfg_.kinds & (1u << k)) == 0) continue;
@@ -13191,6 +13194,7 @@ private:
         } else {
             wgen::KindCounters::inc(gen_guest_.fresh[kind]);
             wgen::KindCounters::inc(gen_guest_.fresh_bytes[kind], n);
+            if (gen_map_->who_enabled()) ++gen_who_[kind][gen_map_->range_who(address, size)];  // nxL1 diag
         }
         if (off == wgen::Store::kMiss || !gen_cfg_.fast) return false;
         command.snaps.push_back({address, n, off});
@@ -13236,6 +13240,18 @@ private:
                 static_cast<unsigned long long>(c.checked[k].load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c.bad[k].load(std::memory_order_relaxed)));
             prev[k] = now;
+        }
+        if (gen_map_->who_enabled()) {  // nxL1 diag: fresh guest-side ranges by the source of their newest bump
+            if (room()) n += std::snprintf(text + n, room(), " | who(fresh/f by source):");
+            for (uint32_t k = wgen::kUblock; k <= wgen::kVertex; ++k) {
+                if (room()) n += std::snprintf(text + n, room(), " %s", wgen::kKindNames[k]);
+                for (uint32_t i = 0; i <= wgen::kSources; ++i) {
+                    if (gen_who_[k][i] != 0 && room())
+                        n += std::snprintf(text + n, room(), ":%s=%.1f",
+                                           i < wgen::kSources ? wgen::kSourceNames[i] : "never", gen_who_[k][i] / kF);
+                    gen_who_[k][i] = 0;
+                }
+            }
         }
         if (gen_store_) {
             const auto st = gen_store_->take_stats();
@@ -13647,6 +13663,7 @@ private:
                         }
                         swap = command->event == Gx2Event::swap_scan_buffers;
                         stream_cache_.set_gen_epoch(command->gen_epoch);  // nxgen
+                        shader_memo_.set_gen_epoch(command->gen_epoch);  // nxL1
                         current_live_ = command;
                         current_view_ = &view;
                         current_ticket_ = live_ring_->completed() + 1;
@@ -13965,6 +13982,7 @@ private:
     std::array<uint64_t, wgen::kSources> gen_bumps_prev_{};  // guest thread only
     std::array<uint64_t, wgen::kInvModeMask + 1> gen_inv_prev_{};  // guest thread only (nxgen2)
     std::array<std::array<uint64_t, 4>, wgen::kKinds> gen_prev_{};  // guest thread only
+    std::array<std::array<uint64_t, wgen::kSources + 1>, wgen::kKinds> gen_who_{};  // guest thread only (nxL1 diag)
     wgen::KindCounters gen_guest_;   // guest side (ublock / index / vertex)
     wgen::KindCounters gen_render_;  // render side (tex / span)
     std::vector<rthread::SnapView::Sorted> live_snap_sorted_;  // render thread only

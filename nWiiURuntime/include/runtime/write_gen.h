@@ -27,11 +27,16 @@
 //                          is still checked and a mismatch falls back to a
 //                          fresh copy / hash (safe, slower).
 //   NWIIU_NX_GEN_KINDS     comma list of ublock,index,vertex,tex,span or all.
+//                          nxL1: "shader" (never implied by all) keys the per-program
+//                          shader hash memo by write generation: a draw whose shader
+//                          descriptors and programs did not move reads no guest word.
 //                          Default fast: index,vertex,tex,span (ublock only after
 //                          a verify table with 0 ublock mismatches); verify: all.
 //   NWIIU_NX_GEN_MB        retained-copy store, MiB (default 16; taken from the
 //                          snapshot arena when NWIIU_RENDER_THREAD_SNAP_MB is unset)
 //   NWIIU_NX_GEN_MIN       smallest range served by the store (default 256 B)
+//   NWIIU_NX_GEN_WHO=1     nxL1 diag: per kind, which bump source moved the ranges that
+//                          could not be reused ("who(fresh/f by source)" on the nxgen line).
 //   NWIIU_NX_GEN_INVAL     which GX2Invalidate calls bump (nxgen2, see inval_action):
 //                          unset/"all" = every call (no range = everything, the
 //                          nxgen behaviour); "narrow" = only CPU-mode calls (bit
@@ -119,10 +124,13 @@ enum Kind : uint32_t {
     kVertex = 4,
     kTexture = 5,  // render side: texture image content signature
     kSpan = 6,     // render side: vertex span signature (StreamCache)
-    kKinds = 7
+    // nxL1: render side, per-program shader content hash (drawprep::ShaderMemo).
+    // Not part of "all" (kAllKinds): named explicitly, e.g. NWIIU_NX_GEN_KINDS=all,shader.
+    kShader = 7,
+    kKinds = 8
 };
 inline constexpr const char* kKindNames[kKinds] = {"texdesc", "sampler", "ublock", "index",
-                                                   "vertex", "tex", "span"};
+                                                   "vertex", "tex", "span", "shader"};
 inline constexpr uint32_t bit(Kind k) { return 1u << k; }
 inline constexpr uint32_t kDefaultFastKinds = bit(kIndex) | bit(kVertex) | bit(kTexture) | bit(kSpan);
 inline constexpr uint32_t kAllKinds = bit(kUblock) | bit(kIndex) | bit(kVertex) | bit(kTexture) | bit(kSpan);
@@ -209,9 +217,39 @@ public:
         const uint64_t end = std::min<uint64_t>(uint64_t{address} + size, uint64_t{1} << 32);
         const uint64_t first = address >> kPageShift, last = (end - 1) >> kPageShift;
         for (uint64_t p = first; p <= last; ++p) raise(pages_[p], g);
+        if (who_) {  // nxL1 diag: last source per page (racy by design, a census)
+            for (uint64_t p = first; p <= last; ++p) who_[p].store(src, std::memory_order_relaxed);
+        }
         bumps_[src].fetch_add(1, std::memory_order_relaxed);
         pages_bumped_.fetch_add(last - first + 1, std::memory_order_relaxed);
         return g;
+    }
+    // nxL1 diag NWIIU_NX_GEN_WHO=1: remember which source bumped each page last,
+    // so a range that is never reused can name its writer (range_who). Call
+    // before any bump is of interest; 1 byte per page (1 MiB), only when on.
+    void enable_who() {
+        if (!who_) {
+            who_.reset(new std::atomic<uint8_t>[kPages]);
+            for (uint64_t p = 0; p < kPages; ++p) who_[p].store(kSources, std::memory_order_relaxed);
+        }
+    }
+    bool who_enabled() const { return who_ != nullptr; }
+    // Source of the newest bump over the range: kSrcGx2InvalAll when a bump-all
+    // is the newest, kSources when never bumped or the census is off.
+    uint8_t range_who(uint32_t address, uint64_t size) const {
+        if (!who_ || size == 0) return kSources;
+        uint32_t g = all_.load(std::memory_order_acquire);
+        uint8_t who = g != 0 ? uint8_t{kSrcGx2InvalAll} : uint8_t{kSources};
+        const uint64_t end = std::min<uint64_t>(uint64_t{address} + size, uint64_t{1} << 32);
+        const uint64_t first = address >> kPageShift, last = (end - 1) >> kPageShift;
+        for (uint64_t p = first; p <= last; ++p) {
+            const uint32_t pg = pages_[p].load(std::memory_order_acquire);
+            if (pg > g) {
+                g = pg;
+                who = who_[p].load(std::memory_order_relaxed);
+            }
+        }
+        return who;
     }
     // Everything may have changed (GX2Invalidate with no usable range).
     uint32_t bump_all(Source src) {
@@ -272,6 +310,7 @@ private:
         }
     }
     std::unique_ptr<std::atomic<uint32_t>[]> pages_;
+    std::unique_ptr<std::atomic<uint8_t>[]> who_;  // nxL1 diag (null = off)
     std::atomic<uint32_t> clock_{1};  // generation 0 = never written since start
     std::atomic<uint32_t> all_{0};
     std::atomic<uint64_t> bumps_[kSources]{};
