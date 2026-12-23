@@ -4,6 +4,7 @@
 // first hardware try 2026-12-22 left three 0-byte logs). Pure helpers here (host-tested); the writer is nx::boot_mark.
 #pragma once
 
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -52,4 +53,26 @@ inline bool enabled_from(const char* value) {
     return !(value[0] == '0' || (value[0] == 'o' && value[1] == 'f' && value[2] == 'f'));
 }
 
+// nxrcpu NWIIU_RCPU_MALLINFO_S=<s> (default 0 = legacy, every caller walks the heap): newlib mallinfo() walks the
+// whole heap under the malloc lock (hw21/hw22 hub: __malloc_update_mallinfo 2.5-2.8 % of the render thread, which
+// runs the beat and the boot/LOAD-BOOST marks); with a period the walk runs at most once per period and callers get
+// the cached numbers (log lines only; the memory governor keeps its own sampling).
+inline uint32_t mallinfo_period_s(const char* v) {
+    if (v == nullptr) return 0;
+    const long n = std::strtol(v, nullptr, 10);
+    return n <= 0 ? 0u : n > 3600 ? 3600u : static_cast<uint32_t>(n);
+}
+struct HeapInfoCache {
+    uint64_t last_tick = 0;
+    bool valid = false;
+    // true = walk the heap now (and remember `now`), false = use the cached value.
+    bool refresh(uint64_t now, uint64_t period_ticks) {
+        if (period_ticks == 0 || !valid || now - last_tick >= period_ticks) {
+            last_tick = now;
+            valid = true;
+            return true;
+        }
+        return false;
+    }
+};
 }  // namespace nwii::nx::bootlog

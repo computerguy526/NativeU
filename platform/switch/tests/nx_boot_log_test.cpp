@@ -47,6 +47,17 @@ int main() {
     // env switch
     require(enabled_from(nullptr) && enabled_from("") && enabled_from("1") && enabled_from("on"), "on");
     require(!enabled_from("0") && !enabled_from("off"), "off");
+    // nxrcpu NWIIU_RCPU_MALLINFO_S
+    require(mallinfo_period_s(nullptr) == 0 && mallinfo_period_s("0") == 0 && mallinfo_period_s("-3") == 0 &&
+                mallinfo_period_s("30") == 30 && mallinfo_period_s("99999") == 3600, "mallinfo period parse");
+    {
+        HeapInfoCache c;
+        require(c.refresh(5, 0) && c.refresh(5, 0) && c.refresh(6, 0), "period 0: always walk (legacy)");
+        HeapInfoCache d;
+        require(d.refresh(100, 50), "first call walks");
+        require(!d.refresh(120, 50) && !d.refresh(149, 50), "inside the period: cached");
+        require(d.refresh(150, 50) && !d.refresh(151, 50), "period elapsed: walk again, then cached");
+    }
     std::puts("nx_boot_log_test OK");
     return 0;
 }
