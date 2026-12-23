@@ -49,6 +49,24 @@ void test_write_format() {
     std::filesystem::remove(path);
 }
 
+// nxcode: a rename that cannot replace the target (Horizon sdmc; here an
+// empty directory in the way) removes it and retries, so later snapshots
+// reach <path> instead of staying in <path>.tmp.
+void test_write_replaces_when_rename_cannot() {
+    ExecProfile p;
+    p.hit(0x02000008u);
+    const auto path = std::filesystem::temp_directory_path() / "nwiiu_exec_profile_replace.txt";
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directory(path);
+    test::require(p.write(path), "written over the blocker");
+    test::require(std::filesystem::is_regular_file(path) && read_text(path) == "02000008 1\n",
+                  "the snapshot is at <path>");
+    test::require(!std::filesystem::exists(path.string() + ".tmp"), "no temporary left behind");
+    p.hit(0x02000008u);
+    test::require(p.write(path) && read_text(path) == "02000008 2\n", "a second snapshot replaces the first");
+    std::filesystem::remove(path);
+}
+
 void test_periodic_write_waits_for_the_clock() {
     ExecProfile p;
     const auto path = std::filesystem::temp_directory_path() / "nwiiu_exec_profile_period.txt";
@@ -78,5 +96,6 @@ int main() {
     test_counts_and_entries();
     test_write_format();
     test_periodic_write_waits_for_the_clock();
+    test_write_replaces_when_rename_cannot();
     return 0;
 }

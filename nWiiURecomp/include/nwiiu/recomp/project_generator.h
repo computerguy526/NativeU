@@ -108,6 +108,14 @@ struct ProjectOptions {
     // and hot_order.elf.txt (the same order as ELF symbol names), and the
     // listed blocks carry NWII_HOT_BLOCK. Empty = unchanged output.
     std::vector<uint32_t> hot_order;
+    // --hot-tiers (nxcode): hot_order_tiers[i] = tier of hot_order[i] (the
+    // third column of wiiu_hot_order.py output). Tiers 0 and 1 carry
+    // NWII_HOT_BLOCK (O2 + block partition on GCC) and are listed, in order,
+    // in hot_sections.ld (an ELF `ld --section-ordering-file` body that packs
+    // them at the start of .text); tier 2+ carry NWII_WARM_BLOCK (attribute
+    // hot only: .text.hot.*, size-optimised as before). Empty = every listed
+    // block is tier 0 and no hot_sections.ld is written (the hotcold output).
+    std::vector<uint8_t> hot_order_tiers;
 };
 
 // One generated file: path relative to the project directory, contents.

@@ -23,7 +23,7 @@ constexpr std::string_view kUsage =
     "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]bail-miss] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
-    "[--[no-]hot-layout] [--hot-order <pcs.txt>] "
+    "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
     "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
@@ -385,6 +385,66 @@ int main() {
             test::require(hz_code == 0 && hz_out.find(" hot-order=0/1\n") != std::string::npos &&
                               tree_bytes(temp.path() / "hot-zero") == tree_bytes(by_flags),
                           "a list without recompiled blocks leaves the output unchanged");
+            // nxcode --hot-tiers: the third column picks the mark (tiers 0/1
+            // NWII_HOT_BLOCK, 2+ NWII_WARM_BLOCK) and hot_sections.ld lists
+            // tiers 0/1 in file order; tier 2 stays out of it. Without the
+            // flag the same file gives the untiered hotcold output.
+            const auto tiered = temp.path() / "hot-tiers.txt";
+            {
+                std::ofstream out(tiered);
+                out << "# PC ppm tier\n02000014 500000 0\n0FFFFFF0 1 0\n02000000 300000 1\n"
+                       "0200000C 10 2\n02000014 9 2\n";
+            }
+            const std::string tiered_argument = tiered.string();
+            const auto ht = temp.path() / "hot-tiered";
+            const auto [ht_code, ht_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", tiered_argument,
+                     "--hot-tiers"},
+                    ht);
+            test::require(ht_code == 0 &&
+                              ht_out.find(" hot-order=3/5 hot-tiers=on\n") != std::string::npos,
+                          "--hot-tiers reported: " + ht_out);
+            const auto ht_tree = tree_bytes(ht);
+            test::require(ht_tree.at("hot_sections.ld") ==
+                              "  *(.text.hot.recomp_02000014)\n  *(.text.hot.recomp_02000000)\n",
+                          "hot_sections.ld = tiers 0/1 in listed order: " +
+                              ht_tree.at("hot_sections.ld"));
+            test::require(ht_tree.at("hot_order.elf.txt") ==
+                              "recomp_02000014\nrecomp_02000000\nrecomp_0200000C\n",
+                          "ELF order keeps every tier");
+            const std::string& tshard = ht_tree.at("block_0000.cpp");
+            test::require(
+                tshard.find("extern \"C\" NWII_HOT_BLOCK void recomp_02000014(") != std::string::npos &&
+                    tshard.find("extern \"C\" NWII_HOT_BLOCK void recomp_02000000(") !=
+                        std::string::npos &&
+                    tshard.find("extern \"C\" NWII_WARM_BLOCK void recomp_0200000C(") !=
+                        std::string::npos &&
+                    tshard.find("extern \"C\" void recomp_02000004(") != std::string::npos,
+                "tiers 0/1 hot, tier 2 warm, unlisted plain");
+            const auto [hu_code, hu_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", tiered_argument},
+                    temp.path() / "hot-untiered");
+            const auto hu_tree = tree_bytes(temp.path() / "hot-untiered");
+            test::require(hu_code == 0 && hu_tree.count("hot_sections.ld") == 0 &&
+                              hu_tree.at("block_0000.cpp").find("NWII_WARM_BLOCK") ==
+                                  std::string::npos,
+                          "without --hot-tiers the tier column is ignored");
+            const auto bad = temp.path() / "hot-bad.txt";
+            {
+                std::ofstream out(bad);
+                out << "02000000\n";
+            }
+            const std::string bad_argument = bad.string();
+            const auto [hb_code, hb_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--hot-order", bad_argument, "--hot-tiers"},
+                    temp.path() / "hot-bad");
+            test::require(hb_code != 0, "--hot-tiers refuses a list without the tier column");
+            const auto [hn2_code, hn2_out] =
+                run(fixture_profile, {"--chain-blocks", "--hot-tiers"}, temp.path() / "hot-noorder");
+            test::require(hn2_code != 0, "--hot-tiers needs --hot-order");
         }
 
         // wwhd2 --interpreter-only: reported, no shard emitted, the rest of

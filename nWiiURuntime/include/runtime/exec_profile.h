@@ -72,6 +72,15 @@ public:
         }
         std::error_code ec;
         std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            // nxcode: Horizon's sdmc rename does not replace an existing file
+            // (only the first snapshot reached <path>, later ones stayed in
+            // .tmp). Remove and retry; POSIX never gets here.
+            std::error_code removed;
+            std::filesystem::remove(path, removed);
+            ec.clear();
+            std::filesystem::rename(tmp, path, ec);
+        }
         return !ec;
     }
 
