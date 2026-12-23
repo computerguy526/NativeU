@@ -434,7 +434,17 @@ public:
                                  dd_mode_, static_cast<unsigned>(live_surf_async_));
                 gx2_.set_render_live_dd([this] { dd_fence(); }, dd_mode_ != 0);
                 // gx2async NWIIU_DD_SWAP=1 (=3 only): the swap fence keeps one frame in flight
-                dd_swap_ = dd_mode_ == 3 && ddfast::parse_swap(NWII_CACHED_GETENV("NWIIU_DD_SWAP"));
+                // nxsync NWIIU_DD_PIPE=1 (=3 only, switches DD_SWAP on): no dequeue wait at DrawDone
+                dd_pipe_ = dd_mode_ == 3 && ddfast::parse_pipe(NWII_CACHED_GETENV("NWIIU_DD_PIPE"));
+                if (dd_pipe_)
+                    std::fprintf(stderr, "DD-PIPE on: DrawDone waits only for guest-visible commands, swap keeps one frame in flight\n");
+                else if (ddfast::parse_pipe(NWII_CACHED_GETENV("NWIIU_DD_PIPE")))
+                    std::fprintf(stderr, "DD-PIPE off: needs NWIIU_DD_FAST=3 in effect (mode=%d)\n", dd_mode_);
+                if (const char* d = NWII_CACHED_GETENV("NWIIU_RT_DELAY_US")) {
+                    rt_delay_us_ = static_cast<uint32_t>(std::min<unsigned long>(std::strtoul(d, nullptr, 10), 100000));
+                    if (rt_delay_us_ != 0) std::fprintf(stderr, "RT-DELAY on: %u us per draw on the render thread (diag)\n", rt_delay_us_);
+                }
+                dd_swap_ = dd_mode_ == 3 && (dd_pipe_ || ddfast::parse_swap(NWII_CACHED_GETENV("NWIIU_DD_SWAP")));
                 if (dd_swap_) {
                     gx2_.set_render_live_dd_swap([this] { dd_swap_fence(); });
                     std::fprintf(stderr, "DD-SWAP on: swap waits for the previous frame + guest-visible commands\n");
@@ -12679,7 +12689,7 @@ private:
                 live_wait(now, rthread::kFenceDrawDone);
             }
         }
-        const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now, dd_so_sync_);
+        const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now, dd_so_sync_, dd_pipe_);
         const ddfast::Outcome outcome = ddfast::classify(plan, live_ring_->completed(), now,
                                                          plan.take != 0 ? live_ring_->taken() : 0);
         uint64_t waited = 0, take_waited = 0;
@@ -12717,7 +12727,7 @@ private:
         }
         uint64_t ticket = now;
         if (!savestate::armed())
-            ticket = ddfast::swap_ticket(dd_tracker_.plan(dd_mode_, now, dd_so_sync_), dd_swap_base_, now);
+            ticket = ddfast::swap_ticket(dd_tracker_.plan(dd_mode_, now, dd_so_sync_, dd_pipe_), dd_swap_base_, now);
         if (live_ring_->completed() < ticket) live_wait(ticket, rthread::kFenceSwap);
         const uint64_t done = live_ring_->completed();
         ++dd_swap_calls_;
@@ -12753,8 +12763,15 @@ private:
                           static_cast<unsigned long long>(dd_trusted_mispredicts_.load(std::memory_order_relaxed)));
             if (m2 > 0) n += m2;
         }
+        if (n > 0 && static_cast<size_t>(n) < sizeof text) {
+            const int m = std::snprintf(text + n, sizeof text - n, " ring_full=%.2f,%.2fms",
+                                        dd_ring_full_n_ / 300.0, dd_ring_full_ns_ / 300.0 / 1e6);
+            if (m > 0) n += m;
+            dd_ring_full_n_ = dd_ring_full_ns_ = 0;
+        }
         if (dd_swap_ && n > 0 && static_cast<size_t>(n) < sizeof text) {
-            const int m = std::snprintf(text + n, sizeof text - n, " dd_swap: overlap=%.2f/f inflight_avg=%.1f",
+            const int m = std::snprintf(text + n, sizeof text - n, " dd_swap%s: overlap=%.2f/f inflight_avg=%.1f",
+                                        dd_pipe_ ? "+pipe" : "",
                                         dd_swap_calls_ ? static_cast<double>(dd_swap_overlap_) / dd_swap_calls_ : 0.0,
                                         dd_swap_overlap_ ? static_cast<double>(dd_swap_inflight_) / dd_swap_overlap_ : 0.0);
             if (m > 0) n += m;
@@ -12781,7 +12798,15 @@ private:
             else if (event == Gx2Event::draw && state.stream_out.draw_mask != 0)
                 so_inline = so_inline_job(state, so_check);
         }
+        // nxsync: guest time lost to a full ring (back pressure), DD-FAST line ring_full=
+        const bool ring_full = live_ring_->submitted() - live_ring_->completed() >= live_ring_->capacity();
+        const auto full_t0 = ring_full ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         LiveCommand& command = live_ring_->begin();
+        if (ring_full) {
+            ++dd_ring_full_n_;
+            dd_ring_full_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - full_t0).count());
+        }
         command.surface = false;
         command.event = event;
         command.state = state;
@@ -13456,6 +13481,12 @@ private:
                                     std::chrono::steady_clock::now() - start).count()));
                         }
                         execute(command->event, command->state, nullptr);
+                        // nxsync NWIIU_RT_DELAY_US (diag, rig only): a slower render thread per draw, to model
+                        // the Switch's render/guest ratio on a fast host (Ryujinx rig: take waits ~0)
+                        if (rt_delay_us_ != 0 && command->event == Gx2Event::draw) {
+                            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(rt_delay_us_);
+                            while (std::chrono::steady_clock::now() < until) rthread::cpu_relax();
+                        }
                         mem_.overlay(nullptr);
                         current_live_ = nullptr;
                         current_view_ = nullptr;
@@ -13709,6 +13740,9 @@ private:
     int dd_mode_{};
     bool dd_so_sync_{};  // ddcemu NWIIU_DD_SO_SYNC
     bool dd_swap_{};     // gx2async NWIIU_DD_SWAP
+    bool dd_pipe_{};     // nxsync NWIIU_DD_PIPE
+    uint32_t rt_delay_us_{};  // nxsync NWIIU_RT_DELAY_US (diag)
+    uint64_t dd_ring_full_n_{}, dd_ring_full_ns_{};  // nxsync: guest waits on a full ring
     uint64_t dd_swap_base_{}, dd_swap_last_now_{~uint64_t{0}};
     uint64_t dd_prev_swap_ticket_{}, dd_swap_calls_{}, dd_swap_overlap_{}, dd_swap_inflight_{};
     ddfast::Tracker dd_tracker_;

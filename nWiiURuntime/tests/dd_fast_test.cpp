@@ -148,6 +148,7 @@ struct Model {
     ddfast::Tracker tracker;
     int mode{};
     bool so_sync{};
+    bool pipe{};  // nxsync NWIIU_DD_PIPE
     uint64_t submitted() const { return cmds.size(); }
     uint64_t queue(int reason) {
         cmds.push_back({reason});
@@ -162,7 +163,7 @@ struct Model {
     void take_next() { taken = std::min<uint64_t>(submitted(), std::max(taken, completed) + 1); }
     // GX2DrawDone: returns the ticket waited for (0 = no wait needed)
     uint64_t draw_done(ddfast::Stats* st = nullptr) {
-        const auto plan = tracker.plan(mode, submitted(), so_sync);
+        const auto plan = tracker.plan(mode, submitted(), so_sync, pipe);
         const auto out = ddfast::classify(plan, completed, submitted(), taken);
         uint64_t waited = 0;
         if (out != ddfast::Outcome::fast) {
@@ -176,7 +177,7 @@ struct Model {
     // gx2async NWIIU_DD_SWAP: wait for the previous swap + guest-visible commands, then queue the swap
     uint64_t prev_swap{};
     uint64_t swap_async() {
-        const auto plan = tracker.plan(mode, submitted(), so_sync);
+        const auto plan = tracker.plan(mode, submitted(), so_sync, pipe);
         const uint64_t t = ddfast::swap_ticket(plan, prev_swap, submitted());
         if (completed < t) completed = t;
         taken = std::max(taken, completed);
@@ -548,6 +549,208 @@ void test_dd_swap() {
 }
 }  // namespace
 
+// nxsync NWIIU_DD_PIPE: DrawDone never waits for the dequeue, only for
+// guest-visible commands; the swap keeps at most one frame in flight.
+void test_dd_pipe_plan() {
+    test::require(ddfast::parse_pipe("1") && !ddfast::parse_pipe("0") && !ddfast::parse_pipe(nullptr) &&
+                      !ddfast::parse_pipe("") && !ddfast::parse_pipe("10"), "DD_PIPE parse");
+    ddfast::Tracker t;
+    auto p = t.plan(3, 10, false, true);
+    test::require(p.ticket == 0 && p.reason == -1 && p.take == 0, "pipe, nothing visible: no wait at all");
+    test::require(ddfast::classify(p, 0, 10, 0) == ddfast::Outcome::fast, "pipe: nothing dequeued is still fast");
+    test::require(t.plan(1, 10, false, true).take == 0 && t.plan(0, 10, false, true).ticket == 10,
+                  "pipe changes nothing below =3 (mode 0 still drains)");
+    t.note(ddfast::kSo, 9);
+    test::require(t.plan(3, 10, false, true).ticket == 0, "pipe: stream-out stays GPU-only");
+    test::require(t.plan(3, 10, true, true).ticket == 9, "pipe + DD_SO_SYNC: stream-out waits for execution");
+    const int kinds[] = {ddfast::kSurface, ddfast::kQuery, ddfast::kLiveRead};
+    for (int k : kinds) {
+        ddfast::Tracker u;
+        u.note(k, 6);
+        p = u.plan(3, 10, false, true);
+        test::require(p.ticket == 6 && p.reason == k && p.take == 0, "pipe: visible kinds still wait for execution");
+        test::require(ddfast::classify(p, 5, 10, 10) == ddfast::Outcome::partial, "pending visible: partial");
+        test::require(ddfast::classify(p, 6, 10, 6) == ddfast::Outcome::fast, "visible done: fast, rest in flight");
+    }
+}
+
+void test_dd_pipe_random() {
+    std::mt19937 rng(2312);
+    uint64_t dd_inflight = 0, swap_overlap = 0;
+    for (int iter = 0; iter < 400; ++iter) {
+        Model m;
+        m.mode = 3;
+        m.pipe = true;
+        m.so_sync = iter % 7 == 0;
+        for (int step = 0; step < 300; ++step) {
+            const int dice = static_cast<int>(rng() % 100);
+            if (dice < 50) m.queue(-1);
+            else if (dice < 58) m.queue(ddfast::kSo);
+            else if (dice < 62) m.queue(ddfast::kSurface);
+            else if (dice < 64) m.queue(ddfast::kQuery);
+            else if (dice < 66) m.queue(ddfast::kLiveRead);
+            else if (dice < 76) m.render(rng() % 6);
+            else if (dice < 79) m.take_next();
+            else if (dice < 90) {
+                const uint64_t taken_before = m.taken, done_before = m.completed;
+                m.draw_done();
+                test::require(m.visible_done(3), "pipe: every guest-visible command done at DrawDone return");
+                test::require(m.taken == std::max(taken_before, m.completed), "pipe: no dequeue forced beyond execution");
+                test::require(m.completed >= done_before, "monotonic");
+                if (m.completed < m.submitted()) ++dd_inflight;
+            } else {
+                const uint64_t prev = m.prev_swap, now = m.submitted();
+                m.swap_async();
+                test::require(m.completed >= std::min(prev, now), "pipe swap: previous frame done");
+                test::require(m.visible_done(3), "pipe swap: guest-visible done");
+                test::require(m.swaps_pending() <= 1, "pipe: at most one frame in flight");
+                if (m.completed < now) ++swap_overlap;
+            }
+        }
+    }
+    test::require(dd_inflight > 0 && swap_overlap > 0, "pipe: DrawDone and swap return with work in flight");
+}
+
+// Timeline model (synthetic Switch-like frames): the guest builds a frame for
+// G ms with K draws, calls GX2DrawDone at its end (the one non-fast call per
+// frame on hw22), then swaps; the render thread needs R ms per frame and
+// executes in order. Readback frames queue a guest-visible surface op the
+// guest reads after the DrawDone (that DrawDone drains in both modes).
+// Checks: <= 1 frame in flight at every swap return, pipe never slower,
+// steady pipe frame ~ max(G, R) vs =3 ~ G + render tail.
+struct TimelineResult { double total_ms{}; double max_frames_in_flight{}; };
+TimelineResult timeline(bool pipe, const std::vector<double>& G, const std::vector<double>& R,
+                        const std::vector<bool>& readback) {
+    // Render thread executes frame f's commands in [rs[f], re[f]]; commands
+    // inside a frame finish linearly; the guest clock advances by waits.
+    TimelineResult out;
+    double guest = 0, render_free = 0;
+    std::vector<double> frame_end(G.size(), 0);
+    for (size_t f = 0; f < G.size(); ++f) {
+        const double start = guest;
+        guest += G[f];  // record everything (commands arrive spread over G; render can start at `start`)
+        // render: starts when free and when the frame's first command exists; cannot finish
+        // before the guest queued the last command
+        const double rs = std::max(render_free, start);
+        const double re = std::max(rs + R[f], guest);
+        // GX2DrawDone at the end of the frame
+        if (readback[f]) {
+            // the surface op is the last command before DrawDone: executed only at re
+            guest = std::max(guest, re);  // (readback correctness itself: test_dd_pipe_threads)
+        } else if (!pipe) {
+            guest = std::max(guest, re);  // =3: wait until everything is dequeued (~ executed, inflight 1)
+        }
+        // swap: =3 drains (already empty); pipe waits for the previous frame's swap executed
+        if (pipe) {
+            if (f > 0) guest = std::max(guest, frame_end[f - 1]);
+        } else {
+            guest = std::max(guest, re);
+        }
+        frame_end[f] = re;
+        render_free = re;
+        // frames still rendering when this swap returns (frame f counts once queued)
+        double in_flight = 0;
+        for (size_t k = 0; k <= f; ++k) in_flight += frame_end[k] > guest ? 1 : 0;
+        out.max_frames_in_flight = std::max(out.max_frames_in_flight, in_flight);
+    }
+    out.total_ms = std::max(guest, render_free);
+    return out;
+}
+
+void test_dd_pipe_timeline() {
+    // hub-like (hw22 3900 row): guest ~110 ms, render ~100 ms busy; render lags at the DrawDone
+    const size_t n = 60;
+    std::vector<double> G(n, 110), R(n, 100);
+    std::vector<bool> rb(n, false);
+    // render cannot start before ~20 % of the guest frame is queued: model a 20 ms tail
+    // by making render 130 ms in alternate frames (load bumps) and readbacks every 10th
+    for (size_t i = 0; i < n; ++i) { if (i % 3 == 0) R[i] = 130; if (i % 10 == 9) rb[i] = true; }
+    const auto base = timeline(false, G, R, rb), pipe = timeline(true, G, R, rb);
+    test::require(pipe.max_frames_in_flight <= 1.0, "pipe: at most one frame in flight at a swap return");
+    test::require(pipe.total_ms < base.total_ms, "pipe: faster than =3 when render and guest are close");
+    double sum_max = 0;
+    for (size_t i = 0; i < n; ++i) sum_max += std::max(G[i], R[i]);
+    test::require(pipe.total_ms <= sum_max * 1.15 + 130, "pipe: frame time ~ max(guest, render) + readback drains");
+    // render-bound and guest-bound extremes: pipe never slower
+    std::mt19937 rng(9);
+    for (int it = 0; it < 200; ++it) {
+        std::vector<double> g(40), r(40);
+        std::vector<bool> b(40);
+        for (size_t i = 0; i < 40; ++i) {
+            g[i] = 5 + rng() % 200;
+            r[i] = 5 + rng() % 200;
+            b[i] = rng() % 6 == 0;
+        }
+        const auto a = timeline(false, g, r, b), p = timeline(true, g, r, b);
+        test::require(p.total_ms <= a.total_ms + 1e-9, "random: pipe never slower in the model");
+        test::require(p.max_frames_in_flight <= 1.0, "random: bounded frames in flight");
+    }
+}
+
+// Real Ring + threads: the render thread executes commands with random cost;
+// readback commands write a value the guest reads right after DrawDone (pipe
+// plan). Each swap checks that the previous frame finished.
+void test_dd_pipe_threads() {
+    struct C { int kind; uint32_t value; };  // kind 0 plain, 1 readback, 2 swap
+    rthread::Ring<C> ring(256, 50);
+    std::vector<std::atomic<uint32_t>> landed(4096);
+    for (auto& v : landed) v.store(0);
+    std::atomic<bool> stop{false};
+    std::thread render([&] {
+        std::mt19937 r(77);
+        for (;;) {
+            C* c = ring.peek();
+            if (c == nullptr) {
+                if (stop.load()) break;
+                std::this_thread::yield();
+                continue;
+            }
+            ring.take();
+            if (r() % 16 == 0) std::this_thread::sleep_for(std::chrono::microseconds(r() % 200));
+            if (c->kind == 1) landed[c->value].store(c->value + 1, std::memory_order_release);
+            ring.complete();
+        }
+    });
+    ddfast::Tracker tr;
+    std::mt19937 g(5);
+    uint64_t prev_swap = 0, overlapped = 0, readbacks = 0;
+    uint32_t next_value = 0;
+    for (int frame = 0; frame < 300; ++frame) {
+        std::vector<uint32_t> mine;
+        const int draws = 5 + static_cast<int>(g() % 40);
+        for (int d = 0; d < draws; ++d) {
+            const bool rb = g() % 25 == 0 && next_value < landed.size();
+            C& c = ring.begin();
+            c = {rb ? 1 : 0, rb ? next_value : 0};
+            const uint64_t t = ring.commit();
+            if (rb) { tr.note(ddfast::kSurface, t); mine.push_back(next_value++); }
+        }
+        // GX2DrawDone (pipe)
+        const auto plan = tr.plan(3, ring.submitted(), false, true);
+        test::require(plan.take == 0, "pipe plan never asks for the dequeue");
+        if (ring.completed() < plan.ticket) test::require(ring.wait(plan.ticket), "wait");
+        for (uint32_t v : mine) {
+            test::require(landed[v].load(std::memory_order_acquire) == v + 1, "readback landed before the guest reads it");
+            ++readbacks;
+        }
+        // swap (DD_SWAP rule)
+        const uint64_t now = ring.submitted();
+        const uint64_t t = ddfast::swap_ticket(tr.plan(3, now, false, true), prev_swap, now);
+        if (ring.completed() < t) test::require(ring.wait(t), "swap wait");
+        test::require(ring.completed() >= std::min(prev_swap, now), "previous frame executed at swap return");
+        if (ring.completed() < now) ++overlapped;
+        C& s = ring.begin();
+        s = {2, 0};
+        prev_swap = ring.commit();
+    }
+    test::require(ring.drain(), "drain");
+    stop = true;
+    render.join();
+    test::require(readbacks > 0, "readbacks exercised");
+    std::printf("dd_pipe_threads: overlapped swaps %llu/300 readbacks %llu\n",
+                static_cast<unsigned long long>(overlapped), static_cast<unsigned long long>(readbacks));
+}
+
 int main() {
     test_parse_exempt();
     test_surface_trust_parse();
@@ -565,6 +768,10 @@ int main() {
     test_mode3_no_idle_flush();
     test_timestamp_same_fence();
     test_dd_swap();
+    test_dd_pipe_plan();
+    test_dd_pipe_random();
+    test_dd_pipe_timeline();
+    test_dd_pipe_threads();
     std::puts("dd_fast_test ok");
     return 0;
 }

@@ -116,7 +116,8 @@ public:
     uint64_t newest(int reason) const { return last_[static_cast<size_t>(reason)]; }
     // mode 0: today's rule (everything queued, `now`). Otherwise the newest
     // non-exempt guest-visible ticket, never above `now`.
-    Plan plan(int mode, uint64_t now, bool so_sync = false) const {
+    // pipe (nxsync NWIIU_DD_PIPE, =3 only): no dequeue wait (take stays 0).
+    Plan plan(int mode, uint64_t now, bool so_sync = false, bool pipe = false) const {
         if (mode <= 0) return {now, -1};
         Plan best{0, -1};
         for (int r = 0; r < kReasons; ++r) {
@@ -125,7 +126,7 @@ public:
             if (t > best.ticket) best = {t, r};
         }
         best.ticket = std::min(best.ticket, now);
-        if (mode == 3) best.take = now;
+        if (mode == 3 && !pipe) best.take = now;
         return best;
     }
     void reset() { last_.fill(0); }
@@ -153,6 +154,30 @@ inline bool parse_swap(const char* v) { return v != nullptr && v[0] == '1' && v[
 inline uint64_t swap_ticket(const Plan& p, uint64_t prev_swap, uint64_t now) {
     return std::min(std::max(p.ticket, prev_swap), now);
 }
+
+// nxsync NWIIU_DD_PIPE=1 (default off, needs =3; switches DD_SWAP on): the
+// guest builds frame N+1 while the render thread still executes frame N.
+// hw22 (Switch, best4, =3): the one non-fast GX2DrawDone per frame waits
+// 17-23 ms/f at the hub/level only for the render thread to DEQUEUE (take)
+// what the guest queued; nothing guest-visible is pending (blockers 0). The
+// dequeue gives the guest nothing it can observe (inputs are snapshots), it
+// is pacing: it serialises guest frame N+1 behind the render thread.
+// With the word:
+//   GX2DrawDone / GX2Flush+callback / GX2WaitTimeStamp: wait only for the
+//     non-exempt guest-visible commands (surface, query, liveread; so+soread
+//     with DD_SO_SYNC), as =3 already does, and NOT for the dequeue;
+//   GX2SwapScanBuffers: DD_SWAP's rule (previous frame's swap executed +
+//     guest-visible commands), so at most one finished frame is queued
+//     behind the one being built; the ring (RENDER_THREAD_RING) and the
+//     snapshot arena (overflow -> liveread -> waits) bound it further.
+// Steady frame = max(guest, render) instead of guest + render tail.
+// What may observe the overlap and is NOT covered by the blockers: texture
+// bytes read live at first use (texture cache, evicted at swap), shader code
+// (content hash at translate). A guest that rewrites those in place right
+// after DrawDone would show new bytes one frame early: rig picture check
+// (frame N bit identity) is the gate, VERIFY's read check counts the rest.
+// Save states drain (dd_swap_fence).
+inline bool parse_pipe(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
 
 enum class Outcome { fast, partial, full, take };
 // fast: nothing to wait for; partial: waited for an older ticket than
