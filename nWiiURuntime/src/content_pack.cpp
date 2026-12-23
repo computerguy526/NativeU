@@ -215,7 +215,9 @@ std::unique_ptr<Pack> Pack::open(const fs::path& index, std::string* error) {
         e.offset = rd64(f + 8);
         e.size = rd64(f + 16);
         std::memcpy(e.sha256.data(), f + 24, 32);
-        if (e.part >= nparts || e.offset + e.size > pk->parts_[e.part].size) return fail("file outside its part: " + e.name);
+        // nxreview: no wrap-around (offset + size past 2^64 passed the old sum check)
+        if (e.part >= nparts || e.offset > pk->parts_[e.part].size || e.size > pk->parts_[e.part].size - e.offset)
+            return fail("file outside its part: " + e.name);
         // parent directories are implied even if the dir table missed one
         for (std::string dir = parent_of(e.name); !dir.empty(); dir = parent_of(dir)) true_dirs.emplace(fold(dir), dir);
     }

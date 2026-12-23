@@ -171,6 +171,14 @@ int main() {
         blend(o.data(), a.data(), b.data(), size_t{kW} * kH, 128);
         CHECK(o[0] > 90 && o[0] < 110);
     }
+    // nxreview: start gate - word, rig captures, once per process (second renderer = no second tick thread)
+    {
+        CHECK(should_start(false, "1", false));
+        CHECK(!should_start(true, "1", false));  // already started (popup renderer)
+        CHECK(!should_start(false, nullptr, false));
+        CHECK(!should_start(false, "0", false));
+        CHECK(!should_start(false, "1", true));  // scripted rig run
+    }
     if (g_failures) { std::fprintf(stderr, "%d failures\n", g_failures); return 1; }
     std::puts("nx_splash_test ok");
     return 0;

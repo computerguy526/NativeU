@@ -1,3 +1,4 @@
+#include "runtime/thread_dump_request.h"
 #include "runtime/thread_role.h"
 #include "runtime/frame_timeline.h"
 // Host-thread execution mode for the Cafe scheduler (NWIIU_HOST_THREADS).
@@ -667,6 +668,7 @@ void Machine::host_worker(uint32_t worker) {
             continue;
         }
 
+        service_thread_dump_request(*this);  // nxreview: under the HLE gate (runtime/thread_dump_request.h)
         wake_elapsed_sleepers();
         // Same interrupt boundary as the cooperative loop. The HLE gate
         // serialises taking alarms and pushing the associated callbacks.

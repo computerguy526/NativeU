@@ -7,6 +7,7 @@
 #include "runtime/load_block.h"
 #include "runtime/machine.h"
 #include "runtime/pad_read_stats.h"
+#include "runtime/thread_dump_request.h"
 
 #include <switch.h>
 #include <sys/stat.h>
@@ -79,8 +80,10 @@ void write_dump(const watchdog::Detector& d, uint64_t t, uint64_t presents) {
     if (g_machine != nullptr) {
         os << "STARVE-GUARD grants=" << g_machine->starve_guard_grants() << " coop_guest_ms="
            << g_machine->coop_guest_ns() / 1'000'000ull << "\n";
-        // Guest scheduler state; registers are reported only for threads that are not running (dump_threads).
-        g_machine->dump_threads(os);
+        // Guest scheduler state: never walked from this thread (the scheduler mutates threads_ / the callback deque
+        // meanwhile). The scheduler writes it at its next loop turn; append_guest_dump() adds it to watchdog.txt.
+        runtime::thread_dump_mailbox().request();
+        os << "GUEST threads: requested (appended below as 'WATCHDOG guest threads' once the scheduler runs)\n";
     }
     const std::string text = os.str();
     mkdir("sdmc:/nxport", 0777);
@@ -93,6 +96,20 @@ void write_dump(const watchdog::Detector& d, uint64_t t, uint64_t presents) {
     boot_markf("WATCHDOG stall %llu ms presents=%llu stage=%s (sdmc:/nxport/watchdog.txt)",
                static_cast<unsigned long long>(d.since_progress_ms(t)), static_cast<unsigned long long>(presents),
                g_stage.load());
+}
+
+// nxreview: the guest thread dump the scheduler produced for a request above (watchdog thread, every tick).
+void append_guest_dump(uint64_t episode) {
+    static uint64_t seen = 0;
+    std::string text;
+    if (!runtime::thread_dump_mailbox().take(seen, text)) return;
+    if (FILE* f = std::fopen("sdmc:/nxport/watchdog.txt", "a")) {
+        std::fprintf(f, "=== WATCHDOG guest threads (episode %llu)\n", static_cast<unsigned long long>(episode));
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fflush(f);
+        fsync(fileno(f));
+        std::fclose(f);
+    }
 }
 
 void update_overlay(const watchdog::Detector& d, uint64_t t, uint64_t presents) {
@@ -143,6 +160,7 @@ void wd_main(void* arg) {
         const uint64_t presents = nx_sdl_presents();
         const auto ev = d->step(t, presents);
         if (ev == watchdog::Detector::Event::dump) write_dump(*d, t, presents);
+        append_guest_dump(d->episodes);
         if (ev == watchdog::Detector::Event::recovered)
             boot_markf("WATCHDOG recovered presents=%llu episode=%llu", static_cast<unsigned long long>(presents),
                        static_cast<unsigned long long>(d->episodes));

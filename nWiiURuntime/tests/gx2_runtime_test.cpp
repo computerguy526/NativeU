@@ -1,5 +1,6 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
+#include "runtime/state_archive.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/cafe_runtime.h"
@@ -5429,6 +5430,43 @@ void test_swap_scan_buffers_advances_status() {
 
 // nx30: NWIIU_NX_TARGET_FPS=30 + NWIIU_FRAME_PIN_30 pin a synthetic 60-fps frame-mode block to its 30-fps values at
 // every swap and floor the swap interval at 2 while pinned; GX2GetSwapInterval still returns the game's value.
+// nxreview: a restored save state brings its swap interval; GX2GetSwapInterval (nx30 guest copy) answers it, not the
+// interval of the session that loaded the state.
+void test_get_swap_interval_after_state_load() {
+    auto make = [] {
+        auto image = make_image();
+        image.imports.emplace(kSetSwapIntervalImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSwapInterval"});
+        image.imports.emplace(kGetSwapIntervalImportNx30, nwii::runtime::ImportTarget{"gx2", "GX2GetSwapInterval"});
+        return image;
+    };
+    auto call = [](Executor& executor, uint32_t pc, uint32_t r3) {
+        CPUContext c;
+        c.pc = pc;
+        c.lr = kReturn;
+        c.gpr[3] = r3;
+        executor.run(c, 1);
+        return c.gpr[3];
+    };
+    nwii::runtime::state::Archive out;
+    {
+        auto image = make();
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 2);
+        runtime.gx2().state_io(out);
+    }
+    auto image = make();
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    call(executor, kSetSwapIntervalImport, 1);
+    nwii::runtime::state::Archive in(out.buffer());
+    runtime.gx2().state_io(in);
+    test::require(runtime.gx2().state().swap_interval == 2, "state load: interval restored");
+    test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 2, "state load: GX2GetSwapInterval answers the restored interval");
+}
+
 void test_frame_target_pins_mode_and_interval() {
     auto make = [] {
         auto image = make_image();
@@ -5545,6 +5583,7 @@ int main() {
     test_set_drc_scale_records_observed_dimensions();
     test_set_swap_interval_records_observed_interval();
     test_frame_target_pins_mode_and_interval();
+    test_get_swap_interval_after_state_load();
     test_temp_get_gpu_version_returns_latte_revision();
     test_invalidate_records_aligned_range();
     test_texture_invalidate_ranges_and_recheck_flag();
