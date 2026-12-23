@@ -386,6 +386,32 @@ void log(const char* fmt, ...) {
 }
 
 namespace {
+std::mutex g_sync_mu;
+std::FILE* g_sync_files[4]{};
+}  // namespace
+
+void register_sync_file(std::FILE* f) {
+    if (f == nullptr) return;
+    std::lock_guard lock(g_sync_mu);
+    for (auto& slot : g_sync_files)
+        if (slot == nullptr || slot == f) { slot = f; return; }
+}
+
+void log_sync() {
+    {
+        std::lock_guard lock(g_log_mutex);
+        if (g_log != nullptr) { std::fflush(g_log); fsync(fileno(g_log)); }
+    }
+    std::fflush(stderr);
+    fsync(fileno(stderr));
+    std::fflush(stdout);
+    fsync(fileno(stdout));
+    std::lock_guard lock(g_sync_mu);
+    for (auto* f : g_sync_files)
+        if (f != nullptr) { std::fflush(f); fsync(fileno(f)); }
+}
+
+namespace {
 Mutex g_boot_mu;  // libnx mutex: usable from static constructors (no std::mutex init order concerns)
 unsigned g_boot_seq = 0;
 uint64_t g_boot_t0 = 0;

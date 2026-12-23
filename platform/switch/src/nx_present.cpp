@@ -1,6 +1,7 @@
 // nxm1: deko3d presenter (see nx/nx_present.h). Structure after devkitPro's deko3d examples (Zlib).
 #include "nx/nx_present.h"
 #include "nx/nx_platform.h"
+#include "nx/overlay_text.h"
 
 #include <deko3d.h>
 #include <switch.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace nwii::nx {
 namespace {
@@ -35,7 +37,34 @@ struct Presenter::Impl {
     DkMemBlock slot_cmd_block{};
     DkCmdBuf slot_cmd[kSlots]{};
     DkCmdBuf rb_cmd{};
+    // nxpadref: diagnostic text strip (overlay_text.h), one CPU-uncached buffer per swapchain slot (acquiring slot i
+    // means its previous copy finished, so its strip can be rewritten), re-rendered only when the text changed.
+    DkMemBlock strip_block{};
+    uint64_t strip_version[kSlots]{~0ull, ~0ull};
+    std::vector<uint8_t> strip_cpu;
+    uint64_t strip_cpu_version{~0ull};
 };
+
+namespace {
+constexpr uint32_t kStripBytes = Presenter::kWidth * overlay::kStripH * 4;
+constexpr uint32_t kStripY = Presenter::kHeight - overlay::kStripH;
+// Renders the current overlay text into strip_cpu when it changed since this slot last saw it; returns the bytes or
+// nullptr (overlay off / unchanged for a target that keeps its own copy).
+const uint8_t* overlay_pixels(Presenter::Impl& s, int slot, bool force) {
+    if (!overlay::enabled()) return nullptr;
+    char lines[overlay::kLines][overlay::kCols + 1];
+    const uint64_t v = overlay::store().copy(lines);
+    if (!force && s.strip_version[slot] == v) return nullptr;
+    s.strip_version[slot] = v;
+    if (s.strip_cpu_version != v || s.strip_cpu.size() != kStripBytes) {
+        s.strip_cpu.resize(kStripBytes);
+        overlay::render(s.strip_cpu.data(), Presenter::kWidth, Presenter::kWidth, overlay::kStripH, lines,
+                        overlay::kLines);
+        s.strip_cpu_version = v;
+    }
+    return s.strip_cpu.data();
+}
+}  // namespace
 
 static void build_swapchain(Presenter::Impl& s, bool shared);
 
@@ -107,6 +136,11 @@ static void build_swapchain(Presenter::Impl& s, bool shared) {
     dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
     block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     s.staging = dkMemBlockCreate(&block_maker);
+    if (overlay::enabled()) {
+        dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kSlots * kStripBytes, DK_MEMBLOCK_ALIGNMENT));
+        block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        s.strip_block = dkMemBlockCreate(&block_maker);
+    }
     if (shared) return;
 
     DkQueueMaker queue_maker;
@@ -123,6 +157,7 @@ Presenter::~Presenter() {
         for (auto c : s.slot_cmd) if (c) dkCmdBufDestroy(c);
         if (s.rb_cmd) dkCmdBufDestroy(s.rb_cmd);
         if (s.slot_cmd_block) dkMemBlockDestroy(s.slot_cmd_block);
+        if (s.strip_block) dkMemBlockDestroy(s.strip_block);
         dkMemBlockDestroy(s.staging);
         dkCmdBufDestroy(s.cmdbuf);
         dkMemBlockDestroy(s.cmd_block);
@@ -134,6 +169,7 @@ Presenter::~Presenter() {
     dkQueueWaitIdle(s.queue);
     dkQueueDestroy(s.queue);
     if (s.readback) dkMemBlockDestroy(s.readback);
+    if (s.strip_block) dkMemBlockDestroy(s.strip_block);
     dkMemBlockDestroy(s.staging);
     dkCmdBufDestroy(s.cmdbuf);
     dkMemBlockDestroy(s.cmd_block);
@@ -154,6 +190,8 @@ int Presenter::present_rgba(const uint8_t* pixels, uint32_t width, uint32_t heig
             std::memcpy(staging + size_t{y} * kWidth * 4, pixels + size_t{y} * width * 4, size_t{w} * 4);
         }
     }
+    if (const uint8_t* strip = overlay_pixels(s, 0, true))  // staging is rewritten every frame: always draw
+        std::memcpy(staging + size_t{kStripY} * kWidth * 4, strip, kStripBytes);
     const int slot = dkQueueAcquireImage(s.queue, s.swapchain);
     DkCmdBuf cmd = s.shared ? s.slot_cmd[slot] : s.cmdbuf;
     if (s.shared) dkCmdBufClear(cmd);
@@ -181,6 +219,14 @@ int Presenter::present_gpu_image(const void* dk_image) {
     dkImageViewDefaults(&dst, &s.framebuffers[slot]);
     const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
     dkCmdBufCopyImage(c, &src, &rect, &dst, &rect, 0);
+    if (s.strip_block) {
+        auto* strip = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(s.strip_block)) + size_t(slot) * kStripBytes;
+        if (const uint8_t* px = overlay_pixels(s, slot, false)) std::memcpy(strip, px, kStripBytes);
+        dkCmdBufBarrier(c, DkBarrier_Full, 0);
+        const DkCopyBuf source{dkMemBlockGetGpuAddr(s.strip_block) + uint64_t(slot) * kStripBytes, 0, 0};
+        const DkImageRect srect{0, kStripY, 0, kWidth, overlay::kStripH, 1};
+        dkCmdBufCopyBufferToImage(c, &source, &dst, &srect, 0);
+    }
     dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(c));
     dkQueuePresentImage(s.queue, s.swapchain, slot);
     s.last_slot = slot;
@@ -214,16 +260,28 @@ bool Presenter::read_back(std::vector<uint8_t>& out) {
 }
 
 bool write_ppm(const char* path, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t step) {
+    // nxpadref: hw11 froze the guest thread inside the old writer (921,600 three-byte fwrites to the card at present
+    // 300; file cut at 1.8 MB). Now: build the picture in memory, one fwrite to <path>.tmp, close, rename.
     if (step == 0) step = 1;
-    FILE* file = std::fopen(path, "wb");
-    if (file == nullptr) return false;
-    std::fprintf(file, "P6\n%u %u\n255\n", width / step, height / step);
+    char head[48];
+    const int hn = std::snprintf(head, sizeof head, "P6\n%u %u\n255\n", width / step, height / step);
+    std::vector<uint8_t> out;
+    out.reserve(size_t(hn) + size_t{width / step} * (height / step) * 3);
+    out.insert(out.end(), head, head + hn);
     for (uint32_t y = 0; y + step <= height; y += step) {
         for (uint32_t x = 0; x + step <= width; x += step) {
-            std::fwrite(rgba + (size_t{y} * width + x) * 4, 3, 1, file);
+            const uint8_t* p = rgba + (size_t{y} * width + x) * 4;
+            out.push_back(p[0]); out.push_back(p[1]); out.push_back(p[2]);
         }
     }
-    return std::fclose(file) == 0;
+    char tmp[256];
+    std::snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE* file = std::fopen(tmp, "wb");
+    if (file == nullptr) return false;
+    const bool wrote = std::fwrite(out.data(), 1, out.size(), file) == out.size();
+    if (std::fclose(file) != 0 || !wrote) { std::remove(tmp); return false; }
+    std::remove(path);
+    return std::rename(tmp, path) == 0;
 }
 
 }  // namespace nwii::nx

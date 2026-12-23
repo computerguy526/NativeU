@@ -1,6 +1,8 @@
 // nxm1: Horizon (libnx) platform layer of the NativeU runtime.
 #pragma once
 
+#include <cstdio>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -76,5 +78,12 @@ uint32_t render_thread_handle();
 void prof_start();
 void prof_swap(uint64_t swap);
 void alloc_track_dump(int top_sites);
+// nxpadref: fflush + fsync of yoshi_log, stderr, stdout and every registered file (bench.csv); the sync thread calls
+// it once a second and the applet focus hook on HOME (nx_watchdog.cpp). register_sync_file(nullptr) is a no-op.
+void log_sync();
+void register_sync_file(std::FILE* f);
+// nxpadref: watchdog + overlay updater + sync thread (nx/watchdog.h). machine = const runtime::Machine*.
+void watchdog_start(const void* machine);
+void watchdog_beat(const char* stage, uint64_t executed);
 
 }  // namespace nwii::nx

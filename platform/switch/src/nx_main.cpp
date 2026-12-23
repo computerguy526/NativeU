@@ -26,6 +26,7 @@
 #include "nx/soft_canvas.h"
 #include "nx/sdl_nx.h"
 #include "nx/clock_plan.h"
+#include "nx/overlay_text.h"
 
 #include <switch.h>
 #include <arpa/inet.h>
@@ -234,7 +235,11 @@ public:
                     static_cast<unsigned long long>(g.idle_waits));
         }
         // nxspeed2: + the pad script's progress-relative CAPTURE points (logged PAD-CAPTURE id=.. swap=n)
-        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n) ||
+        // nxpadref: the periodic dumps (1, 60, 300, every 600) are off unless NWIIU_NX_FRAME_DUMP=1: on hardware the
+        // readback + card write ran on the guest loop thread and froze the title at present 300 (hw11). Explicit
+        // NWIIU_NX_CAPTURE points and pad-script CAPTURE points still dump.
+        static const bool periodic = [] { const char* v = std::getenv("NWIIU_NX_FRAME_DUMP"); return v && v[0] == '1'; }();
+        if ((periodic && (n == 1 || n == 60 || n == 300 || n % 600 == 0)) || is_listed(n) ||
             runtime::pad_script_capture_at(static_cast<uint32_t>(n)) >= 0) {
             std::vector<uint8_t> back;
             if (nx_sdl_read_back(back) && back.size() >= size_t{1280} * 720 * 4) {
@@ -400,19 +405,26 @@ void run_title(void*) {
         if (bench_tag != nullptr && bench_tag[0] != '\0' && bench_every > 0) {
             bench_file = std::fopen("sdmc:/nxport/bench.csv", "a");
             if (bench_file) { std::fprintf(bench_file, "%s\n", nx::bench::csv_header()); std::fflush(bench_file); }
+            nx::register_sync_file(bench_file);
             nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
         }
+        nx::watchdog_start(&machine);
         nx::boot_mark("title: entering main loop (first guest run)");
         uint64_t boot_loops = 0, boot_last_swap = 0;
         while (appletMainLoop()) {
             const uint64_t tk0 = armGetSystemTick();
+            nx::watchdog_beat("guest-run", executed);
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
             const uint64_t tk1 = armGetSystemTick();
+            nx::watchdog_beat("after-run", executed + stop.instruction_count);
             if (++boot_loops <= 3) nx::boot_markf("loop: guest run %llu returned", static_cast<unsigned long long>(boot_loops));
             executed += stop.instruction_count;
             if (gpu) {
+                nx::watchdog_beat("pump-events", 0);
                 if (!gpu_display->pump_events()) break;
+                nx::watchdog_beat("capture", 0);
                 capture.step();
+                nx::watchdog_beat("loop-tail", 0);
             }
             if (const uint64_t sw = swaps(); sw != boot_last_swap) {
                 // every crossed breadcrumb point, even when several swaps pass in one loop iteration
@@ -635,6 +647,14 @@ int main(int, char**) {
     mkdir("sdmc:/nxport", 0777);
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
+    // nxpadref: 64 KiB buffers (few card writes); the sync thread commits them every second (hw11 lost the tail).
+    std::setvbuf(stdout, nullptr, _IOFBF, 64 * 1024);
+    std::setvbuf(stderr, nullptr, _IOFBF, 64 * 1024);
+    std::remove("sdmc:/nxport/watchdog.txt");
+    if (const char* o = std::getenv("NWIIU_NX_OVERLAY"); o != nullptr && o[0] == '1') {
+        nx::overlay::enabled() = true;
+        nx::overlay::store().set(0, "NativeU overlay on - waiting for the first guest frame");
+    }
     nx::log_open("sdmc:/nxport/yoshi_log.txt");
     nx::boot_mark("main: stdout/stderr/log open");
     // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
