@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/key_less.h"
 #include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
@@ -4297,7 +4298,7 @@ private:
     using PipelineKey =
         std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
                    std::array<uint32_t, 7>>;
-    std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
+    std::map<PipelineKey, SDL_GPUGraphicsPipeline*, KeyLess> pipelines_;
     drawskip::PipelineRetry<PipelineKey> pipeline_retry_;  // NWIIU_PIPELINE_RETRY
     uint32_t skipped_clears_{};  // dropped draws that carried a depth clear
     std::mutex sampler_mutex_;

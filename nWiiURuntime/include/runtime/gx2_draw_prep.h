@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/key_less.h"
 #include "runtime/write_gen.h"
 #include "runtime/flat_table.h"
 #include "runtime/nx_malloc_mode.h"
@@ -611,7 +612,7 @@ struct StreamKey {
         return std::tuple{address, stride, offset, data_format, endian,
                           num_format, is_signed, first, count, available};
     }
-    bool operator<(const StreamKey& o) const { return tuple() < o.tuple(); }
+    bool operator<(const StreamKey& o) const { return KeyLess{}(tuple(), o.tuple()); }
 };
 
 inline uint64_t mix64(uint64_t h, uint64_t v) {
@@ -1167,7 +1168,7 @@ private:
         return !(v != nullptr && v[0] == '0');
     }();
     std::set<StreamKey> dynamic_;  // keys that went stale at least once
-    std::map<std::pair<uint64_t, uint64_t>, uint64_t> memo_;
+    std::map<std::pair<uint64_t, uint64_t>, uint64_t, KeyLess> memo_;
     // nxmalloc NWIIU_NX_MALLOC=1: the span memo without a tree node per insert (capacity kept across clears).
     bool flat_memo_on_{nxmalloc::on()};
     flat::FlatMap<std::pair<uint64_t, uint64_t>, uint64_t> flat_memo_;
@@ -1609,7 +1610,7 @@ private:
         map_[key] = e;
         return e.hash;
     }
-    std::map<std::pair<uint32_t, uint32_t>, Entry> map_;
+    std::map<std::pair<uint32_t, uint32_t>, Entry, KeyLess> map_;
     ShaderMemoStats stats_;
     uint64_t recheck_{1};
     const wgen::Map* gen_map_{};
