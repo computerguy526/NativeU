@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "nx/pcm_level.h"
+
 #include <map>
 #include <mutex>
 #include <string>
@@ -53,6 +55,7 @@ struct SDL_AudioStream {
     std::atomic<bool> running{false};
     std::atomic<bool> pump_done{true};   // nxfix2: DestroyAudioStream waits for the pump to leave
     std::atomic<uint64_t> buffers_played{0};
+    nwii::nx::pcm::Level level;          // best7 nxpcm: is the PCM sound or zeros
     bool live{false};
 };
 namespace {
@@ -78,6 +81,7 @@ void audio_pump(SDL_AudioStream* s) {
         u32 count = 0;
         if (R_FAILED(audoutWaitPlayFinish(&released, &count, 100'000'000ull)) || released == nullptr) continue;
         s->ring.pop_fill(static_cast<int16_t*>(released->buffer), kOutFrames, s->gain.load(std::memory_order_relaxed));
+        s->level.add(static_cast<const int16_t*>(released->buffer), kOutFrames * 2);
         armDCacheFlush(released->buffer, bytes);
         audoutAppendAudioOutBuffer(released);
         s->buffers_played.fetch_add(1, std::memory_order_relaxed);
@@ -98,12 +102,15 @@ void audio_pump_entry(void* arg) { audio_pump(static_cast<SDL_AudioStream*>(arg)
 bool nx_sdl_audio_line(char* out, unsigned n) {
     SDL_AudioStream* s = g_audio_stream;
     if (s == nullptr || !s->live) return false;
-    std::snprintf(out, n, "nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu concealed_ms=%llu dropped_ms=%llu queued_ms=%u",
+    std::snprintf(out, n, "nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu concealed_ms=%llu dropped_ms=%llu queued_ms=%u"
+                  " pcm_loud=%llu/%llu pcm_peak=%d",
                   static_cast<unsigned long long>(s->buffers_played.load()),
                   static_cast<unsigned long long>(s->ring.underruns()),
                   static_cast<unsigned long long>(s->ring.silent_frames() / 48),
                   static_cast<unsigned long long>(s->ring.concealed_frames() / 48),
-                  static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48);
+                  static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48,
+                  static_cast<unsigned long long>(s->level.loud.load()),
+                  static_cast<unsigned long long>(s->level.buffers.load()), s->level.take_peak());
     return true;
 }
 
