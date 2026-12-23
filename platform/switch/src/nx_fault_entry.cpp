@@ -15,11 +15,17 @@
 //
 // Anything else (another exception type, a pc outside the table, no table) goes to libnx's own entry
 // (__real___libnx_exception_entry) with x0/x1 as the kernel left them: the platform's __libnx_exception_handler
-// FATAL line etc. as before. The search itself is nx/fault_entry_asm.h (host-tested: nx_fault_entry_test).
+// FATAL line etc. as before.
+//
+// Placement: the code sits in section .crt0, which every NX link script (switch.ld and the nxcode section-ordering
+// file) keeps first, right after libnx's crt0. crt0's `b` then reaches it directly. Placed anywhere else, a
+// multi-hundred-MiB text needs a range veneer (adrp/add/br x16) between crt0 and here, and that veneer would clobber
+// the faulting thread's x16/x17, which svcReturnFromException does not restore (first b1 link, 12-23). The miss
+// path's branch to libnx may use a veneer: it only leads to the fatal path, as the stock crt0 branch did. The search itself is nx/fault_entry_asm.h (host-tested: nx_fault_entry_test).
 #include "nx/fault_entry_asm.h"
 
 #if defined(__aarch64__)
-asm("    .section .text.__wrap___libnx_exception_entry,\"ax\",%progbits\n"
+asm("    .section .crt0,\"ax\",%progbits\n"
     "    .global __wrap___libnx_exception_entry\n"
     "    .type __wrap___libnx_exception_entry, %function\n"
     "    .balign 16\n"
