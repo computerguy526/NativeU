@@ -1365,6 +1365,11 @@ set_tests_properties(gate_handoff_test PROPERTIES TIMEOUT 120)
 add_executable(gate_census_test tests/gate_census_test.cpp)
 target_include_directories(gate_census_test PRIVATE include)
 add_test(NAME gate_census_test COMMAND gate_census_test)
+# fableF1 NWIIU_SCHED_PHASE: round-phase timer (header only, injected clock); + the three-core suites with it on
+add_executable(sched_phase_test tests/sched_phase_test.cpp)
+target_link_libraries(sched_phase_test PRIVATE Threads::Threads)
+target_include_directories(sched_phase_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME sched_phase_test COMMAND sched_phase_test)
 add_executable(gx2_gate_test tests/gx2_gate_test.cpp)
 target_link_libraries(gx2_gate_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_gate_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -1388,6 +1393,11 @@ set_tests_properties(guest_cores_3_handoff_test park_wait_3_handoff_test PROPERT
 add_test(NAME guest_cores_3_wakespin_test COMMAND guest_cores_test 3)
 add_test(NAME park_wait_3_wakespin_test COMMAND park_wait_test 3)
 add_test(NAME gx2_gate_3_wakespin_test COMMAND gx2_gate_test 3 handoff)
+add_test(NAME guest_cores_3_schedphase_test COMMAND guest_cores_test 3)
+add_test(NAME park_wait_3_schedphase_test COMMAND park_wait_test 3)
+add_test(NAME gx2_gate_3_schedphase_test COMMAND gx2_gate_test 3 handoff)
+set_tests_properties(guest_cores_3_schedphase_test park_wait_3_schedphase_test gx2_gate_3_schedphase_test PROPERTIES
+    TIMEOUT 120 ENVIRONMENT "NWIIU_NX_LOCK_CENSUS=1;NWIIU_SCHED_PHASE=1")
 set_tests_properties(guest_cores_3_wakespin_test park_wait_3_wakespin_test gx2_gate_3_wakespin_test PROPERTIES
     TIMEOUT 120 ENVIRONMENT "NWIIU_GATE_HANDOFF=1;NWIIU_GATE_WAKE_SPIN_US=60")
 add_executable(nx_lock_census_test ../platform/switch/tests/nx_lock_census_test.cpp)

@@ -43,6 +43,7 @@
 #include "runtime/gx2_gate.h"
 #include "runtime/gx2_lean.h"
 #include "runtime/host_notify.h"
+#include "runtime/sched_phase.h"
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -777,6 +778,7 @@ void Machine::notify_host_threads() {
     hostnotify::t_cores = hostnotify::kAll;
     if (host_->idle == 0 || requeue_self_) return;
     if (host_->notify_all_word || cores == hostnotify::kAll) {
+        schedphase::count(schedphase::kWakeAll);
         host_->wake_all();
         return;
     }
@@ -784,7 +786,10 @@ void Machine::notify_host_threads() {
     const uint32_t wake = hostnotify::workers_to_wake(host_->worker_cores.data(), host_->worker_idle.data(),
                                                       host_thread_count_, cores);
     for (uint32_t w = 0; w < host_thread_count_; ++w)
-        if ((wake >> w) & 1u) host_->worker_cv[w].notify_one();
+        if ((wake >> w) & 1u) {
+            schedphase::count(schedphase::kNotifyOne);
+            host_->worker_cv[w].notify_one();
+        }
 }
 
 bool Machine::yield_would_switch() const {
@@ -923,11 +928,24 @@ void Machine::host_worker(uint32_t worker) {
 
     gatecost::t_slot = cores.front();
     const bool gate_cost = gatecost::on();
+    // fableF1 NWIIU_SCHED_PHASE: round-phase timer (sched_phase.h). Every gate acquisition below is followed by
+    // begin(); the marks then split the hold.
+    schedphase::arm(cores.front());
+    const auto lock_ctl = [&host](std::unique_lock<std::mutex>& control) {
+        if (schedphase::t_armed) {
+            if (control.try_lock()) return;
+            schedphase::count(schedphase::kCtlMiss);
+        }
+        control.lock();
+    };
+    const Thread* requeued = nullptr;  // fableF1 repick: this worker's last requeue
     std::unique_lock lock(host.big);
+    schedphase::begin();
     while (true) {
         bool pause = false;
         {
-            std::lock_guard control(host.ctl);
+            std::unique_lock control(host.ctl, std::defer_lock);
+            lock_ctl(control);
             if (host.shutdown) {
                 return;
             }
@@ -936,7 +954,9 @@ void Machine::host_worker(uint32_t worker) {
             pause = host.paused || host.budget_reached ||
                     host.terminal.has_value();
         }
+        schedphase::mark(schedphase::kCtlTop);
         if (pause) {
+            schedphase::count(schedphase::kEndPause);
             lock.unlock();
             {
                 std::unique_lock control(host.ctl);
@@ -950,14 +970,17 @@ void Machine::host_worker(uint32_t worker) {
                 --host.parked;
             }
             lock.lock();
+            schedphase::begin();
             continue;
         }
 
         service_thread_dump_request(*this);  // nxreview: under the HLE gate (runtime/thread_dump_request.h)
         wake_elapsed_sleepers();
+        schedphase::mark(schedphase::kSleepers);
         // Same interrupt boundary as the cooperative loop. The HLE gate
         // serialises taking alarms and pushing the associated callbacks.
         fire_due_alarms();
+        schedphase::mark(schedphase::kAlarms);
         Thread* selected = nullptr;
         for (size_t tried = 0; tried < cores.size() && selected == nullptr;
              ++tried) {
@@ -968,6 +991,17 @@ void Machine::host_worker(uint32_t worker) {
             }
         }
         next_core = (next_core + 1) % cores.size();
+        schedphase::mark(schedphase::kPick);
+        if (schedphase::t_armed) {
+            if (selected != nullptr) {
+                schedphase::count(schedphase::kPicks);
+                schedphase::count(schedphase::kReadySum, static_cast<uint64_t>(std::count_if(
+                    threads_.begin(), threads_.end(), [](const Thread& t) { return t.state == ThreadState::ready; })));
+                schedphase::count(schedphase::kThreadsSum, threads_.size());
+                if (selected == requeued) schedphase::count(schedphase::kRepick);
+            }
+            requeued = nullptr;
+        }
 
         if (selected == nullptr) {
             if (host.busy == 0) {
@@ -979,6 +1013,8 @@ void Machine::host_worker(uint32_t worker) {
                 // Keeping a sleeping owner parked here prevented progress.
                 if (!any_ready) {
                     if (wake_earliest_sleeper()) {
+                        schedphase::mark(schedphase::kIdleRound);
+                        schedphase::count(schedphase::kEndIdle);
                         continue;
                     }
                     auto stop = scheduler_stop(
@@ -990,13 +1026,18 @@ void Machine::host_worker(uint32_t worker) {
                     }
                     host.paused = true;
                     host.notify_main();
+                    schedphase::mark(schedphase::kIdleRound);
+                    schedphase::count(schedphase::kEndIdle);
                     continue;
                 }
             }
             ++host.idle;
             host.worker_idle[worker] = true;
             if (gate_cost) gatecost::totals().idle_rounds.fetch_add(1, std::memory_order_relaxed);
+            schedphase::mark(schedphase::kIdleRound);
+            schedphase::count(schedphase::kEndIdle);
             host.worker_cv[worker].wait_for(lock, std::chrono::milliseconds(2));
+            schedphase::begin();
             host.worker_idle[worker] = false;
             --host.idle;
             continue;
@@ -1032,6 +1073,8 @@ void Machine::host_worker(uint32_t worker) {
         const uint64_t cost_t0 = frame_cost ? framecost::now_ns() : 0;
         gatecost::t_main = selected->address == main_thread_address();
         gatecost::t_thread = selected->address;
+        schedphase::mark(schedphase::kDispatch);
+        schedphase::count(schedphase::kEndSlice);
         lock.unlock();
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
@@ -1041,6 +1084,7 @@ void Machine::host_worker(uint32_t worker) {
                                        : std::chrono::steady_clock::time_point{};
         const uint64_t cost_ns = cost_t0 != 0 ? framecost::now_ns() - cost_t0 : 0;
         lock.lock();
+        schedphase::begin();
         // multicore: per-Cafe-core / per-thread slice time (FRAME-COST c0..c2, thr=) as in the cooperative loop;
         // under the gate because the per-thread table is not atomic. With parallel cores c0+c1+c2 may exceed
         // the frame's wall time.
@@ -1092,6 +1136,7 @@ void Machine::host_worker(uint32_t worker) {
         }
         coreinit_.advance_ticks(delta);
         const uint64_t total = host.executed.fetch_add(delta) + delta;
+        schedphase::mark(schedphase::kPost);
         if (gate_cost) {
             // Under the gate: one GATE-COST line about every 2 s, per frame of that window.
             static auto last = std::chrono::steady_clock::now();
@@ -1106,6 +1151,11 @@ void Machine::host_worker(uint32_t worker) {
                     // nxgate census (NWIIU_NX_LOCK_CENSUS=1): sleeps, who held the gate when main found it taken,
                     // hand-off / GX2-lock counters, + the platform's malloc-lock census.
                     const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
+                    // fableF1: the census sched hold of this window, read before take_census_line resets it (no
+                    // writer meanwhile: this thread holds the gate).
+                    std::array<uint64_t, schedphase::kSlots> sched_ns{};
+                    for (uint32_t s = 0; s < schedphase::kSlots; ++s)
+                        sched_ns[s] = gatecost::totals().sched_hold_ns[s].load(std::memory_order_relaxed);
                     std::string line = gatecost::take_census_line(
                         frames,
                         [](void* ctx, uint32_t pc) -> const char* {
@@ -1134,6 +1184,7 @@ void Machine::host_worker(uint32_t worker) {
                         line += buf;
                     }
                     if (auto hook = gatecost::extra_hook()) line += hook(frames);
+                    line += schedphase::take_line(frames, sched_ns);
                     std::fprintf(stderr, "nxgate: swap=%llu frames=%llu%s\n", static_cast<unsigned long long>(swap),
                                  static_cast<unsigned long long>(frames), line.c_str());
                 }
@@ -1158,6 +1209,7 @@ void Machine::host_worker(uint32_t worker) {
                 dump_threads(std::cerr);
             }
         }
+        schedphase::mark(schedphase::kPrint);
 
         if (slice.category == SliceCategory::terminal) {
             if (slice.terminal->category == StopCategory::guest_exit) {
@@ -1174,20 +1226,25 @@ void Machine::host_worker(uint32_t worker) {
             }
             host.paused = true;
             host.notify_main();
+            schedphase::mark(schedphase::kRequeue);
             continue;
         }
         if (selected->state == ThreadState::running) {
             requeue_self_ = true;
             enqueue(*selected);
             requeue_self_ = false;
+            requeued = selected;
         }
         current_ = nullptr;
+        schedphase::mark(schedphase::kRequeue);
 
-        std::lock_guard control(host.ctl);
+        std::unique_lock control(host.ctl, std::defer_lock);
+        lock_ctl(control);
         if (!host.budget_reached && total - host.run_start >= host.budget) {
             host.budget_reached = true;
             host.notify_main();
         }
+        schedphase::mark(schedphase::kCtlBot);
     }
 }
 
