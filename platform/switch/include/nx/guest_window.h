@@ -136,6 +136,38 @@ inline uint64_t parse_window_granule(const char* kb) {
     return bytes;
 }
 
+// pmwin (2026-12-23): validate-time commit words of the window (memory_commit.h ArenaCheckOnly / log_big_bytes).
+//   NWIIU_NX_WINDOW_CHECK_ONLY = 1 (default) | 0: heap creation and cache-range hints back nothing at validate time
+//     (0 = the nxmem behaviour: MEMCreateExpHeap over a 1 GiB MEM2 arena backs the whole GiB).
+//   NWIIU_NX_WINDOW_LOG_BIG_MB = n (default 64, 0 = off): log a validate that backs / skips >= n MiB (first 32).
+struct WindowCheckConfig {
+    bool check_only{true};
+    uint64_t log_big_bytes{uint64_t{64} << 20};
+};
+inline WindowCheckConfig parse_window_check(const char* check_only, const char* log_big_mb) {
+    WindowCheckConfig c;
+    if (check_only != nullptr && (std::strcmp(check_only, "0") == 0 || std::strcmp(check_only, "off") == 0))
+        c.check_only = false;
+    if (log_big_mb != nullptr && log_big_mb[0] != '\0') {
+        uint64_t v = 0;
+        bool ok = true;
+        for (const char* p = log_big_mb; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9' || v > 4096) { ok = false; break; }
+            v = v * 10 + static_cast<uint64_t>(*p - '0');
+        }
+        if (ok) c.log_big_bytes = v << 20;
+    }
+    return c;
+}
+
+// pmwin: the codemem window's backing is heap memory (BackingSlab), so it counts inside mallinfo arena: guest pages
+// are held once (window) and the paged store's 4 KiB pages are not allocated with an arena. nxm4 splits the arena.
+struct WindowBudget {
+    uint64_t arena{0};           // mallinfo arena (includes window backing)
+    uint64_t window_backing{0};  // BackingSlab bytes (inside arena)
+    uint64_t non_window() const { return arena > window_backing ? arena - window_backing : 0; }
+};
+
 // Window layout (memory.cpp's arena): attribute table (1 MiB) first, then the 4 GiB guest space, so guest address
 // `a` lives at window offset 1 MiB + a (host = base + 1 MiB + a, the same flat formula as the Mac arena: the
 // generated code needs no change). Helpers for the commit bookkeeping and its tests.

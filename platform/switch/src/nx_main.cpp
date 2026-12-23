@@ -16,6 +16,8 @@
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
 #include "runtime/mem_budget.h"
+#include "runtime/memory_commit.h"
+#include "nx/guest_window.h"
 #include <mutex>
 #include <thread>
 
@@ -916,6 +918,17 @@ void run_title(void*) {
                         static_cast<unsigned long long>(ws.pieces),
                         static_cast<unsigned long long>(ws.backing_reserved >> 20),
                         static_cast<unsigned long long>(ws.granule >> 10));
+                {
+                    // pmwin: arena minus window backing, and the validate-time commit accounting (memory_commit.h).
+                    const nx::WindowBudget wb{mi.arena, ws.backing_reserved};
+                    const auto cs = runtime::arena_commit_stats();
+                    nx::log("nxm4: pmwin nonwin=%llu MiB validate_commits=%llu validate=%llu MiB largest=%llu MiB "
+                            "touch_commits=%llu check_only_skips=%llu skipped=%llu MiB",
+                            (unsigned long long)(wb.non_window() >> 20), (unsigned long long)cs.validate_commits,
+                            (unsigned long long)(cs.validate_bytes >> 20), (unsigned long long)(cs.largest_validate >> 20),
+                            (unsigned long long)cs.touch_commits, (unsigned long long)cs.check_only_skips,
+                            (unsigned long long)(cs.check_only_skipped_bytes >> 20));
+                }
                 nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
                         (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
                         (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,

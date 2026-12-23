@@ -184,6 +184,13 @@ void install_commit_hooks() {
     nwii::runtime::ArenaCommitHooks hooks;
     hooks.commit = arena_commit_hook;
     hooks.policy = g_window.on_touch ? nwii::runtime::ArenaCommitPolicy::touch : nwii::runtime::ArenaCommitPolicy::map;
+    // pmwin: heap creation / cache hints back nothing at validate time; big validates are logged with their pc.
+    const WindowCheckConfig check = parse_window_check(std::getenv("NWIIU_NX_WINDOW_CHECK_ONLY"),
+                                                       std::getenv("NWIIU_NX_WINDOW_LOG_BIG_MB"));
+    hooks.check_only_scopes = check.check_only;
+    hooks.log_big_bytes = check.log_big_bytes;
+    boot_markf("window: pmwin check_only=%d log_big=%lu MiB", check.check_only ? 1 : 0,
+               static_cast<unsigned long>(check.log_big_bytes >> 20));
     nwii::runtime::set_arena_commit_hooks(hooks);
 }
 

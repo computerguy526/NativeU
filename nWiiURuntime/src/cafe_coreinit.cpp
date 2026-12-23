@@ -2,6 +2,7 @@
 #include "runtime/cafe_capture_policy.h"
 #include "runtime/yield_park.h"
 #include "runtime/cafe_coreinit.h"
+#include "runtime/memory_commit.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/cafe_locale.h"
 #include "runtime/cafe_time.h"
@@ -921,7 +922,8 @@ uint32_t CafeCoreinit::create_expanded_heap_impl(uint32_t base, uint32_t size,
         expanded_heaps_.contains(handle)) {
         return 0;
     }
-    validate_range(handle, end - handle, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin: heap creation checks the arena; headers back themselves
+      validate_range(handle, end - handle, pc, MemoryAccess::write); }
 
     const uint32_t start = handle + abi::kExpandedHeapSize;
     const auto [found, inserted] = expanded_heaps_.try_emplace(
@@ -991,7 +993,8 @@ uint32_t CafeCoreinit::create_frame_heap(uint32_t base, uint32_t size,
         frame_heaps_.contains(handle)) {
         return 0;
     }
-    validate_range(handle, end - handle, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin: heap creation checks the arena; headers back themselves
+      validate_range(handle, end - handle, pc, MemoryAccess::write); }
 
     const auto [found, inserted] = frame_heaps_.try_emplace(
         handle, FrameHeap{handle, handle + abi::kFrameHeapSize, end,
@@ -1051,7 +1054,8 @@ uint32_t CafeCoreinit::create_unit_heap(uint32_t base, uint32_t size,
         return 0;
     }
 
-    validate_range(handle, end - handle, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin: heap creation checks the arena; headers back themselves
+      validate_range(handle, end - handle, pc, MemoryAccess::write); }
 
     const uint32_t block_count = (end - start) / aligned_block_size;
     const uint32_t actual_end = start + block_count * aligned_block_size;
@@ -1181,7 +1185,8 @@ uint32_t CafeCoreinit::init_block_heap(
 
     validate_range(handle, abi::kBlockHeapSize, pc,
                    MemoryAccess::write);
-    validate_range(start, end - start, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin
+      validate_range(start, end - start, pc, MemoryAccess::write); }
 
     for (uint32_t offset = 0; offset < abi::kBlockHeapSize; offset += 4) {
         abi::write_u32(memory_, handle, offset, 0, pc);
@@ -4251,7 +4256,8 @@ runtime.register_handler(
             const uint32_t end = (base + bytes) & ~3u;
             if (end - handle <= header || expanded_heaps_.contains(handle) ||
                 frame_heaps_.contains(handle)) return HleAction::return_to_lr;
-            validate_range(handle, end - handle, cpu.pc, MemoryAccess::write);
+            { const ArenaCheckOnly check_only;  // pmwin
+              validate_range(handle, end - handle, cpu.pc, MemoryAccess::write); }
             for (uint32_t i = 0; i < header; i += 4)
                 memory.write32(handle + i, 0, cpu.pc);
             memory.write32(handle, 0x55535248u, cpu.pc); // USRH
@@ -4345,6 +4351,7 @@ runtime.register_handler(
         // The host runtime has unified CPU/GPU memory and no emulated data
         // cache, so Cafe cache range operations only preflight their source.
         const WatchQuiet quiet;  // sogpu: no data moves (memory_watch.h)
+        const ArenaCheckOnly check_only;  // pmwin: a cache hint dereferences nothing
         memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                               MemoryAccess::read);
         return HleAction::return_to_lr;

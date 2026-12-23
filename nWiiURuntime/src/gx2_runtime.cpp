@@ -1,6 +1,7 @@
 #include "runtime/cheats.h"
 #include "runtime/dmae_copy.h"
 #include "runtime/memory_watch.h"
+#include "runtime/memory_commit.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/frame_log.h"
 #include "runtime/gx2_clear_fill.h"
@@ -5708,6 +5709,7 @@ runtime.register_handler(
                 // image pointer is still null. Nothing to make coherent then.
                 try {
                     const WatchQuiet quiet;  // sogpu: coherency hint, no data (memory_watch.h)
+                    const ArenaCheckOnly check_only;  // pmwin: nothing is dereferenced here
                     memory_.validate_range(buffer, size, cpu.pc,
                                            MemoryAccess::read);
                 } catch (const GuestFault&) {

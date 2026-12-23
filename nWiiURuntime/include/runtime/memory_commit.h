@@ -32,7 +32,43 @@ struct ArenaCommitHooks {
     // Optional: called by init_store right after an arena range is reserved (tests use it to protect the range).
     void (*created)(void* base, uint64_t bytes) = nullptr;
     ArenaCommitPolicy policy = ArenaCommitPolicy::map;
+    // pmwin (2026-12-23): validation-only callers (heap creation over a whole arena, cache-range hints) run inside an
+    // ArenaCheckOnly scope; with this on (NWIIU_NX_WINDOW_CHECK_ONLY, default 1 with the window) their validate does
+    // the bounds/permission check but backs nothing. Off = the nxmem behaviour (validate backs the whole range).
+    bool check_only_scopes = true;
+    // pmwin: one stderr line per validate that backs (or, in a check-only scope, skips) at least this many bytes
+    // (0 = never). The first 32 only. Names the guest pc, so the next title's big validator is found in one run.
+    uint64_t log_big_bytes = 0;
 };
+
+// pmwin: the paged store backs nothing on a validate (a never-written page reads as zero, a write allocates its
+// page), so a title that creates an expanded heap over its 1 GiB MEM2 arena costs a few header pages there. Under
+// commit policy touch the same validate backed the whole GiB at once (Color Splash: +1054 MiB in one guest run ->
+// std::bad_alloc in the 2304 MiB heap at 130 s). A caller that only checks a range, and then touches it only through
+// write8..64 / write_bytes / fill / checked_span (which back what they touch themselves), wraps the check in this
+// scope. Thread-local and nestable. The caller must not dereference arena pointers into the range inside the scope.
+class ArenaCheckOnly {
+public:
+    ArenaCheckOnly();
+    ~ArenaCheckOnly();
+    ArenaCheckOnly(const ArenaCheckOnly&) = delete;
+    ArenaCheckOnly& operator=(const ArenaCheckOnly&) = delete;
+
+private:
+    bool previous_;
+};
+
+// pmwin: commit accounting for the nxm4 line and tests (bytes as asked by memory.cpp, before granule rounding).
+struct ArenaCommitStats {
+    uint64_t validate_commits = 0;        // validate / validate_range calls that backed bytes
+    uint64_t validate_bytes = 0;          // bytes they asked to back
+    uint64_t touch_commits = 0;           // touch_page commits (first write of a page)
+    uint64_t check_only_skips = 0;        // validates inside ArenaCheckOnly that backed nothing
+    uint64_t check_only_skipped_bytes = 0;
+    uint64_t largest_validate = 0;        // largest single validate commit (bytes)
+};
+ArenaCommitStats arena_commit_stats();
+void reset_arena_commit_stats();
 
 // Installs (or, with a default-constructed value, removes) the process-wide hook. Not synchronised with guest
 // accesses: install before the first GuestMemory that should use it is constructed / mapped.
