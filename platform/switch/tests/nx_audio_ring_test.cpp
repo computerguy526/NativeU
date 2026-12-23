@@ -116,6 +116,48 @@ int main() {
         g2.pop_fill(o.data(), 256);
         g2.pop_fill(o.data(), 256, 0.0f);
         require(o[100] == 0, "mute covers concealment");
+        // nxaudio3: worst sample step over everything a ring played (both channels)
+        auto worst_step = [](const std::vector<int16_t>& v) {
+            int w = 0;
+            for (size_t i = 1; i < v.size() / 2; ++i)
+                for (int ch = 0; ch < 2; ++ch) {
+                    const int d = std::abs(v[i * 2 + ch] - v[(i - 1) * 2 + ch]);
+                    if (d > w) w = d;
+                }
+            return w;
+        };
+        // nxaudio3 (a): real data after a long gap must not splice the pre-gap history into the next loop
+        {
+            Ring h(8192);
+            h.set_conceal(true);
+            std::vector<int16_t> heard, big(2 * 8192);
+            tone(big.data(), 0, 4096);
+            auto pop = [&](uint32_t n) { h.pop_fill(o.data(), n); heard.insert(heard.end(), o.begin(), o.begin() + n * 2); };
+            h.push(big.data(), 1152);
+            pop(1024);
+            pop(1024);                                  // loss starts (128 real + loop)
+            for (int i = 0; i < 12; ++i) pop(1024);     // loop, fade, silence
+            std::vector<int16_t> later(2 * 1152);
+            tone(later.data(), 30000, 1152);            // new, unrelated phase
+            h.push(later.data(), 1152);
+            pop(1024);                                  // crossfade back in
+            pop(1024);                                  // 128 real + loop over the post-gap audio only
+            pop(1024);
+            require(worst_step(heard) <= 2400, "no click from a stale history after a gap (nxaudio3)");
+        }
+        // nxaudio3 (b): a history shorter than the 240-frame seam crossfade still loops without clicks
+        {
+            Ring sh(8192);
+            sh.set_conceal(true);
+            std::vector<int16_t> heard;
+            auto pop = [&](uint32_t n) { sh.pop_fill(o.data(), n); heard.insert(heard.end(), o.begin(), o.begin() + n * 2); };
+            sh.push(src.data(), 288);                   // only 288 frames of history
+            pop(1024);
+            pop(1024);
+            pop(1024);
+            require(sh.concealed_frames() > 0, "short history is concealed");
+            require(worst_step(heard) <= 2400, "short loop: no click at the wrap (nxaudio3)");
+        }
     }
     std::puts("nx_audio_ring_test OK");
     return 0;

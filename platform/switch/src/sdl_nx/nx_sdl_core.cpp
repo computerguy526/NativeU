@@ -48,7 +48,7 @@ bool g_keys[SDL_SCANCODE_COUNT]{};
 // three 1024-frame buffers (21.3 ms each, ~64 ms queued), on its own thread (role audio: core 2, priority 0x2B), paced
 // by audout buffer release: each released buffer is refilled from the ring at once, silence for what is missing.
 struct SDL_AudioStream {
-    nwii::nx::audio::Ring ring{8192};  // ~170 ms
+    nwii::nx::audio::Ring ring{65536};  // nxaudio3: ~1365 ms, 256 KiB (was 8192 = 170 ms; adaptive pacing queues up to 800 ms)
     std::atomic<float> gain{1.0f};
     std::atomic<bool> running{false};
     std::atomic<bool> pump_done{true};   // nxfix2: DestroyAudioStream waits for the pump to leave

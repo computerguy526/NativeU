@@ -115,6 +115,8 @@ public:
     // completion callbacks (client, block, status, context).
     void queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
                               uint32_t r5, uint32_t r6);
+    // nxaudio3: AX frames queued but not begun yet (pending begin-stage callbacks; O(pending), once per swap).
+    uint32_t pending_audio_frames() const;
     void queue_audio_callback(uint32_t function,
                               std::array<uint32_t, 3> arguments,
                               CafeRuntime::AudioCallbackStage stage);
