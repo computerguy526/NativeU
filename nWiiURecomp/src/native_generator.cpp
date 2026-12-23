@@ -1390,6 +1390,10 @@ std::string generate_native(
     const auto spans = pair_span_indices(instructions, paired, regions);
     if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
     if (collect) output << "#include \"runtime/native_edges.h\"\n";
+    const bool hot_block = options != nullptr && options->hot_blocks.contains(start_address);
+    const bool warm_block = options != nullptr && !hot_block &&
+                            options->warm_blocks.contains(start_address);
+    if (hot_block || warm_block) output << "#include \"runtime/hot_layout.h\"\n";
     if (paired) output << "#include \"runtime/ppc_pairs.h\"\n";
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
@@ -1423,9 +1427,18 @@ std::string generate_native(
         }
         output << "#endif\n";
     }
+    // --hot-tiers: tier 0/1 bodies carry a tier-prefixed name; `name` is an
+    // alias (or, without ELF aliases, a forwarding entry) emitted after it.
+    const auto tier = options != nullptr ? options->tier_names.find(start_address)
+                                         : std::map<uint32_t, uint8_t>::const_iterator{};
+    const bool tiered = options != nullptr && tier != options->tier_names.end();
+    const std::string body_name =
+        tiered ? "nwii_t" + std::to_string(tier->second) + "_" + std::string(name)
+               : std::string(name);
     output << "\n"
-              "extern \"C\" void "
-           << name
+              "extern \"C\" "
+           << (hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "") << "void "
+           << body_name
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"
               "    (void)memory;\n";
@@ -1571,6 +1584,8 @@ std::string generate_native(
                << ", cpu.pc, outcome | reason);\n";
     }
     output << "}\n";
+    if (tiered)
+        output << "NWII_TIER_ALIAS(" << name << ", " << body_name << ")\n";
     return output.str();
 }
 } // namespace

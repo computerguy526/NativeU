@@ -169,6 +169,28 @@ if(NWIIU_NX_GENERATED)
     nwiiu_nx_nro(yoshi_nx ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
     target_include_directories(yoshi_nx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx PRIVATE nwiiu_sdl_nx)
+    # nxcode: an export made with `--hot-order ... --hot-tiers` carries hot_sections.ld (the hot parts of the profile's
+    # tier 0/1 blocks, hottest tier first). GNU ld --section-ordering-file places them at the start of .text; the
+    # NRO header (crt0) has to stay at offset 0, so it is listed first. -DNWIIU_NX_HOT_SECTIONS=OFF links without.
+    option(NWIIU_NX_HOT_SECTIONS "pack the export's hot_sections.ld tiers at the start of .text" ON)
+    if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
+            ".text : {\n  KEEP (*(.crt0))\n${nx_hot_sections}"
+            # The runtime goes right after the tiers: a recompiled block calls it on every guest access (no
+            # arena in an NRO), and from the front of a ~400 MB .text it would be out of CALL26 range at the end
+            # (every call through a long-branch stub: A run 1, ~1.7 MB of stubs, slower than the base).
+            "  *libnwiiu_runtime.a:*(.text.unlikely .text.unlikely.* .text.hot .text.hot.* .text .text.*)\n}\n")
+        # The hot/cold split moves every partitioned block's cold part (.text.unlikely) and every tier body to the
+        # front of a ~400 MB .text, so far more CALL26/JUMP26 branches need long-branch stubs. With the default stub
+        # group (~127 MB) GNU ld 2.46 placed some stubs out of reach ("relocation truncated to fit"); 32 MB groups
+        # link (17 min on the laptop vs 38 s for the base layout).
+        target_link_options(yoshi_nx PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld"
+            "-Wl,--stub-group-size=0x2000000")
+        set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        message(STATUS "nxcode: hot sections packed from ${NWIIU_NX_GENERATED}/hot_sections.ld")
+    endif()
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
     target_link_libraries(yoshi_nx_interp PRIVATE nwiiu_sdl_nx)
