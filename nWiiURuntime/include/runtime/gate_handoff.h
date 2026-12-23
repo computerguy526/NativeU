@@ -134,6 +134,16 @@ public:
 
     uint32_t blocked_waiters() const { return waiters_.load(std::memory_order_relaxed); }
 
+    // fableF2 SEG: the holder hands the lock to the oldest blocked waiter (direct hand-off, so the holder cannot
+    // barge back in first), then queues for it again. Returns false (lock kept, nothing done) with no blocked waiter.
+    bool yield_to_waiter() {
+        if (waiters_.load(std::memory_order_seq_cst) == 0) return false;
+        handoff_wanted_.store(true, std::memory_order_seq_cst);
+        unlock();
+        lock();
+        return true;
+    }
+
 private:
     bool spin() {
         const uint64_t t0 = mono_ns();

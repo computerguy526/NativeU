@@ -649,7 +649,45 @@ private:
         // import (or calls another list), so its replay must hold the big gate.
         bool gate_big{};
         bool gate_checked{};  // gate_big computed for this recording (lazily, at the first call)
+        // fableF2 NWIIU_GX2_SEG (not saved): run table, one byte per command (kSegOwn / kSegBig / kSegNested),
+        // computed lazily at the first segmented replay; seg_gen counts the recordings stored at this address
+        // (GX2EndDisplayList carries it over the entry replacement and adds one).
+        std::vector<uint8_t> seg_run;
+        bool seg_checked{};
+        uint64_t seg_gen{};
     };
+    static constexpr uint8_t kSegOwn = 0, kSegBig = 1, kSegNested = 2;
+    static constexpr uint32_t kSegMergeK = 8;      // own runs shorter than this join a neighbouring gated run
+    static constexpr uint32_t kSegYieldEvery = 64;  // commands between seg_yield polls
+    // fableF2 SEG: commands + run table of a recording replaced while a replay walks it (End at an address in
+    // active_replay_lists_). Moved here, so the replay's pointers stay valid; emptied when no replay is active.
+    struct SegPinned {
+        std::vector<RecordedDisplayListCommand> commands;
+        std::vector<uint8_t> seg_run;
+    };
+    std::vector<SegPinned> dl_seg_graveyard_;
+    struct SegStats {  // cumulative (tests); the dlmemo line prints the delta per report
+        uint64_t lists{}, runs{}, trades{}, trade_try{}, trade_window{}, yields{}, detached{}, foreign{};
+        uint64_t windows{};  // every window of this runtime's owner (revalidation trigger)
+        uint64_t stale_memo{};  // =check: a replaced recording left memo_valid after a replay (must stay 0)
+    };
+    // tests only (gx2_gate_seg_test negative controls)
+    static std::atomic<bool>& seg_pin_disabled_for_test() {
+        static std::atomic<bool> v{false};
+        return v;
+    }
+    static std::atomic<bool>& seg_revalidate_disabled_for_test() {
+        static std::atomic<bool> v{false};
+        return v;
+    }
+    SegStats seg_stats_, seg_stats_reported_;
+    void seg_build_runs(RecordedDisplayList& list);
+    // =check: bind state before a window (recorders excluded by RecorderSlots; counters / invalidate ring
+    // normalised before the compare).
+    std::unique_ptr<Gx2State> seg_check_before_;
+    uint32_t seg_foreign_logged_{};
+    static void seg_hook_before(void* self);
+    static void seg_hook_after(void* self);
     Gx2DisplayListContext& current_display_list();
     friend struct Gx2RuntimeTestAccess;
     bool replay_block_is_bound(uint32_t address, uint32_t capacity) const;

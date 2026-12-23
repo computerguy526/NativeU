@@ -3291,6 +3291,75 @@ bool Gx2Runtime::list_needs_big_gate(const std::vector<RecordedDisplayListComman
     return false;
 }
 
+// fableF2 SEG: run table of one recording. kSegOwn = own/draw tier (GX2 lock is enough), kSegBig = needs the big
+// gate (not reviewed counts as gated), kSegNested = a nested list call (resolved under the GX2 lock, segments
+// itself). An own run shorter than kSegMergeK between or next to gated commands joins them (no trade thrash).
+void Gx2Runtime::seg_build_runs(RecordedDisplayList& list) {
+    if (display_list_gate_kind_.size() != display_list_handler_names_.size()) list_needs_big_gate({});
+    const size_t n = list.commands.size();
+    list.seg_run.assign(n, kSegBig);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t c = list.commands[i].command;
+        if (c == 0 || c > display_list_gate_kind_.size()) continue;
+        const auto& name = display_list_handler_names_[c - 1];
+        if (name == "GX2CallDisplayList" || name == "GX2DirectCallDisplayList") list.seg_run[i] = kSegNested;
+        else if (display_list_gate_kind_[c - 1] == 1) list.seg_run[i] = kSegOwn;
+    }
+    for (size_t a = 0; a < n;) {
+        if (list.seg_run[a] != kSegOwn) {
+            ++a;
+            continue;
+        }
+        size_t b = a;
+        while (b < n && list.seg_run[b] == kSegOwn) ++b;
+        const bool gated_left = a > 0 && list.seg_run[a - 1] == kSegBig;
+        const bool gated_right = b < n && list.seg_run[b] == kSegBig;
+        if (b - a < kSegMergeK && (gated_left || gated_right))
+            for (size_t i = a; i < b; ++i) list.seg_run[i] = kSegBig;
+        a = b;
+    }
+    list.seg_checked = true;
+}
+
+namespace {
+// =check: counters and rings that move without changing what later commands bind.
+void seg_normalise(Gx2State& s, const Gx2State& ref) {
+    s.invalidate_seq = ref.invalidate_seq;
+    s.invalidate_ring = ref.invalidate_ring;
+    s.last_invalidate = ref.last_invalidate;
+    s.draw_count = ref.draw_count;
+    s.last_draw = ref.last_draw;
+    s.swap_count = ref.swap_count;
+    s.flip_count = ref.flip_count;
+    s.last_flip = ref.last_flip;
+    s.last_vsync = ref.last_vsync;
+    s.vsync_wait_count = ref.vsync_wait_count;
+    s.flush_count = ref.flush_count;
+    s.color_clear_count = ref.color_clear_count;
+    s.depth_stencil_clear_count = ref.depth_stencil_clear_count;
+    s.scan_copy_count = ref.scan_copy_count;
+}
+}  // namespace
+
+void Gx2Runtime::seg_hook_before(void* self) {
+    auto& rt = *static_cast<Gx2Runtime*>(self);
+    if (!rt.seg_check_before_) rt.seg_check_before_ = std::make_unique<Gx2State>();
+    *rt.seg_check_before_ = rt.state_;
+}
+
+void Gx2Runtime::seg_hook_after(void* self) {
+    auto& rt = *static_cast<Gx2Runtime*>(self);
+    Gx2State now = rt.state_;
+    seg_normalise(now, *rt.seg_check_before_);
+    if (now == *rt.seg_check_before_) return;
+    ++rt.seg_stats_.foreign;
+    if (rt.seg_foreign_logged_ < 24) {
+        ++rt.seg_foreign_logged_;
+        std::fprintf(stderr, "gx2seg-foreign import=%08X thread=%08X swap=%u\n", gx2gate::seg_last_gated_pc(),
+                     gx2gate::seg_last_gated_thread(), rt.state_.swap_count);
+    }
+}
+
 void Gx2Runtime::dl_memo_report() {
     auto& st = dl_memo_stats_;
     const double f = static_cast<double>(std::max<uint64_t>(1, state_.swap_count - st.last_swap));
@@ -3306,6 +3375,18 @@ void Gx2Runtime::dl_memo_report() {
         st.why_new / f, st.why_moved / f, st.why_transient / f, st.why_empty / f,
         static_cast<unsigned long long>(st.checked), static_cast<unsigned long long>(st.bad),
         st.gate_escalations / f);
+    if (gx2gate::seg_active() != 0) {
+        const SegStats& a = seg_stats_;
+        const SegStats& b = seg_stats_reported_;
+        std::fprintf(stderr,
+            "gx2seg: swap=%llu seg_lists/f=%.1f seg_runs/f=%.1f seg_trades/f=%.1f (try=%.1f window=%.1f) "
+            "seg_yields/f=%.1f seg_detached=%llu seg_foreign=%llu\n",
+            static_cast<unsigned long long>(state_.swap_count), (a.lists - b.lists) / f, (a.runs - b.runs) / f,
+            (a.trades - b.trades) / f, (a.trade_try - b.trade_try) / f, (a.trade_window - b.trade_window) / f,
+            (a.yields - b.yields) / f, static_cast<unsigned long long>(a.detached),
+            static_cast<unsigned long long>(a.foreign));
+        seg_stats_reported_ = seg_stats_;
+    }
     const uint64_t checked = st.checked, bad = st.bad;
     const uint32_t logged = st.logged;
     st = DlMemoStats{};
@@ -3451,8 +3532,17 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     active_replay_lists_.push_back(address);
     struct ActiveReplay {
         std::vector<uint32_t>& lists;
-        ~ActiveReplay() { lists.pop_back(); }
-    } active_replay{active_replay_lists_};
+        std::vector<SegPinned>& graveyard;
+        ~ActiveReplay() {
+            lists.pop_back();
+            // fableF2 SEG: pinned recordings live until no replay walks any list (replays nest LIFO).
+            if (lists.empty() && !graveyard.empty()) graveyard.clear();
+        }
+    } active_replay{active_replay_lists_, dl_seg_graveyard_};
+    // fableF2 NWIIU_GX2_SEG: owner thread, entered on the GX2 lock alone -> replay in runs (gx2_gate.h).
+    const bool seg = gx2gate::seg_active() != 0 && gx2gate::seg_can();
+    const gx2gate::SegHook seg_hook{this, &Gx2Runtime::seg_hook_before, &Gx2Runtime::seg_hook_after};
+    const gx2gate::SegHook* const seg_hook_ptr = gx2gate::seg_active() == 2 ? &seg_hook : nullptr;
     if (list->live_barrier != 0) {
         // csrender F4: re-recorded over its own replay block.
         // nxrerec NWIIU_DL_RERECORD_ORPHAN=1: when the renderer has not yet
@@ -3492,8 +3582,8 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     const bool memo_hit = memo_block_before && !transient_indices &&
         list->replay_address == list->memo_address && list->replay_capacity == list->memo_capacity;
     // fast: skip the writes. check: skip unless the compare fails. verify: compare, write anyway.
-    const bool memo_skip = memo_hit && dl_memo_mode_ != kDlMemoVerify;
-    const bool memo_compare = memo_hit && dl_memo_mode_ != kDlMemoFast;
+    bool memo_skip = memo_hit && dl_memo_mode_ != kDlMemoVerify;
+    bool memo_compare = memo_hit && dl_memo_mode_ != kDlMemoFast;
     uint64_t memo_bytes = 0;
     bool memo_complete = true;  // every payload of the list is in the block after this replay
     if (memo_on) {
@@ -3553,9 +3643,68 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
 
     if (slow.on) slow.line.cmds = static_cast<uint32_t>(display_list.commands.size());
     uint32_t slow_index = 0;
+    // fableF2: the walk uses a pointer pair and locals taken here, never the entry (a segmented replay's window
+    // may let GX2EndDisplayList replace it; the old commands are pinned in dl_seg_graveyard_).
+    const RecordedDisplayListCommand* const commands_begin = display_list.commands.data();
     const RecordedDisplayListCommand* const commands_end =
         display_list.commands.data() + display_list.commands.size();
-    for (const auto& recorded : display_list.commands) {
+    const uint32_t list_size = display_list.size;
+    const uint32_t list_replay_address = display_list.replay_address;
+    const uint32_t list_replay_capacity = display_list.replay_capacity;
+    const uint8_t* seg_run = nullptr;
+    uint64_t seg_gen0 = 0, seg_windows_seen = 0;
+    bool seg_detached = false;
+    uint32_t seg_since_yield = 0;
+    if (seg) {
+        if (!list->seg_checked) seg_build_runs(*list);
+        seg_run = list->seg_run.data();
+        seg_gen0 = list->seg_gen;
+        seg_windows_seen = seg_stats_.windows;
+        ++seg_stats_.lists;
+    }
+    // After a window: was this recording replaced? Then finish the old commands (pinned), write every payload,
+    // and leave the new recording's memo invalid with a live barrier (detached).
+    const auto seg_revalidate = [&] {
+        if (seg_stats_.windows == seg_windows_seen) return;
+        if (seg_revalidate_disabled_for_test().load(std::memory_order_relaxed)) return;
+        seg_windows_seen = seg_stats_.windows;
+        if (!seg_detached && list->seg_gen != seg_gen0) {
+            seg_detached = true;
+            ++seg_stats_.detached;
+            memo_skip = false;
+            memo_compare = false;
+        }
+    };
+    for (const RecordedDisplayListCommand* recorded_it = commands_begin; recorded_it != commands_end;
+         ++recorded_it) {
+        const RecordedDisplayListCommand& recorded = *recorded_it;
+        if (seg) {
+            const size_t index = static_cast<size_t>(recorded_it - commands_begin);
+            const uint8_t run = seg_run[index];
+            if (run == kSegBig) {
+                if (index == 0 || seg_run[index - 1] != kSegBig) ++seg_stats_.runs;
+                const int r = gx2gate::seg_need_big(seg_hook_ptr);
+                if (r > 0) {
+                    ++seg_stats_.trades;
+                    if (r == 1) {
+                        ++seg_stats_.trade_try;
+                    } else {
+                        ++seg_stats_.trade_window;
+                        ++seg_stats_.windows;
+                    }
+                }
+            } else {
+                gx2gate::seg_drop_big();
+                if (run == kSegNested || ++seg_since_yield >= kSegYieldEvery) {
+                    seg_since_yield = 0;
+                    if (gx2gate::seg_yield(seg_hook_ptr)) {
+                        ++seg_stats_.yields;
+                        ++seg_stats_.windows;
+                    }
+                }
+            }
+            seg_revalidate();
+        }
         if (dl_prefetch_) {
             // hw40: the walk misses the cache on every 152-B command (3 lines) and on its
             // payload; ask for the command two ahead and the next payload while this handler runs.
@@ -3588,7 +3737,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         const uint64_t child_start = profile ? timings.completed_self_ns : 0;
         const uint32_t command = recorded.command;
         const uint32_t command_size = kDisplayListCommandTokenSize;
-        if (size < display_list.size) {
+        if (size < list_size) {
             if (command_size > size) {
                 throw GuestFault("GX2 display list ends within an HLE command",
                                  address, size, pc, MemoryAccess::read);
@@ -3615,9 +3764,9 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                 (replay_data_offset + 15) & ~uint32_t{15};
             data_address =
                 scratch_index ? kDisplayListReplayScratch + 0x1000 + scratch_start
-                              : display_list.replay_address + replay_data_offset;
+                              : list_replay_address + replay_data_offset;
             if (!scratch_index && recorded.data.size() >
-                display_list.replay_capacity - replay_data_offset) {
+                list_replay_capacity - replay_data_offset) {
                 throw GuestFault("GX2 display list payload is too large",
                                  data_address, recorded.data.size(), pc,
                                  MemoryAccess::write);
@@ -3640,7 +3789,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                         std::fprintf(stderr,
                             "dlmemo-mismatch list=%08X cmd=%s block=%08X addr=%08X size=%zu first=+%zu "
                             "swap=%llu\n", address, display_list_handler_names_[command - 1].c_str(),
-                            display_list.replay_address, data_address, recorded.data.size(), at,
+                            list_replay_address, data_address, recorded.data.size(), at,
                             static_cast<unsigned long long>(state_.swap_count));
                     }
                 }
@@ -3762,9 +3911,13 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             break;
         }
     }
+    if (seg) {
+        seg_revalidate();
+        gx2gate::seg_drop_big();
+    }
     if (memo_on) {
         auto& st = dl_memo_stats_;
-        st.commands += display_list.commands.size();
+        st.commands += static_cast<size_t>(commands_end - commands_begin);
         if (memo_skip) {
             ++st.skip_lists;
             st.skip_bytes += memo_bytes;
@@ -3777,6 +3930,19 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                            (memo_complete || memo_hit);
         list->memo_address = list->replay_address;
         list->memo_capacity = list->replay_capacity;
+    }
+    if (seg_detached) {
+        // the entry holds a newer recording than the commands just replayed: its first replay rewrites the
+        // block and waits for what was just queued
+        list->memo_valid = false;
+        if (render_live_) list->live_barrier = live_ticket_();
+    }
+    if (seg && gx2gate::seg_active() == 2 && list->seg_gen != seg_gen0 && list->memo_valid) {
+        ++seg_stats_.stale_memo;
+        if (seg_stats_.stale_memo <= 8)
+            std::fprintf(stderr, "gx2seg-stale-memo list=%08X gen=%llu->%llu swap=%u\n", address,
+                         static_cast<unsigned long long>(seg_gen0), static_cast<unsigned long long>(list->seg_gen),
+                         state_.swap_count);
     }
     if (profile && timings.depth == 1) {
         const auto now = std::chrono::steady_clock::now();
@@ -5118,7 +5284,24 @@ runtime.register_handler(
         // nxL3 NWIIU_GX2_GATE=draw: this call may hold only the GX2 lock. A list with commands
         // outside the own/draw tier (or none recorded: the PM4 path) trades up to the big gate
         // before anything is touched; the table is read again afterwards.
-        if (gx2gate::word_level() >= 2) {
+        if (gx2gate::seg_active() != 0 && gx2gate::seg_can()) {
+            // fableF2 NWIIU_GX2_SEG: no whole-list trade-up; the replay takes the big gate per run. A call with
+            // no recording (PM4 path: shared cache + allocator) takes it for the call; after a window the
+            // table is read again.
+            if (list == nullptr) {
+                const gx2gate::SegHook hook{this, &Gx2Runtime::seg_hook_before, &Gx2Runtime::seg_hook_after};
+                const int r = gx2gate::seg_need_big(gx2gate::seg_active() == 2 ? &hook : nullptr);
+                if (r > 0) {
+                    ++seg_stats_.runs;
+                    ++seg_stats_.trades;
+                    ++(r == 1 ? seg_stats_.trade_try : seg_stats_.trade_window);
+                    if (r == 2) {
+                        ++seg_stats_.windows;
+                        list = find_list(cpu.gpr[3]);
+                    }
+                }
+            }
+        } else if (gx2gate::word_level() >= 2) {
             if (list != nullptr && !list->gate_checked) {
                 list->gate_big = list_needs_big_gate(list->commands);
                 list->gate_checked = true;
@@ -5340,8 +5523,16 @@ runtime.register_handler(
                 finished = std::move(commands);
             }
             auto& entry = recorded_display_lists_[display_list.address];
+            // fableF2 SEG: a replay that walks this entry (a segmented replay in a window) keeps the old
+            // commands and run table alive; seg_gen tells it the recording was replaced.
+            const uint64_t seg_gen = entry.seg_gen + 1;
+            if (!seg_pin_disabled_for_test().load(std::memory_order_relaxed) &&
+                std::find(active_replay_lists_.begin(), active_replay_lists_.end(), display_list.address) !=
+                    active_replay_lists_.end())
+                dl_seg_graveyard_.push_back({std::move(entry.commands), std::move(entry.seg_run)});
             entry = {size, display_list.capacity, entry.replay_address,
                      entry.replay_capacity, std::move(finished)};
+            entry.seg_gen = seg_gen;
             entry.payload_size = static_cast<uint32_t>(payload_size);
             entry.indexless_payload_size = static_cast<uint32_t>(indexless_payload_size);
             entry.max_index_size = max_index_size;

@@ -409,6 +409,9 @@ std::atomic<uint64_t> g_rec_fallback{0}, g_rec_unwrapped{0}, g_rec_slot_foreign{
 std::array<std::atomic<uint64_t>, 3> g_rec_slot_thread{};
 std::atomic<uint64_t> g_rec_thread_ids{0};
 thread_local uint64_t t_rec_thread_id = 0;
+// fableF2 NWIIU_GX2_SEG: 0 = off, 1 = on, 2 = check (set by run_host_threads; needs the draw tier).
+std::atomic<int> g_gx2_seg{0};
+std::atomic<uint32_t> g_last_gated_thread{0}, g_last_gated_pc{0};
 void gx2_lock() {
     if (t_gx2_depth++ == 0) gx2_lock_object().lock();
 }
@@ -433,6 +436,33 @@ bool (*g_escalate)(void*) = nullptr;
 std::atomic<void*> g_escalate_host{nullptr};
 }  // namespace
 bool (*g_escalate_rec)(void*) = nullptr;
+struct SegOps {
+    bool (*can)(void*);
+    int (*need_big)(void*, const SegHook*);
+    void (*drop_big)(void*);
+    bool (*yield)(void*, const SegHook*);
+};
+SegOps g_seg_ops{};
+int seg_active() { return g_gx2_seg.load(std::memory_order_relaxed); }
+bool seg_can() {
+    if (g_gx2_seg.load(std::memory_order_relaxed) == 0) return false;
+    void* host = g_escalate_host.load(std::memory_order_acquire);
+    return host != nullptr && g_seg_ops.can(host);
+}
+int seg_need_big(const SegHook* hook) {
+    void* host = g_escalate_host.load(std::memory_order_acquire);
+    return host != nullptr && g_seg_ops.need_big != nullptr ? g_seg_ops.need_big(host, hook) : -1;
+}
+void seg_drop_big() {
+    void* host = g_escalate_host.load(std::memory_order_acquire);
+    if (host != nullptr && g_seg_ops.drop_big != nullptr) g_seg_ops.drop_big(host);
+}
+bool seg_yield(const SegHook* hook) {
+    void* host = g_escalate_host.load(std::memory_order_acquire);
+    return host != nullptr && g_seg_ops.yield != nullptr && g_seg_ops.yield(host, hook);
+}
+uint32_t seg_last_gated_thread() { return g_last_gated_thread.load(std::memory_order_relaxed); }
+uint32_t seg_last_gated_pc() { return g_last_gated_pc.load(std::memory_order_relaxed); }
 thread_local uint8_t t_rec = 0;
 uint64_t rec_fallbacks() { return g_rec_fallback.load(std::memory_order_relaxed); }
 uint64_t rec_unwrapped() { return g_rec_unwrapped.load(std::memory_order_relaxed); }
@@ -482,6 +512,11 @@ struct Machine::HostThreads final : HleGate {
                 took = 3;
                 big.lock();
                 gx2_lock();
+                if (g_gx2_seg.load(std::memory_order_relaxed) == 2) {
+                    g_last_gated_thread.store(Machine::current_ != nullptr ? Machine::current_->address : 0,
+                                              std::memory_order_relaxed);
+                    g_last_gated_pc.store(gx2gate::t_pc, std::memory_order_relaxed);
+                }
             }
         } else {
             big.lock();
@@ -500,8 +535,50 @@ struct Machine::HostThreads final : HleGate {
             gx2gate::t_rec = 0;
             return;
         }
+        if (t_depth == 0) t_seg_big = false;
         if (took != 1) gx2_unlock();
         if (took != 2) big.unlock();
+    }
+    // fableF2 SEG (gx2_gate.h): segmented replay on the owner thread. Only at depth 1 with the GX2 lock held once,
+    // so a window (GX2 lock released, big gate, GX2 lock) never holds anything while it waits: lock order holds.
+    static thread_local bool t_seg_big;  // the big gate is held because SEG took it
+    bool seg_can_here() const {
+        return t_depth == 1 && t_gx2_depth == 1 && (t_took[0] == 2 || (t_took[0] == 3 && t_seg_big));
+    }
+    int seg_need_big(const gx2gate::SegHook* hook) {
+        if (t_depth != 1) return -1;
+        uint8_t& took = t_took[0];
+        if (took == 1 || took == 3) return 0;
+        if (took != 2 || t_gx2_depth != 1) return -1;
+        if (gx2gate::seg_big_disabled_for_test().load(std::memory_order_relaxed)) return 0;
+        if (big.try_lock()) {
+            took = 3;
+            t_seg_big = true;
+            return 1;
+        }
+        if (hook != nullptr) hook->before(hook->ctx);
+        gx2_unlock();
+        big.lock();
+        gx2_lock();
+        took = 3;
+        t_seg_big = true;
+        if (hook != nullptr) hook->after(hook->ctx);
+        return 2;
+    }
+    void seg_drop_big() {
+        if (t_depth != 1 || t_took[0] != 3 || !t_seg_big) return;
+        big.unlock();
+        t_took[0] = 2;
+        t_seg_big = false;
+    }
+    bool seg_yield(const gx2gate::SegHook* hook) {
+        if (t_depth != 1 || t_took[0] != 2 || t_gx2_depth != 1) return false;
+        auto& l = gx2_lock_object();
+        if (l.blocked_waiters() == 0) return false;
+        if (hook != nullptr) hook->before(hook->ctx);
+        const bool window = l.yield_to_waiter();
+        if (hook != nullptr) hook->after(hook->ctx);
+        return window;
     }
     // fableF2 REC: reading the own slot's `active` needs no lock: only the host thread serving this Cafe core
     // writes it (Begin/End; the worker -> core map is static), and RecorderSlots keeps whole-state copies off it.
@@ -698,6 +775,7 @@ struct Machine::HostThreads final : HleGate {
 };
 thread_local uint8_t Machine::HostThreads::t_took[Machine::HostThreads::kDepth] = {};
 thread_local uint32_t Machine::HostThreads::t_depth = 0;
+thread_local bool Machine::HostThreads::t_seg_big = false;
 
 void Machine::HostThreadsDeleter::operator()(HostThreads* host) const {
     delete host;
@@ -1297,6 +1375,11 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
         executor_.set_hle_gate(host_.get());
         gx2gate::g_escalate = [](void* h) { return static_cast<HostThreads*>(h)->escalate(); };
         gx2gate::g_escalate_rec = [](void* h) { return static_cast<HostThreads*>(h)->escalate_rec(); };
+        gx2gate::g_seg_ops = {
+            [](void* h) { return static_cast<HostThreads*>(h)->seg_can_here(); },
+            [](void* h, const gx2gate::SegHook* k) { return static_cast<HostThreads*>(h)->seg_need_big(k); },
+            [](void* h) { static_cast<HostThreads*>(h)->seg_drop_big(); },
+            [](void* h, const gx2gate::SegHook* k) { return static_cast<HostThreads*>(h)->seg_yield(k); }};
         gx2gate::g_escalate_host.store(host_.get(), std::memory_order_release);
         // nxgate: one boot line for the gate words (off = nothing changes).
         {
@@ -1309,6 +1392,11 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             const int want_rec = gx2gate::rec_word();
             g_gx2_rec.store(want_gx2 && cache ? want_rec : 0, std::memory_order_relaxed);
             for (auto& slot : g_rec_slot_thread) slot.store(0, std::memory_order_relaxed);  // new host threads
+            // fableF2 SEG: needs the draw tier active (live render thread).
+            const int want_seg = gx2gate::seg_word();
+            g_gx2_seg.store(g_gx2_draw.load() ? want_seg : 0, std::memory_order_relaxed);
+            if (want_seg != 0 && !g_gx2_draw.load())
+                std::fprintf(stderr, "nxgate: NWIIU_GX2_SEG refused: needs NWIIU_GX2_GATE=draw active (gx2_gate=draw)\n");
             if (want_rec != 0 && !(want_gx2 && cache))
                 std::fprintf(stderr, "nxgate: NWIIU_GX2_REC refused: needs NWIIU_GX2_GATE=own|draw and the "
                                      "NWIIU_GX2_LEAN import cache\n");
@@ -1316,7 +1404,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
                 const auto c = gatehandoff::config_from_env();
                 std::fprintf(stderr,
                              "nxgate: handoff=%s spin_us=%u starve_us=%u safety_ms=%u wake_spin_us=%u gx2_gate=%s%s "
-                             "rec=%s census=%s\n",
+                             "seg=%s rec=%s census=%s\n",
                              gate_handoff_enabled() ? "on" : "off", c.spin_ns / 1000, c.starve_ns / 1000,
                              c.safety_ms, c.wake_spin_ns / 1000,
                              !(want_gx2 && cache) ? "off"
@@ -1324,6 +1412,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
                              : gx2gate::word_level() >= 2 ? "own (draw tier refused: no live render thread)"
                                                           : "own",
                              want_gx2 && !cache ? " (refused: needs the NWIIU_GX2_LEAN import cache)" : "",
+                             g_gx2_seg.load() == 2 ? "check" : g_gx2_seg.load() == 1 ? "1" : "0",
                              g_gx2_rec.load() == 2 ? "check" : g_gx2_rec.load() == 1 ? "1" : "0",
                              gatecost::census_on() ? "on" : "off");
             }
