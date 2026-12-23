@@ -102,6 +102,7 @@ public:
         uint64_t fast_voices{};     // voice frames advanced in closed form
         uint64_t slow_voices{};     // voice frames advanced sample by sample (near an end / loop point)
         uint64_t verify_failures{}; // NWIIU_NX_AUDIO_OFFLOAD_VERIFY: a skipped plane was not zero in guest memory
+        uint64_t syncs{};           // ax_offload_sync drains (thread mode: savestate save / load only)
     };
     AxOffloadStats ax_offload_stats() const;
     // Finishes every posted mix job and folds the worker's ADPCM history back into the voices (savestate, tests).

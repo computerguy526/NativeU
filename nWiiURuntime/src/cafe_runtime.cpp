@@ -274,7 +274,7 @@ struct CafeRuntime::AxOffloadState {
     uint32_t final_count{kAxSamples};
     bool guest_final{true};         // the TV buffer may differ from final_planes (guest final-mix callback / no finish yet)
     std::atomic<uint64_t> frames{0}, waits{0}, wait_ns{0}, planes_written{0}, planes_skipped{0}, fast_voices{0},
-        slow_voices{0}, verify_failures{0};
+        slow_voices{0}, verify_failures{0}, syncs{0};
     uint32_t report_every{};        // AX frames between `nxaudio6: offload` lines (0 = none; set from the env word)
     uint64_t report_voices{};
     AxOffloadStats report_last{};
@@ -2439,6 +2439,7 @@ CafeRuntime::AxOffloadStats CafeRuntime::ax_offload_stats() const {
     stats.fast_voices = get(ax_off_->fast_voices);
     stats.slow_voices = get(ax_off_->slow_voices);
     stats.verify_failures = get(ax_off_->verify_failures);
+    stats.syncs = get(ax_off_->syncs);
     return stats;
 }
 
@@ -2479,6 +2480,7 @@ uint64_t CafeRuntime::ax_voice_digest(bool decode_state) const {
 void CafeRuntime::ax_offload_sync() {
     if (!ax_off_ || ax_off_->mode != axoff::Mode::thread) return;
     auto& off = *ax_off_;
+    off.syncs.fetch_add(1, std::memory_order_relaxed);
     off.pipe.drain();
     for (size_t index = 0; index < ax_voices_.size(); ++index) {
         if (ax_decode_reset_[index]) continue;  // the guest's values are newer than the chain's
