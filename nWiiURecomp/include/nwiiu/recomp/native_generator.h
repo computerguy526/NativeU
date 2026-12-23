@@ -44,6 +44,12 @@ struct NativeBlockOptions {
     std::set<uint32_t> hot_blocks;
     // --hot-tiers (nxcode): blocks of tier 2+ carry NWII_WARM_BLOCK instead.
     std::set<uint32_t> warm_blocks;
+    // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
+    // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
+    // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part
+    // .text.hot.nwii_t<tier>_<symbol> and one SORT_BY_NAME statement per tier
+    // packs the tiers (hot_sections.ld).
+    std::map<uint32_t, uint8_t> tier_names;
     std::set<uint32_t> leaf_targets;
     // Only supply decoded, unrelocated blocks without hooks/imports/overrides.
     // Supplied targets still have to match the decoded CFG and chain_targets.

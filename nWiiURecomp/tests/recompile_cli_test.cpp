@@ -407,17 +407,23 @@ int main() {
                           "--hot-tiers reported: " + ht_out);
             const auto ht_tree = tree_bytes(ht);
             test::require(ht_tree.at("hot_sections.ld") ==
-                              "  *(.text.hot.recomp_02000014)\n  *(.text.hot.recomp_02000000)\n",
-                          "hot_sections.ld = tiers 0/1 in listed order: " +
+                              "  *(SORT_BY_NAME(.text.hot.nwii_t0_*))\n"
+                              "  *(SORT_BY_NAME(.text.hot.nwii_t1_*))\n",
+                          "hot_sections.ld = one sorted statement per tier: " +
                               ht_tree.at("hot_sections.ld"));
             test::require(ht_tree.at("hot_order.elf.txt") ==
                               "recomp_02000014\nrecomp_02000000\nrecomp_0200000C\n",
                           "ELF order keeps every tier");
             const std::string& tshard = ht_tree.at("block_0000.cpp");
             test::require(
-                tshard.find("extern \"C\" NWII_HOT_BLOCK void recomp_02000014(") != std::string::npos &&
-                    tshard.find("extern \"C\" NWII_HOT_BLOCK void recomp_02000000(") !=
+                tshard.find("extern \"C\" NWII_HOT_BLOCK void nwii_t0_recomp_02000014(") != std::string::npos &&
+                    tshard.find("NWII_TIER_ALIAS(recomp_02000014, nwii_t0_recomp_02000014)") !=
                         std::string::npos &&
+                    tshard.find("extern \"C\" NWII_HOT_BLOCK void nwii_t1_recomp_02000000(") !=
+                        std::string::npos &&
+                    tshard.find("NWII_TIER_ALIAS(recomp_02000000, nwii_t1_recomp_02000000)") !=
+                        std::string::npos &&
+                    tshard.find("NWII_TIER_ALIAS(recomp_0200000C") == std::string::npos &&
                     tshard.find("extern \"C\" NWII_WARM_BLOCK void recomp_0200000C(") !=
                         std::string::npos &&
                     tshard.find("extern \"C\" void recomp_02000004(") != std::string::npos,
