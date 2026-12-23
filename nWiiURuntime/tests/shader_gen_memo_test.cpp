@@ -355,11 +355,104 @@ void test_who() {
     test::require(g == map.now(), "the census does not change generations");
 }
 
+// NWIIU_NX_GEN_COMPARE: a retained range whose generation moved but whose
+// bytes did not keeps its block (and the index scan keyed by content_gen).
+void test_store_compare() {
+    std::vector<uint8_t> storage(1u << 20);
+    std::vector<uint8_t> live(4096);
+    std::mt19937 rng(9);
+    for (auto& b : live) b = uint8_t(rng());
+    uint64_t copies = 0;
+    const auto copy = [&](uint8_t* d) {
+        ++copies;
+        std::memcpy(d, live.data(), 2048);
+    };
+    for (const uint32_t cap : {0u, 1024u, 65536u}) {
+        wgen::Store store(storage.data(), storage.size(), 0);
+        store.set_compare(cap);
+        bool hit = false, bad = false;
+        uint32_t cg = 0;
+        const uint64_t o1 = store.get(0x10000000, 2048, 5, 1, 0, false, copy, &hit, &bad, &cg);
+        test::require(o1 != wgen::Store::kMiss && !hit && cg == 5, "fill: content generation = its generation");
+        test::require(store.get(0x10000000, 2048, 5, 2, 1, false, copy, &hit, &bad, &cg) == o1 && hit && cg == 5,
+                      "same generation: reuse");
+        // the generation moved, the bytes did not (a neighbour on the page)
+        const uint64_t o2 = store.get(0x10000000, 2048, 9, 3, 2, false, copy, &hit, &bad, &cg);
+        if (cap >= 2048) {
+            test::require(o2 == o1 && hit && cg == 5 && store.stats().same == 1 && store.stats().refills == 0,
+                          "compare: equal bytes keep the block and its content generation");
+            test::require(std::memcmp(store.bytes_at(o2), live.data(), 2048) == 0, "block == live bytes");
+            const uint64_t c0 = copies;
+            test::require(store.get(0x10000000, 2048, 9, 4, 3, false, copy, &hit, &bad, &cg) == o1 && hit &&
+                              cg == 5 && copies == c0,
+                          "relabelled: the next use at that generation reads nothing");
+        } else {
+            test::require(o2 != wgen::Store::kMiss && !hit && cg == 9 && store.stats().same == 0 &&
+                              store.stats().refills == 1,
+                          "off / above the cap: refill as before");
+        }
+        // the bytes really changed
+        live[100] ^= 0x5A;
+        const uint64_t o3 = store.get(0x10000000, 2048, 12, 5, 4, false, copy, &hit, &bad, &cg);
+        test::require(o3 != wgen::Store::kMiss && !hit && cg == 12 &&
+                          std::memcmp(store.bytes_at(o3), live.data(), 2048) == 0,
+                      "changed bytes: a new block with the new bytes and a new content generation");
+        // a queued command (ticket 6 not completed) keeps reading its block: the next change gets another one
+        live[101] ^= 0x33;
+        const uint64_t o4 = store.get(0x10000000, 2048, 15, 6, 4, false, copy, &hit, &bad, &cg);
+        test::require(o4 != wgen::Store::kMiss && o4 != o3 && !hit && cg == 15,
+                      "a block a queued command still reads is never overwritten");
+        live[101] ^= 0x33;
+        live[100] ^= 0x5A;
+    }
+    // random model: whatever the cap, a served block always equals the live bytes of its call,
+    // and content_gen changes exactly when the served bytes change
+    for (const uint32_t cap : {0u, 4096u}) {
+        wgen::Store store(storage.data(), storage.size(), 0);
+        store.set_compare(cap);
+        wgen::Map map;
+        std::vector<uint8_t> ram(16 * 4096);
+        std::vector<uint8_t> last(2048);
+        uint32_t last_cg = 0;
+        uint64_t ticket = 0, same = 0;
+        for (int step = 0; step < 4000; ++step) {
+            const uint32_t op = rng() % 10;
+            if (op < 3) {  // neighbour write on the same page, notified
+                ram[2048 + rng() % 2048] = uint8_t(rng());
+                map.bump(0x10000800, 16, wgen::kSrcMemWrite);
+            } else if (op < 4) {  // the range itself, notified
+                ram[rng() % 2048] = uint8_t(rng());
+                map.bump(0x10000000, 2048, wgen::kSrcDcFlush);
+            } else if (op < 5) {
+                store.end_frame(ticket);
+            }
+            bool hit = false, bad = false;
+            uint32_t cg = 0;
+            const uint32_t gen = map.range_gen(0x10000000, 2048);
+            ++ticket;
+            const uint64_t off = store.get(0x10000000, 2048, gen, ticket, ticket - 1, false,
+                                           [&](uint8_t* d) { std::memcpy(d, ram.data(), 2048); }, &hit, &bad, &cg);
+            if (off == wgen::Store::kMiss) continue;  // draining: the caller copies as before
+            test::require(std::memcmp(store.bytes_at(off), ram.data(), 2048) == 0, "served block == live bytes");
+            if (step != 0 && last_cg != 0)
+                test::require((cg == last_cg) == (std::memcmp(last.data(), ram.data(), 2048) == 0) || cap == 0,
+                              "content generation changes exactly with the bytes");
+            if (cap == 0 && cg == last_cg)
+                test::require(std::memcmp(last.data(), ram.data(), 2048) == 0, "off: same generation = same bytes");
+            std::memcpy(last.data(), ram.data(), 2048);
+            last_cg = cg;
+        }
+        same += store.take_stats().same;
+        test::require((cap == 0) == (same == 0), "compare hits only with the word");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_kind_name();
     test_who();
+    test_store_compare();
     for (const bool spans : {false, true}) {
         test_off_is_old(spans);
         test_fast_reads_no_program(spans);
