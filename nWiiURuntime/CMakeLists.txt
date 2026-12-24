@@ -1371,6 +1371,22 @@ add_executable(gate_census_test tests/gate_census_test.cpp)
 target_include_directories(gate_census_test PRIVATE include)
 add_test(NAME gate_census_test COMMAND gate_census_test)
 # fableF1 NWIIU_SCHED_PHASE: round-phase timer (header only, injected clock); + the three-core suites with it on
+# nxcbgate NWIIU_CB_UNGATED: AX stage work of a borrowed callback off the big gate (runtime/cb_ungated.h).
+add_executable(cb_ungated_test tests/cb_ungated_test.cpp)
+target_link_libraries(cb_ungated_test PRIVATE nwiiu_runtime)
+target_include_directories(cb_ungated_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cb_ungated_unit_test COMMAND cb_ungated_test unit)
+add_test(NAME cb_ungated_order_test COMMAND cb_ungated_test order)
+add_test(NAME cb_ungated_stress_test COMMAND cb_ungated_test stress)
+# A whole-tree TSan build (-DNWIIU_TSAN=ON -DCMAKE_CXX_FLAGS=-fsanitize=thread ...) adds the negative control: the
+# job without the AX lock must be reported as a race on the AX voice table.
+option(NWIIU_TSAN "The tree is built with -fsanitize=thread: add the TSan-only negative controls" OFF)
+if(NWIIU_TSAN)
+    add_test(NAME cb_ungated_stress_nolock_tsan_test COMMAND cb_ungated_test stress_nolock)
+    set_tests_properties(cb_ungated_stress_nolock_tsan_test PROPERTIES WILL_FAIL TRUE
+                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+    set_tests_properties(cb_ungated_stress_test PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+endif()
 add_executable(sched_phase_test tests/sched_phase_test.cpp)
 target_link_libraries(sched_phase_test PRIVATE Threads::Threads)
 target_include_directories(sched_phase_test PRIVATE include ../nWiiUAnalyzer/tests)

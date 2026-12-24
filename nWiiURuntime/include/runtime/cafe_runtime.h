@@ -84,6 +84,21 @@ public:
                                 uint32_t function, uint32_t user_data) const;
     void begin_audio_callback(AudioCallbackStage stage, uint32_t data);
     void end_audio_callback(AudioCallbackStage stage, uint32_t data);
+    // nxcbgate NWIIU_CB_UNGATED (runtime/cb_ungated.h): the AX host state is also guarded by the AX lock, so the
+    // stage work of a borrowed callback can run without the big gate. Every AX import (snd_core / sndcore2 /
+    // snd_user / snduser2) and every audio entry point below takes it while it is on; lock order gate -> AX lock.
+    // The constructor turns it on when the word is set; tests may switch it before the first AX frame.
+    void set_ax_lock(bool on) { ax_lock_on_ = on; }
+    bool ax_lock() const { return ax_lock_on_; }
+    // The deferred stage work: false (nothing done) when AXInit / AXQuit moved the generation since the pick.
+    bool begin_audio_callback_at(AudioCallbackStage stage, uint32_t data, uint64_t generation);
+    bool prepare_audio_frame_at(uint32_t data, uint64_t generation);
+    // Whether prepare_audio_frame(data) does any work (the legacy mix + finish of the TV final-mix buffer).
+    static bool prepare_audio_frame_works(uint32_t data);
+    // The AX frame callback or one of the app frame callbacks (the kind counter's "axframe").
+    bool is_audio_frame_callback(uint32_t function) const;
+    // Test-only negative control: the deferred job then runs without the AX lock (TSan must flag the race).
+    void set_ax_lock_skip_in_job_for_test(bool skip) { ax_lock_skip_job_ = skip; }
     // fable-L2 NWIIU_NX_AUDIO_OFFLOAD (default off; runtime/ax_offload.h). Per AX frame the guest thread only
     // snapshots the playing voices, moves their positions / ramps in closed form and copies finished planes; the
     // sample decode and the bus mix run on a worker thread (mode thread: the mix of frame n is carried by frame
@@ -232,6 +247,11 @@ private:
     // fable-L2: the guest (re)set this voice's ADPCM history / predictor since the last mix snapshot.
     std::array<bool, 96> ax_decode_reset_{};
     std::unique_ptr<AxOffloadState> ax_off_;
+    // nxcbgate: see set_ax_lock. Recursive: an AX import may reach another wrapped one or an audio entry point.
+    std::recursive_mutex ax_mutex_;
+    bool ax_lock_on_{};
+    bool ax_lock_skip_job_{};
+    std::unique_lock<std::recursive_mutex> ax_guard();
     std::array<std::array<int16_t, kAudioFrameSamples>, 256> audio_frames_{};  // nxaudio3: 64 -> 256 (768 ms; adaptive pacing queues up to 250 per swap)
     size_t audio_read_{};
     size_t audio_write_{};

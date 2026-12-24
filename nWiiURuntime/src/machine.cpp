@@ -12,6 +12,7 @@
 #include "runtime/env_cache.h"
 #include "runtime/nx_malloc_mode.h"
 #include "runtime/sched_phase.h"
+#include "runtime/cb_ungated.h"
 #include "runtime/startup_trace.h"
 #include "runtime/thread_dump_request.h"
 #include <map>
@@ -970,6 +971,26 @@ void Machine::begin_callback(Thread& candidate) {
     const schedphase::Nested phase(schedphase::kPick, schedphase::kCb);
     auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();
+    // nxcbgate kind counter (armed with the phase timer): begin_callback time per callback kind, under the gate.
+    struct KindTimer {
+        uint64_t t0;
+        cbungated::Kind kind{cbungated::kOther};
+        explicit KindTimer(bool on) : t0(on ? schedphase::g_clock() : 0) {}
+        ~KindTimer() {
+            if (t0 != 0) cbungated::add(schedphase::t_slot, kind, schedphase::g_clock() - t0);
+        }
+    } kind_timer(schedphase::t_armed);
+    using Stage = CafeRuntime::AudioCallbackStage;
+    kind_timer.kind = callback.audio_stage == Stage::begin   ? cbungated::kBegin
+                      : callback.audio_stage == Stage::aux   ? cbungated::kAux
+                      : callback.audio_stage == Stage::final ? cbungated::kFinal
+                      : cafe_runtime_.is_audio_frame_callback(callback.function) ? cbungated::kAxFrame
+                                                                                 : cbungated::kOther;
+    // nxcbgate NWIIU_CB_UNGATED (runtime/cb_ungated.h): on a host worker, leave the AX stage work for the worker
+    // to run after it drops the gate and before this thread's slice. Everything else here stays under the gate.
+    const cbungated::Mode ungated = cbungated::t_worker && cafe_runtime_.ax_lock() ? cbungated::mode()
+                                                                                    : cbungated::Mode::off;
+    cbungated::t_job = {};
     if (callback.audio_stage != CafeRuntime::AudioCallbackStage::none) {
         if (callback.audio_generation != cafe_runtime_.audio_generation()) {
             return;
@@ -980,7 +1001,14 @@ void Machine::begin_callback(Thread& candidate) {
             callback.function = callback_return_address_;
             callback.audio_callback_valid = false;
         }
-        cafe_runtime_.begin_audio_callback(callback.audio_stage, callback.argument);
+        if (ungated != cbungated::Mode::off) {
+            cbungated::t_job = {1, static_cast<uint8_t>(callback.audio_stage), callback.argument,
+                                callback.audio_generation};
+        } else {
+            cafe_runtime_.begin_audio_callback(callback.audio_stage, callback.argument);
+        }
+    } else if (ungated == cbungated::Mode::all && CafeRuntime::prepare_audio_frame_works(callback.argument)) {
+        cbungated::t_job = {2, 0, callback.argument, cafe_runtime_.audio_generation()};
     } else {
         cafe_runtime_.prepare_audio_frame(callback.argument);
     }
