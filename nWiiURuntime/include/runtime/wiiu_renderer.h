@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/key_less.h"
+#include "runtime/draw_packet.h"
 #include "runtime/guest_cores.h"
 #include "runtime/thread_role.h"
 #include "runtime/pad_script.h"
@@ -335,6 +336,15 @@ public:
             std::fprintf(stderr, "nxgen: on mode=%s kinds=%s inval=%s\n",
                          gen_cfg_.fast ? (gen_cfg_.verify ? "fast+verify" : "fast") : "verify", kinds,
                          wgen::kInvalPolicyNames[static_cast<int>(gen_cfg_.inval)]);
+        }
+        // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (default off): per-site inline caches (draw_packet.h).
+        if (pkt_mode_ != drawpkt::Mode::off) {
+            pkt_table_.configure(envparse::count_at_least(std::getenv("NWIIU_NX_DRAW_PACKET_N"), 16, 4096));
+            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu shader=%s\n", drawpkt::mode_name(pkt_mode_),
+                         pkt_table_.capacity(),
+                         shader_memo_.handle_mode() ? "on"
+                                                    : "idle (needs NWIIU_SHADER_MEMO + NX_GEN kind shader + "
+                                                      "NX_SHADER_BULK, no NX_GEN_VERIFY)");
         }
         // csrender NWIIU_RENDER_THREAD=1|serial (default off): live-read
         // render thread (render_thread.h). The guest thread queues events
@@ -4373,6 +4383,9 @@ private:
             latte_cube_enabled(), array_on);
     }
 
+    static uint64_t mix_cube(uint64_t hash, uint32_t cube) {
+        return cube == 0 ? hash : (hash ^ cube) * 1099511628211ull;
+    }
     // NWIIU_SHADER_MEMO=1: at most one full hash per (vs, ps, fs) per swap
     // (cheap fingerprint check per draw; GX2Invalidate shader mode clears).
     uint64_t shader_content_hash(const Gx2State& state) {
@@ -4392,8 +4405,7 @@ private:
             prep_ns_shader_ += prep_since(t0);
             // pmspeed: the memo hashes program bytes only; the cube mask
             // changes the translation (NWIIU_CUBE), so mix it in.
-            const uint32_t cube = ps_cube_mask(state);
-            return cube == 0 ? hash : (hash ^ cube) * 1099511628211ull;
+            return mix_cube(hash, ps_cube_mask(state));
         }
         uint64_t h = 1469598103934665603ull;
         h ^= ps_cube_mask(state);
@@ -5748,6 +5760,98 @@ private:
         }
     }
 
+    // ---- nxdrawpkt NWIIU_NX_DRAW_PACKET (draw_packet.h) ----------------------------------------------------------
+    // Render thread. The packet of the queued draw being executed (by its display-list site), for the length of one
+    // gpu_draw. Sync / async modes and immediate draws have no site: no packet.
+    struct PktScope {
+        WiiURenderer& r;
+        PktScope(WiiURenderer& self, const Gx2State& state) : r(self) {
+            r.pkt_cur_ = nullptr;
+            if (r.pkt_mode_ == drawpkt::Mode::off || r.current_live_ == nullptr || &state != &r.current_live_->state)
+                return;
+            ++r.pkt_stats_.draws;
+            const uint64_t key = r.current_live_->site.key();
+            if (key == 0) return;
+            ++r.pkt_stats_.site;
+            bool fresh = false;
+            r.pkt_cur_ = r.pkt_table_.find_or_claim(key, r.swap_count_, fresh);
+        }
+        ~PktScope() { r.pkt_cur_ = nullptr; }
+    };
+    void pkt_mismatch(const char* slot, const char* what, uint32_t a, uint32_t b) {
+        if (pkt_stats_.bad_logged >= 24) return;
+        ++pkt_stats_.bad_logged;
+        const auto& site = current_live_->site;
+        std::fprintf(stderr, "pkt-mismatch slot=%s site=%llu:%u what=%s a=%08X b=%08X swap=%llu\n", slot,
+                     static_cast<unsigned long long>(site.rec_id), site.index, what, a, b,
+                     static_cast<unsigned long long>(swap_count_));
+    }
+    // Slot 1, shader: the translation of (vs, ps, fs, content) without the three ShaderMemo map lookups, the
+    // combine and the translation map lookup. Hit = same addresses and cube mask, and the memo handle still holds
+    // (same entries, program generations, descriptor and fetch bytes). The translation map is append-only (no
+    // erase anywhere), so a stored pointer into it stays valid.
+    const LatteTranslation* pkt_shader(const Gx2State& state) {
+        auto& p = pkt_cur_->p;
+        auto& st = pkt_stats_.shader;
+        ++st.lookups;
+        const drawprep::ShaderTriple triple{state.vertex_shader_address, state.pixel_shader_address,
+                                            state.fetch_shader_address};
+        const uint32_t cube = ps_cube_mask(state);
+        const LatteTranslation* hit = nullptr;
+        if (!p.s1) ++st.miss_new;
+        else if (p.vs != triple.vs || p.ps != triple.ps || p.fs != triple.fs || p.cube != cube) ++st.miss_key;
+        else if (p.h.epoch != shader_memo_.epoch()) ++st.miss_epoch;
+        else if (!shader_memo_.handle_hit(mem_, p.h)) ++st.miss_check;
+        else hit = p.translation;
+        if (hit != nullptr) {
+            ++st.hit;
+            if (pkt_mode_ == drawpkt::Mode::fast) {
+                current_shader_hash_ = p.content;
+                return hit;
+            }
+            ++st.checked;
+            const LatteTranslation* fresh = cached_shader_or_null(state);
+            if (fresh != hit || current_shader_hash_ != p.content) {
+                ++st.bad;
+                pkt_mismatch("shader", fresh != hit ? "translation" : "content", triple.vs, triple.ps);
+                p.s1 = false;
+            }
+            return fresh;
+        }
+        p.s1 = false;
+        const LatteTranslation* t = cached_shader_or_null(state);
+        uint64_t combined = 0;
+        drawprep::ShaderMemo::Handle h;
+        if (t == nullptr || !shader_memo_on_ || !shader_memo_.make_handle(triple, h, combined) ||
+            mix_cube(combined, cube) != current_shader_hash_) {
+            ++st.uncache;
+            return t;
+        }
+        const auto found = shader_translations_.find(std::tuple{triple.vs, triple.ps, triple.fs, current_shader_hash_});
+        if (found == shader_translations_.end() || found->second.get() != t) {  // the over-cap / in-line copy
+            ++st.uncache;
+            return t;
+        }
+        p.s1 = true;
+        p.vs = triple.vs;
+        p.ps = triple.ps;
+        p.fs = triple.fs;
+        p.cube = cube;
+        p.content = current_shader_hash_;
+        p.translation = t;
+        p.h = h;
+        return t;
+    }
+    void pkt_report() {
+        std::fputs(drawpkt::report(pkt_stats_, pkt_last_, swap_count_,
+                                   static_cast<double>(swap_count_ - pkt_last_swap_), pkt_table_.size(),
+                                   pkt_table_.capacity(), pkt_table_.sweeps())
+                       .c_str(),
+                   stderr);
+        pkt_last_ = pkt_stats_;
+        pkt_last_swap_ = swap_count_;
+    }
+
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
         CostScope cost(render_timing_ ? &render_cost_.draw_ns : nullptr);
         cpprof::DrawScope cp_draw;  // nucp S0 NWIIU_CP_PROF: phase marks below
@@ -5830,6 +5934,7 @@ private:
             state.fetch_shader_address == 0) {
             return fallback("missing-shader-address");
         }
+        PktScope pkt_scope(*this, state);  // nxdrawpkt: this draw's packet (pkt_cur_), null = today's path
         if (const char* skip = NWII_CACHED_GETENV("NWIIU_GPU_SKIP_SHADER");
             skip != nullptr) {
             const uint32_t address =
@@ -5843,7 +5948,7 @@ private:
         try {
             {
                 framecost::Scope cost(framecost::Translate);
-                translated_ptr = cached_shader_or_null(state);
+                translated_ptr = pkt_cur_ != nullptr ? pkt_shader(state) : cached_shader_or_null(state);
             }
             if (translated_ptr == nullptr) {
                 return true;  // NWIIU_SHADER_ASYNC: translating, skip the draw
@@ -10624,6 +10729,7 @@ private:
         event_pump_.presented();
         spike_step();  // yoshismooth NWIIU_SPIKE_LOG
         swap_base_draw_ = state.draw_count;
+        if (pkt_mode_ != drawpkt::Mode::off && swap_count_ % 300 == 0) pkt_report();  // nxdrawpkt
         if (swap_count_ % progress::kLiveCountSwaps == 0) {  // csshaderlist S0
             framelog::print("%s\n",
                          progress::live_count_line(progress::read(), swap_count_,
@@ -12304,6 +12410,8 @@ private:
         // nxgen: write-generation clock read before this command's copies
         // (write_gen.h; ~0u when the map is off)
         uint32_t gen_epoch{~0u};
+        // nxdrawpkt: the display-list command this draw came from (0 = immediate / packets off)
+        drawpkt::Site site{};
     };
 
     // NWIIU_RENDER_THREAD_VERIFY=1: content hash of the by-reference ranges
@@ -12903,6 +13011,7 @@ private:
         command.state = state;
         command.so_inline = so_inline;
         command.so_check = std::move(so_check);
+        command.site = pkt_mode_ != drawpkt::Mode::off && event == Gx2Event::draw ? drawpkt::t_site : drawpkt::Site{};
         so_in_now_ = so_inline;
         struct InlineNow { bool& b; ~InlineNow() { b = false; } } inline_now{so_in_now_};
         command.recheck = false;
@@ -14060,6 +14169,20 @@ private:
     wgen::Map* gen_map_{};
     bool gen_tex_on_{};
     bool nx_shader_bulk_{};  // nxF3a NWIIU_NX_SHADER_BULK
+    // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (draw_packet.h; render thread only, mode read at construction)
+    drawpkt::Mode pkt_mode_{drawpkt::parse_mode(std::getenv("NWIIU_NX_DRAW_PACKET"))};
+    struct PktPayload {
+        // slot 1, shader
+        bool s1{};
+        uint32_t vs{}, ps{}, fs{}, cube{};
+        uint64_t content{};
+        const LatteTranslation* translation{};
+        drawprep::ShaderMemo::Handle h{};
+    };
+    drawpkt::Table<PktPayload> pkt_table_;
+    drawpkt::Table<PktPayload>::Entry* pkt_cur_{};
+    drawpkt::Stats pkt_stats_, pkt_last_;
+    uint64_t pkt_last_swap_{};
     std::unique_ptr<wgen::Store> gen_store_;            // guest thread only
     wgen::ScanMemo<drawprep::IndexRange> gen_scan_memo_;  // guest thread only
     struct GenIndexHit {

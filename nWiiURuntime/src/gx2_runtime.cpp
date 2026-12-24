@@ -2072,7 +2072,12 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
             }
         }
         const bool xfer = xfer_value != "1" && xfer_value != "verify" && profile_word("NWIIU_NX_DL_XFER");
-        const bool pkt = profile_word("NWIIU_NX_DRAW_PACKET");
+        // nxdrawpkt: NWIIU_NX_DRAW_PACKET=1|verify are the render thread's packets (draw_packet.h): the guest side
+        // only names sites; profile stays the nxrbr0 counters.
+        const drawpkt::Mode pkt_mode = drawpkt::parse_mode(std::getenv("NWIIU_NX_DRAW_PACKET"));
+        site_on_ = pkt_mode != drawpkt::Mode::off;
+        if (site_on_) std::fprintf(stderr, "drawpkt: sites on (mode=%s)\n", drawpkt::mode_name(pkt_mode));
+        const bool pkt = !site_on_ && profile_word("NWIIU_NX_DRAW_PACKET");
         if (xfer || pkt) {
             rbr_ = std::make_unique<RbrProfile>();
             rbr_->xfer = xfer;
@@ -3749,13 +3754,21 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     struct RestoreSite {
         RbrProfile* rbr;
         RbrProfile::Site saved;
-        ~RestoreSite() { if (rbr) rbr->site = saved; }
-    } restore_site{rbr_.get(), rbr_ ? rbr_->site : RbrProfile::Site{}};
+        bool pkt;  // nxdrawpkt
+        drawpkt::Site pkt_saved;
+        ~RestoreSite() {
+            if (rbr) rbr->site = saved;
+            if (pkt) drawpkt::t_site = pkt_saved;
+        }
+    } restore_site{rbr_.get(), rbr_ ? rbr_->site : RbrProfile::Site{}, site_on_,
+                   site_on_ ? drawpkt::t_site : drawpkt::Site{}};
+    if (site_on_ && list->rec_id == 0) list->rec_id = next_rec_id_++;
+    const uint64_t pkt_rec = site_on_ ? list->rec_id : 0;
     uint64_t rbr_id = 0, rbr_draws0 = 0;
     Gx2StateKey rbr_entry{};
     bool rbr_eligible = false;
     if (rbr_) {
-        if (list->rec_id == 0) list->rec_id = rbr_->next_rec_id++;
+        if (list->rec_id == 0) list->rec_id = next_rec_id_++;
         rbr_id = list->rec_id;
         rbr_draws0 = state_.draw_count;
         if (rbr_->xfer) {
@@ -4083,6 +4096,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             applied = step.runs_end;
             const RecordedDisplayListCommand& recorded = commands_begin[step.index];
             if (rbr_) rbr_->site = {rbr_id, step.index, memo_skip};
+            if (pkt_rec != 0) drawpkt::t_site = {pkt_rec, step.index, memo_skip};
             const uint32_t stack_words = display_list_stack_words_[recorded.command - 1];
             for (uint32_t w = 0; w < stack_words; ++w)
                 memory_.write32(kDisplayListReplayScratch + w * 4, recorded.stack[w], pc);
@@ -4163,6 +4177,8 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         const uint32_t command = recorded.command;
         const uint32_t command_size = kDisplayListCommandTokenSize;
         if (rbr_) rbr_->site = {rbr_id, static_cast<uint32_t>(recorded_it - commands_begin), memo_skip};
+        if (pkt_rec != 0)
+            drawpkt::t_site = {pkt_rec, static_cast<uint32_t>(recorded_it - commands_begin), memo_skip};
         if (size < list_size) {
             if (command_size > size) {
                 throw GuestFault("GX2 display list ends within an HLE command",

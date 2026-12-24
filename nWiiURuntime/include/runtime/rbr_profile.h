@@ -19,7 +19,6 @@ struct Gx2StateKey {
 
 struct RbrProfile {
     bool xfer{}, pkt{};
-    uint64_t next_rec_id{1};  // identity of a recording; 0 = not yet named
     struct Site {
         uint64_t rec_id{};  // 0 = immediate draw
         uint32_t index{};
