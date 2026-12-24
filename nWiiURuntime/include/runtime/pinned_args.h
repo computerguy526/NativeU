@@ -105,8 +105,9 @@
     nwii::runtime::CPUContext&, uint8_t*, uint8_t*, int64_t, uint32_t,       \
         uint32_t, uint32_t, uint32_t, uint32_t
 // Tail-call arguments of a pinned-form block (`cpu` / `memory` are the views).
+// (nxfpr: pass_real() = real; the FPR-local view writes its FPRs back first.)
 #define NWII_PIN_PASS                                                         \
-    cpu.real, memory.attr, memory.base, cpu.budget, cpu.gpr.pin[0],          \
+    cpu.pass_real(), memory.attr, memory.base, cpu.budget, cpu.gpr.pin[0],          \
         cpu.gpr.pin[1], cpu.gpr.pin[2], cpu.gpr.pin[3], cpu.gpr.pin[4]
 // Tail-call arguments of a fallback-form block (`cpu` is the real context).
 #define NWII_PIN_RELOAD                                                       \
@@ -491,6 +492,8 @@ struct CPUContextView {
         for (size_t slot = 0; slot < kPins; ++slot)
             store_gpr(real, slot, gpr.pin[slot]);
     }
+    // Tail-call argument (NWII_PIN_PASS): nothing else lives in locals here.
+    NWII_PIN_ALWAYS_INLINE runtime::CPUContext& pass_real() const { return real; }
     // In the block's fault handler: the body has not reduced the budget yet.
     NWII_PIN_ALWAYS_INLINE void flush_fault() const {
         flush_gprs();

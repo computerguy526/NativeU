@@ -1489,6 +1489,12 @@ std::string generate_native(
         throw std::invalid_argument("--leaf-blocks needs --fault-access");
     const bool leaf_form = fault_form && options->leaf_blocks && branch_overrides.empty() &&
                            pinned::leaf_safe(instructions);
+    // nxfpr --fpr-local: leaf bodies that touch an FPR run over the FPR-local
+    // view (runtime/fpr_local.h); other blocks keep the leaf text unchanged.
+    if (options != nullptr && options->fpr_local && !options->leaf_blocks)
+        throw std::invalid_argument("--fpr-local needs --leaf-blocks");
+    const bool fpr_form = leaf_form && options->fpr_local &&
+                          std::any_of(instructions.begin(), instructions.end(), ppc_touches_fpr);
     if (options != nullptr && options->lean_chain && !pin_abi)
         throw std::invalid_argument("--lean-chain needs --pinned-args");
     // nxleafblk --lean-chain: pinned-form tails (fallback-form blocks keep theirs).
@@ -1498,6 +1504,7 @@ std::string generate_native(
     if (pin_abi) output << "#include \"runtime/pinned_args.h\"\n";
     if (fault_form) output << "#include \"runtime/fault_access.h\"\n";
     if (leaf_form) output << "#include \"runtime/leaf_access.h\"\n";
+    if (fpr_form) output << "#include \"runtime/fpr_local.h\"\n";
     if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
     if (collect) output << "#include \"runtime/native_edges.h\"\n";
     const bool hot_block = options != nullptr && options->hot_blocks.contains(start_address);
@@ -1558,7 +1565,7 @@ std::string generate_native(
         output << pinned::head(name, pin_form,
                                hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "",
                                tiered ? body_name + "_p" : std::string{}, fault_form,
-                               leaf_form ? hex32(start_address) : std::string{});
+                               leaf_form ? hex32(start_address) : std::string{}, fpr_form);
     else
     output << "\n"
               "extern \"C\" "
@@ -1641,7 +1648,7 @@ std::string generate_native(
                                         "): " + error.what());
         }
     });
-    output << (pin_form ? pinned::retarget(body.str(), fault_form, leaf_form) : body.str());
+    output << (pin_form ? pinned::retarget(body.str(), fault_form, leaf_form, fpr_form) : body.str());
     if (batch) {
         // Anything thrown inside the body (GuestFault from a memory slow path,
         // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of

@@ -241,6 +241,17 @@ target_compile_options(so_static_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME so_static_test COMMAND so_static_test)
 
+# nxfpr --fpr-local: FP-heavy blocks, leaf form and leaf + block-local FPRs, vs the interpreter (bails with
+# dirty FPRs, edge values, paired singles).
+add_executable(fpr_local_test tests/fpr_local_test.cpp tests/generated/fpr_local_fixture.cpp)
+target_link_libraries(fpr_local_test PRIVATE nwiiu_recomp)
+target_include_directories(fpr_local_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(fpr_local_test PRIVATE
+    NWIIU_FPR_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/fpr_local_fixture.cpp")
+target_compile_options(fpr_local_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fpr_local_test COMMAND fpr_local_test)
+
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
 target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWiiURuntime/tests)

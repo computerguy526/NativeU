@@ -822,6 +822,9 @@ ProjectSummary generate_native_project(
     block_options.lean_chain = options.lean_chain;
     block_options.so_static = options.so_static;
     block_options.reloc_static = options.reloc_static;
+    block_options.fpr_local = options.fpr_local;
+    if (options.fpr_local && !options.leaf_blocks)
+        throw std::invalid_argument("--fpr-local needs --leaf-blocks");
     if (options.fault_access && !options.pinned_args)
         throw std::invalid_argument("--fault-access needs --pinned-args");
     if (options.leaf_blocks && !options.fault_access)
@@ -998,6 +1001,13 @@ ProjectSummary generate_native_project(
                       "#include \"runtime/patch_guard.h\"\n\n");
         // nxleafblk --so-static: before every include, so each re-included helper copy sees it.
         if (options.so_static) source.insert(0, "#define NWII_SO_STATIC 1\n");
+        // nxfpr --fpr-local: no multiply-add contraction in the whole shard (GCC's GNU C++ default is
+        // -ffp-contract=fast). With FPRs in host registers a guest fmul whose result only feeds a guest
+        // fadd would become one fmadd (one rounding instead of two). First line, so every function of the
+        // shard (helpers included) has the same options and inlines as before.
+        if (options.fpr_local)
+            source.insert(0, "#if defined(__GNUC__) && !defined(__clang__)\n"
+                             "#pragma GCC optimize(\"fp-contract=off\")\n#endif\n");
         const std::string dispatcher = dispatch_name(shard);
         source += "\nextern \"C\" void " + dispatcher +
                   "(nwii::runtime::CPUContext& cpu, "
@@ -1101,6 +1111,7 @@ ProjectSummary generate_native_project(
         if (options.lean_chain) words += " lean_chain";
         if (options.so_static) words += " so_static";
         if (options.reloc_static) words += " reloc_static";
+        if (options.fpr_local) words += " fpr_local";
         // nxleafblk --reloc-static: the relocated branch sites, checked once at registration.
         if (options.reloc_static) {
             std::string table = "namespace {\nconstexpr nwii::runtime::RelocSite kRelocSites[] = {\n";
