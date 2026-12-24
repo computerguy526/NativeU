@@ -28,7 +28,7 @@ clang -O1 -ffp-contract=off -fno-fast-math -Wall -Wno-unused-function wiiu_a64_h
 
 
 def tables_h(meta):
-    pcs, entries = meta["pcs"], [e for e, _ in meta["ranges"]]
+    pcs, entries = meta["pcs"], sorted(e for e, _ in meta["ranges"])   # the host binary-searches these
     headers = sorted({h for v in meta["headers"].values() for h in v})
 
     def arr(name, vals):

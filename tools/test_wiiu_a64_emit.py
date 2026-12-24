@@ -204,6 +204,18 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("0x00000100u", t)
         self.assertIn("#define N_HEADERS 1", t)
 
+    def test_tables_sort_entries(self):
+        t = H.tables_h({"pcs": [0x100], "ranges": [[0x200, 0x208], [0x100, 0x108]], "headers": {}})
+        self.assertIn("ENTRIES[] = {0x00000100u,0x00000200u}", t)
+
+    def test_helper_stores_destination_fpr(self):
+        # fctiwz f13, f12 writes one lane: the old f13 must be in ctx before the two-lane reload
+        fctiwz = (63 << 26) | (13 << 21) | (12 << 11) | (15 << 1)
+        src = E.build(image([fctiwz, 0x4E800020]), funcs_file([BASE], BASE + 8), [BASE], {}, {})[4]
+        head = src.split("bl nxa_helper_f")[0]
+        for r in (12, 13):
+            self.assertRegex(head, r"str q\d+, \[x29, #%d\]" % (E.CTX["fpr"] + 16 * r))
+
     def test_zoo_kinds_decode_native(self):
         rng = random.Random(3)
         for kind in range(36):

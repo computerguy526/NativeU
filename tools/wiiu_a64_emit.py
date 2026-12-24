@@ -788,7 +788,8 @@ class Emit:
             h = self.gmap.get(r)
             if h is not None:
                 self.a("str w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r))
-        for r in sorted(set(i.fr)):
+        # fw too: a helper may write only lane 0 of fD, and the reload below takes both lanes from ctx
+        for r in sorted(set(i.fr) | set(i.fw)):
             h = self.fmap.get(r)
             if h is not None:
                 self.a("str q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r))
