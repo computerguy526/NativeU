@@ -578,6 +578,7 @@ std::string program_cmake_source(size_t shard_count, const std::string& prefix,
            << " PROPERTIES POSITION_INDEPENDENT_CODE ON)\n"
            << "target_link_libraries(" << objects
            << " PRIVATE nwiiu_recomp)\n"
+           << "nwiiu_generated_compile_options(" << objects << ")\n"
            << "add_executable(" << native << "\n"
            << "    ${CMAKE_CURRENT_LIST_DIR}/main.cpp\n"
            << "    $<TARGET_OBJECTS:" << objects << ">\n"
