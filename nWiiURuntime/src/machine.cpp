@@ -1,6 +1,7 @@
 #include "runtime/savestate.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/slice_inline.h"
 #include "runtime/slice_probe.h"
 #include "runtime/guest_cores_policy.h"
 #include "runtime/host_notify.h"
@@ -39,6 +40,10 @@ thread_local Machine::Thread* Machine::current_ = nullptr;
 thread_local uint64_t Machine::slice_start_instruction_count_ = 0;
 thread_local uint32_t Machine::current_core_ = 0;
 thread_local bool Machine::requeue_self_ = false;
+thread_local const std::vector<uint32_t>* Machine::t_worker_cores_ = nullptr;  // nxslice
+thread_local size_t* Machine::t_worker_next_core_ = nullptr;
+thread_local uint32_t Machine::t_worker_index_ = 0;
+thread_local bool Machine::t_last_return_sync_ = false;
 
 namespace {
 
@@ -1079,8 +1084,10 @@ bool Machine::return_from_callback() {
     const bool borrowed = callback_saved_context_ &&
                           current_->address == callback_thread_address_;
     // nxmalloc: with NWIIU_NX_MALLOC=1 a thread's (empty) batch vector stays in the map, so test for a batch.
+    t_last_return_sync_ = false;
     if (synchronous != synchronous_callbacks_.end() && !synchronous->second.empty() &&
         (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
+        t_last_return_sync_ = true;  // nxslice
         auto& batch = synchronous->second.back();
         if (sliceprobe::on() && !batch.calls.empty())
             sliceprobe::note_exit_callback(sliceprobe::Cause::sync, batch.calls.front().first);
@@ -1853,6 +1860,8 @@ bool Machine::release_rendezvous(uint32_t address, uint32_t arrivals) {
         wake_thread(peer.address);
         released = true;
     }
+    // nxslice NWIIU_NX_RENDEZVOUS_SPIN: what a spinning (registered, blocked) waiter polls off the gate.
+    if (released) sliceinline::release_seq().fetch_add(1, std::memory_order_release);
     return released;
 }
 

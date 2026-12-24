@@ -45,6 +45,7 @@
 #include "runtime/host_notify.h"
 #include "runtime/sched_phase.h"
 #include "runtime/cb_ungated.h"
+#include "runtime/slice_inline.h"
 #include "runtime/slice_probe.h"
 #include <cstdlib>
 #include <string>
@@ -977,7 +978,161 @@ bool Machine::yield_would_switch() const {
            !pending_callbacks_.empty();
 }
 
+// ---- nxslice (runtime/slice_inline.h) ----------------------------------------------------------------------------
+// The scheduler round of host_worker, in place, for the current thread that a handler just made ready again. Same
+// steps in the same order as the round after a reschedule: book the slice (guest clock, run budget), stop for
+// pause / budget / terminal, service a thread-dump request, wake sleepers, fire alarms, pick in this worker's core
+// rotation. The thread goes on only when that pick is itself, on this core, with no callback begun.
+bool Machine::continue_inline(uint32_t kind) {
+    if (host_ == nullptr || current_ == nullptr || t_worker_cores_ == nullptr || t_worker_next_core_ == nullptr)
+        return false;
+    Thread& self = *current_;
+    auto& host = *host_;
+    auto& counters = sliceinline::counters();
+    if (self.state != ThreadState::ready) return false;
+    const uint64_t now_count = self.cpu.instruction_count;
+    const uint64_t delta = now_count - slice_start_instruction_count_;
+    coreinit_.advance_ticks(delta);
+    slice_start_instruction_count_ = now_count;
+    const uint64_t total = host.executed.fetch_add(delta) + delta;
+    {
+        std::lock_guard control(host.ctl);  // lock order gate -> ctl, as in host_worker
+        if (!host.budget_reached && total - host.run_start >= host.budget) {
+            host.budget_reached = true;
+            host.notify_main();
+        }
+        if (host.shutdown || host.paused || host.budget_reached || host.terminal.has_value()) {
+            counters.refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    service_thread_dump_request(*this);
+    wake_elapsed_sleepers();
+    fire_due_alarms();
+    const auto& cores = *t_worker_cores_;
+    size_t& next_core = *t_worker_next_core_;
+    Thread* picked = nullptr;
+    uint32_t picked_core = 0;
+    bool borrow = false, starved = false;
+    for (size_t tried = 0; tried < cores.size() && picked == nullptr; ++tried) {
+        const uint32_t core = cores[(next_core + tried) % cores.size()];
+        picked = pick_for_core(core, &self, true, &borrow, &starved);
+        if (picked != nullptr) picked_core = core;
+    }
+    const bool go = sliceinline::ignore_pick_for_test().load(std::memory_order_relaxed) ||
+                    (picked == &self && picked_core == current_core_ && !borrow);
+    if (!go) {
+        counters.refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // Commit what the round's pick + dispatch would have done.
+    if (starved) ++starve_guard_grants_;
+    next_core = (next_core + 1) % cores.size();
+    self.state = ThreadState::running;
+    coreinit_.set_thread_state(self.address, abi::kThreadRunning);
+    timeline::dispatched(this, self.address);
+    last_active_thread_ = self.address;
+    counters.inlined[kind].fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool Machine::inline_after_return() {
+    const int level = sliceinline::level();
+    if (level == 0 || host_ == nullptr) return false;
+    if (!t_last_return_sync_ && level < 2) return false;
+    return continue_inline(t_last_return_sync_ ? sliceinline::kSync : sliceinline::kCallback);
+}
+
+HleAction Machine::resume_or_reschedule() {
+    if (sliceinline::level() == 0 || host_ == nullptr || current_ == nullptr ||
+        current_->state != ThreadState::running)
+        return HleAction::reschedule;
+    // The worker would requeue the running thread at the slice end (no wake-up for its own requeue).
+    requeue_self_ = true;
+    enqueue(*current_);
+    requeue_self_ = false;
+    if (continue_inline(sliceinline::kSync)) return HleAction::resume;
+    // Refused: back to running, the worker requeues it at the slice end exactly as without the word.
+    current_->state = ThreadState::running;
+    coreinit_.set_thread_state(current_->address, abi::kThreadRunning);
+    return HleAction::reschedule;
+}
+
+bool Machine::inline_after_rendezvous_release() {
+    if (sliceinline::level() < 2 || host_ == nullptr || current_ == nullptr ||
+        current_->state != ThreadState::running)
+        return false;
+    requeue_self_ = true;
+    enqueue(*current_);
+    requeue_self_ = false;
+    if (continue_inline(sliceinline::kRendezvous)) return true;
+    current_->state = ThreadState::running;
+    coreinit_.set_thread_state(current_->address, abi::kThreadRunning);
+    return false;
+}
+
+bool Machine::rendezvous_spin(uint32_t missing_cores) {
+    const uint32_t spin_us = sliceinline::spin_us();
+    if (spin_us == 0 || host_ == nullptr || current_ == nullptr) return false;
+    auto& host = *host_;
+    auto& counters = sliceinline::counters();
+    // Holding only the big gate, once (no GX2 lock, no nesting): releasing it here is what sleep_host_until does.
+    if (t_gx2_depth != 0 || HostThreads::t_depth != 1 || HostThreads::t_took[0] != 1) {
+        counters.spin_skip.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // Spin only while every missing core is served by another worker that is inside a slice: otherwise the
+    // arrival needs this worker (or an idle one that must first be woken) and spinning only delays it.
+    for (uint32_t core = 0; core < 3; ++core) {
+        if ((missing_cores & (1u << core)) == 0) continue;
+        bool busy = false;
+        for (uint32_t w = 0; w < host_thread_count_ && w < host.worker_cores.size(); ++w)
+            if (w != t_worker_index_ && (host.worker_cores[w] & (1u << core)) != 0 && host.active[w] != nullptr)
+                busy = true;
+        if (!busy) {
+            counters.spin_skip.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    Thread& self = *current_;
+    const uint64_t seq = sliceinline::release_seq().load(std::memory_order_acquire);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+    host.big.unlock();
+    bool moved = false;
+    const bool racy = sliceinline::spin_state_unlocked_for_test().load(std::memory_order_relaxed);
+    for (uint32_t i = 0;; ++i) {
+        if (racy && self.state == ThreadState::ready) {  // negative control only: unsynchronised read
+            moved = true;
+            break;
+        }
+        if (sliceinline::release_seq().load(std::memory_order_acquire) != seq) {
+            moved = true;
+            break;
+        }
+        if ((i & 31u) == 31u && std::chrono::steady_clock::now() >= deadline) break;
+#if defined(__aarch64__)
+        asm volatile("yield");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    host.big.lock();
+    // Another waiter's release may have moved the sequence: only our own state counts (read under the gate).
+    if (!moved || self.state != ThreadState::ready) {
+        // Not released yet (or released after the last poll and now ready): today's path, the round decides.
+        counters.spin_timeout.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    counters.spin_ok.fetch_add(1, std::memory_order_relaxed);
+    return continue_inline(sliceinline::kRendezvous);
+}
+
 Machine::Thread* Machine::select_for_core(uint32_t core) {
+    return pick_for_core(core, nullptr, false, nullptr, nullptr);
+}
+
+Machine::Thread* Machine::pick_for_core(uint32_t core, const Thread* self, bool dry, bool* borrow,
+                                        bool* starved_out) {
     const auto core_available = [this](const Thread& candidate,
                                        uint32_t slot) {
         const uint32_t pinned_address = pinned_threads_[slot];
@@ -989,7 +1144,8 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
                pinned.state == ThreadState::suspended ||
                pinned.state == ThreadState::moribund;
     };
-    const auto available = [this](const Thread& candidate) {
+    const auto available = [this, self](const Thread& candidate) {
+        if (&candidate == self) return true;  // nxslice dry pick: the round would have cleared active[worker]
         const auto& owners = host_->active;
         return std::find(owners.begin(), owners.end(), &candidate) == owners.end();
     };
@@ -1036,6 +1192,10 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
              thread(owner).state != ThreadState::running);
         if (owner_blocked) {
             if (Thread* borrowed = best(owner)) {
+                if (dry) {
+                    if (borrow != nullptr) *borrow = true;
+                    return borrowed;
+                }
                 begin_callback(*borrowed);
                 return borrowed;
             }
@@ -1059,7 +1219,8 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
             if (starved == nullptr || candidate.ready_tick < starved->ready_tick) starved = &candidate;
         }
         if (starved != nullptr) {
-            ++starve_guard_grants_;
+            if (!dry) ++starve_guard_grants_;
+            if (starved_out != nullptr) *starved_out = true;
             selected = starved;
         }
     }
@@ -1077,6 +1238,10 @@ void Machine::host_worker(uint32_t worker) {
         }
     }
     size_t next_core = 0;
+    // nxslice: continue_inline mirrors this worker's round (core list + rotation) from inside a handler.
+    t_worker_cores_ = &cores;
+    t_worker_next_core_ = &next_core;
+    t_worker_index_ = worker;
     {
         uint8_t mask = 0;
         for (const uint32_t core : cores) mask |= static_cast<uint8_t>(1u << core);
@@ -1298,7 +1463,9 @@ void Machine::host_worker(uint32_t worker) {
         host.active[worker] = nullptr;
         if (selected->state == ThreadState::ready) notify_host_threads();
 
-        const uint64_t delta = selected->cpu.instruction_count - before;
+        // nxslice: an inline continuation (continue_inline) already booked the instructions before it and moved
+        // slice_start_instruction_count_ (= `before` otherwise).
+        const uint64_t delta = selected->cpu.instruction_count - slice_start_instruction_count_;
         if (profile) {
             slice_profile[{selected->address, entry_pc}] += delta;
             slice_elapsed[{selected->address, entry_pc}] +=
@@ -1398,6 +1565,8 @@ void Machine::host_worker(uint32_t worker) {
                     if (auto hook = gatecost::extra_hook()) line += hook(frames);
                     line += schedphase::take_line(frames, sched_ns);
                     line += cbungated::take_line(frames, schedphase::enabled());  // nxcbgate
+                    if (sliceinline::level() != 0 || sliceinline::spin_us() != 0)
+                        line += sliceinline::take_line(frames);  // nxslice
                     line += sliceprobe::take_line(
                         frames,
                         [](void* ctx, uint32_t pc) -> const char* {
@@ -1523,6 +1692,9 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
                              gatecost::census_on() ? "on" : "off");
             }
         }
+        if (sliceinline::level() != 0 || sliceinline::spin_us() != 0)
+            std::fprintf(stderr, "nxslice: sync_cb_inline=%d rendezvous_spin_us=%u\n", sliceinline::level(),
+                         sliceinline::spin_us());
         cafe_runtime_.gx2().set_event_dispatch(
             [host = host_.get()](const std::function<void()>& work) {
                 host->run_on_main(work);

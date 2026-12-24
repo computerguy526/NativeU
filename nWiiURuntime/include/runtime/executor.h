@@ -59,7 +59,9 @@ struct ExecutionStop {
     bool hle_trace_truncated{};
 };
 
-enum class HleAction { return_to_lr, reschedule, exit };
+// resume (nxslice, slice_inline.h): the handler replaced the context (cpu.pc is where the thread goes on) and the
+// scheduler decided the thread keeps its core: continue at cpu.pc in the same slice, no slice end.
+enum class HleAction { return_to_lr, reschedule, exit, resume };
 enum class SliceCategory { quantum, reschedule, terminal };
 
 struct ExecutionSlice {

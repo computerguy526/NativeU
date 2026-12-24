@@ -1530,7 +1530,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
             t_lean_import_pending = 2;
             return false;
         }
-        cpu.pc = cpu.lr;
+        if (action != HleAction::resume) cpu.pc = cpu.lr;  // nxslice: resume = go on at cpu.pc
         return true;
     };
     const bool causes = g_exit_causes_on;
@@ -2142,7 +2142,7 @@ ExecutionSlice Executor::run_slice(
             if (trace_slot < kHleTraceCapacity) {
                 hle_trace_[trace_slot].returned = true;
             }
-            cpu.pc = cpu.lr;
+            if (action != HleAction::resume) cpu.pc = cpu.lr;  // nxslice: resume = go on at cpu.pc
             continue;
         }
 

@@ -160,6 +160,17 @@ public:
     bool yield_would_switch() const;
     // NWIIU_STARVE_GUARD_MS: quanta handed to a starved lower-priority thread.
     uint64_t starve_guard_grants() const { return starve_guard_grants_; }
+    // nxslice (runtime/slice_inline.h), NWIIU_NX_SYNC_CB_INLINE / NWIIU_NX_RENDEZVOUS_SPIN, default off. Called
+    // from a handler with the gate held, for the current thread:
+    //   inline_after_return  after return_from_callback() returned true (the thread is ready again): true = it goes
+    //                        on in this slice (the handler returns HleAction::resume).
+    //   resume_or_reschedule the thread is still running and its context was replaced (a sync callback started, pc
+    //                        set): resume when the round would pick it again, else reschedule (today's action).
+    //   rendezvous_spin      after block_current on a rendezvous: true = released meanwhile and goes on (resume).
+    bool inline_after_return();
+    HleAction resume_or_reschedule();
+    bool inline_after_rendezvous_release();
+    bool rendezvous_spin(uint32_t missing_cores);
 
     // nustate (savestate.h): the whole guest machine (memory, threads,
     // scheduler, every HLE object) at a run boundary. state_refusal() names
@@ -253,6 +264,15 @@ private:
                                    uint64_t quantum);
     void host_worker(uint32_t worker);
     Thread* select_for_core(uint32_t core);
+    // nxslice: select_for_core's pick; dry = no side effects (no callback begun, no starve grant counted), with
+    // `self` counted as available (it is this worker's active thread). *borrow = a callback would be begun.
+    Thread* pick_for_core(uint32_t core, const Thread* self, bool dry, bool* borrow, bool* starved_out);
+    // nxslice: the scheduler round in place for the current thread (state ready); true = it is running again.
+    bool continue_inline(uint32_t kind);
+    static thread_local const std::vector<uint32_t>* t_worker_cores_;  // this host worker's Cafe cores
+    static thread_local size_t* t_worker_next_core_;                    // and its rotation (host_worker locals)
+    static thread_local uint32_t t_worker_index_;
+    static thread_local bool t_last_return_sync_;                       // return_from_callback took the sync path
     void notify_host_threads();
     // cooperative scheduler on a dedicated guest host thread while
     // the main thread renders (only when the renderer enabled async mode).
