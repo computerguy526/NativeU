@@ -104,6 +104,8 @@ struct ProjectOptions {
     bool reloc_static{false};
     // --fpr-local (nxfpr): native_generator.h. Off = unchanged.
     bool fpr_local{false};
+    // --fpr-live (nxfprlive, needs fpr_local): fpr_liveness.h. Off = unchanged.
+    bool fpr_live{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the

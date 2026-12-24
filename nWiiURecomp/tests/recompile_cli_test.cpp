@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] [--fpr-live] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -389,6 +389,21 @@ int main() {
              "--pinned-args", "--fault-access", "--fpr-local"},
             temp.path() / "fpr-local-bad");
         test::require(fl_bad_code != 0, "--fpr-local without --leaf-blocks is refused: " + fl_bad_out);
+        // nxfprlive --fpr-live (needs --fpr-local): reported only when on.
+        const auto [fv_code, fv_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access", "--leaf-blocks", "--fpr-local", "--fpr-live"},
+            temp.path() / "fpr-live");
+        test::require(fv_code == 0 && fv_out.find("leaf-blocks=on fpr-local=on fpr-live=on\n") != std::string::npos &&
+                          fl_out.find("fpr-live") == std::string::npos,
+                      "--fpr-live reported: " + fv_out);
+        const auto [fv_bad_code, fv_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access", "--leaf-blocks", "--fpr-live"},
+            temp.path() / "fpr-live-bad");
+        test::require(fv_bad_code != 0, "--fpr-live without --fpr-local is refused: " + fv_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =

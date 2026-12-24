@@ -86,6 +86,12 @@ struct FprLocal {
     // holds the same values). Written out per register so every test is a
     // constant after inlining.
     NWII_PIN_ALWAYS_INLINE void flush() const { flush_all(std::make_index_sequence<32>{}); }
+    // nxfprlive --fpr-live: only the dirty lanes in (m0, m1), the lanes live
+    // where the block tail-calls (constants after inlining). The others stay
+    // dirty here; the block ends with the tail call.
+    NWII_PIN_ALWAYS_INLINE void flush_live(uint32_t m0, uint32_t m1) const {
+        flush_masked(m0, m1, std::make_index_sequence<32>{});
+    }
     // After code outside the block changed the context's FPRs: forget.
     NWII_PIN_ALWAYS_INLINE void drop() {
         valid[0] = valid[1] = 0;
@@ -96,6 +102,16 @@ private:
     template <size_t... R>
     NWII_PIN_ALWAYS_INLINE void flush_all(std::index_sequence<R...>) const {
         (flush_one<R>(), ...);
+    }
+    template <size_t... R>
+    NWII_PIN_ALWAYS_INLINE void flush_masked(uint32_t m0, uint32_t m1, std::index_sequence<R...>) const {
+        (flush_one_masked<R>(m0, m1), ...);
+    }
+    template <size_t R>
+    NWII_PIN_ALWAYS_INLINE void flush_one_masked(uint32_t m0, uint32_t m1) const {
+        constexpr uint32_t bit = uint32_t{1} << R;
+        if (dirty[0] & m0 & bit) real[R][0] = std::bit_cast<uint64_t>(value[R][0]);
+        if (dirty[1] & m1 & bit) real[R][1] = std::bit_cast<uint64_t>(value[R][1]);
     }
     template <size_t R>
     NWII_PIN_ALWAYS_INLINE void flush_one() const {
@@ -124,6 +140,12 @@ struct CPUContextViewF : CPUContextView {
     }
     NWII_PIN_ALWAYS_INLINE runtime::CPUContext& pass_real() const {
         fpr.flush();
+        return real;
+    }
+    // nxfprlive: chained direct tail (NWII_PIN_PASS_LIVE) into a block whose
+    // live-in lanes are (m0, m1).
+    NWII_PIN_ALWAYS_INLINE runtime::CPUContext& pass_live(uint32_t m0, uint32_t m1) const {
+        fpr.flush_live(m0, m1);
         return real;
     }
     NWII_PIN_ALWAYS_INLINE void flush_fault() const {

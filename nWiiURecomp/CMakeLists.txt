@@ -252,6 +252,23 @@ target_compile_options(fpr_local_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME fpr_local_test COMMAND fpr_local_test)
 
+# nxfprlive --fpr-live: FPR lane liveness (effects table vs the interpreter, solver on synthetic CFGs, generator
+# text), and random multi-block CFGs chained through the executor vs the interpreter with a must-fail mutant.
+add_executable(fpr_liveness_test tests/fpr_liveness_test.cpp)
+target_link_libraries(fpr_liveness_test PRIVATE nwiiu_recomp)
+target_include_directories(fpr_liveness_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_options(fpr_liveness_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fpr_liveness_test COMMAND fpr_liveness_test)
+add_executable(fpr_live_test tests/fpr_live_test.cpp tests/generated/fpr_live_fixture.cpp)
+target_link_libraries(fpr_live_test PRIVATE nwiiu_recomp)
+target_include_directories(fpr_live_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(fpr_live_test PRIVATE
+    NWIIU_FPR_LIVE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/fpr_live_fixture.cpp")
+target_compile_options(fpr_live_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fpr_live_test COMMAND fpr_live_test)
+
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
 target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWiiURuntime/tests)

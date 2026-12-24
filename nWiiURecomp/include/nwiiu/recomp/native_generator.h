@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <set>
 #include <span>
 #include <string>
@@ -84,6 +85,13 @@ struct NativeBlockOptions {
     // exit and bail), so single-precision chains stay in host registers and
     // the exact conversions fold away. Needs leaf_blocks. Off = unchanged.
     bool fpr_local{false};
+    // --fpr-live (nxfprlive, needs fpr_local): a chained direct tail call of
+    // an FPR-local block writes back only the dirty lanes live at the
+    // successor's entry (fpr_live_in, from fpr_liveness.h; a successor
+    // missing there = every lane). Other exits flush every dirty lane.
+    // Off = unchanged.
+    bool fpr_live{false};
+    std::unordered_map<uint32_t, uint64_t> fpr_live_in;
     // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
     // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
     // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part

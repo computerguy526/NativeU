@@ -1,7 +1,9 @@
 #include <cctype>
+#include <cstdio>
 #include "nwiiu/recomp/copy_codegen.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/fpr_liveness.h"
 #include "nwiiu/recomp/nopc_codegen.h"
 #include "nwiiu/recomp/pinned_codegen.h"
 #include "nwiiu/recomp/paired_codegen.h"
@@ -1495,6 +1497,10 @@ std::string generate_native(
         throw std::invalid_argument("--fpr-local needs --leaf-blocks");
     const bool fpr_form = leaf_form && options->fpr_local &&
                           std::any_of(instructions.begin(), instructions.end(), ppc_touches_fpr);
+    // nxfprlive --fpr-live: chained direct tails pass only the lanes live at the successor.
+    if (options != nullptr && options->fpr_live && !options->fpr_local)
+        throw std::invalid_argument("--fpr-live needs --fpr-local");
+    const bool fpr_live = fpr_form && options->fpr_live;
     if (options != nullptr && options->lean_chain && !pin_abi)
         throw std::invalid_argument("--lean-chain needs --pinned-args");
     // nxleafblk --lean-chain: pinned-form tails (fallback-form blocks keep theirs).
@@ -1736,9 +1742,18 @@ std::string generate_native(
                        << ") {\n";
                 if (successor == start_address && !copy_edge.empty())
                     output << "        " << store_next << "            " << copy_edge << "\n";
+                uint64_t live = kFprAll;
+                if (fpr_live) {
+                    const auto found = options->fpr_live_in.find(successor);
+                    if (found != options->fpr_live_in.end()) live = found->second;
+                }
+                char pass[64];
+                std::snprintf(pass, sizeof pass, "(NWII_PIN_PASS_LIVE(0x%08Xu, 0x%08Xu));\n",
+                              static_cast<uint32_t>(live), static_cast<uint32_t>(live >> 32));
                 output << "            NWII_MUSTTAIL return "
                        << pinned::symbol(target.symbol)
-                       << (pin_form ? "(NWII_PIN_PASS);\n" : "(NWII_PIN_RELOAD);\n")
+                       << (!pin_form ? std::string("(NWII_PIN_RELOAD);\n")
+                           : live != kFprAll ? std::string(pass) : std::string("(NWII_PIN_PASS);\n"))
                        << "        }\n";
                 continue;
             }

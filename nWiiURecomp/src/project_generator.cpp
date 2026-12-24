@@ -3,6 +3,7 @@
 
 #include "nwiiu/analyzer/analysis.h"
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/fpr_liveness.h"
 #include "runtime/execution_image.h"
 #include "runtime/native_hooks.h"
 
@@ -826,6 +827,9 @@ ProjectSummary generate_native_project(
     block_options.fpr_local = options.fpr_local;
     if (options.fpr_local && !options.leaf_blocks)
         throw std::invalid_argument("--fpr-local needs --leaf-blocks");
+    if (options.fpr_live && !options.fpr_local)
+        throw std::invalid_argument("--fpr-live needs --fpr-local");
+    block_options.fpr_live = options.fpr_live;
     if (options.fault_access && !options.pinned_args)
         throw std::invalid_argument("--fault-access needs --pinned-args");
     if (options.leaf_blocks && !options.fault_access)
@@ -852,6 +856,21 @@ ProjectSummary generate_native_project(
                 block.start, ChainTarget{block.instruction_count,
                                          symbol_name(block.start)});
         }
+    }
+
+    // nxfprlive --fpr-live: FPR lane liveness over the chainable blocks (fpr_liveness.h). Every other
+    // address (imports, hooks, untranslated code) and every call / indirect exit counts as all lanes live.
+    if (options.fpr_live && options.chain_blocks) {
+        std::map<uint32_t, FprCfgBlock> cfg;
+        for (const auto& block : blocks) {
+            if (!block_options.chain_targets.contains(block.start)) continue;
+            FprCfgBlock node;
+            node.words = extract_instructions(image, execution_image.memory, block);
+            node.edges = fpr_block_edges(block.start, node.words,
+                                         block_overrides(execution_image.branch_overrides, block));
+            cfg.emplace(block.start, std::move(node));
+        }
+        block_options.fpr_live_in = fpr_live_in(cfg);
     }
 
     uint64_t instrumented = 0, fused = 0;
@@ -1108,6 +1127,7 @@ ProjectSummary generate_native_project(
         if (options.so_static) words += " so_static";
         if (options.reloc_static) words += " reloc_static";
         if (options.fpr_local) words += " fpr_local";
+        if (options.fpr_live) words += " fpr_live";
         // nxleafblk --reloc-static: the relocated branch sites, checked once at registration.
         if (options.reloc_static) {
             std::string table = "namespace {\nconstexpr nwii::runtime::RelocSite kRelocSites[] = {\n";

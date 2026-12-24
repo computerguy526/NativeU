@@ -109,6 +109,13 @@
 #define NWII_PIN_PASS                                                         \
     cpu.pass_real(), memory.attr, memory.base, cpu.budget, cpu.gpr.pin[0],          \
         cpu.gpr.pin[1], cpu.gpr.pin[2], cpu.gpr.pin[3], cpu.gpr.pin[4]
+// nxfprlive --fpr-live: the same, but an FPR-local view writes back only the
+// dirty lanes in (m0 = ps0 lanes, m1 = ps1 lanes), the lanes live at the
+// successor's entry; the plain view ignores the masks.
+#define NWII_PIN_PASS_LIVE(m0, m1)                                            \
+    cpu.pass_live(m0, m1), memory.attr, memory.base, cpu.budget,             \
+        cpu.gpr.pin[0], cpu.gpr.pin[1], cpu.gpr.pin[2], cpu.gpr.pin[3],      \
+        cpu.gpr.pin[4]
 // Tail-call arguments of a fallback-form block (`cpu` is the real context).
 #define NWII_PIN_RELOAD                                                       \
     cpu, nwii_pin_attr, nwii_pin_base, nwii::runtime::pin::entry_budget(cpu), \
@@ -494,6 +501,7 @@ struct CPUContextView {
     }
     // Tail-call argument (NWII_PIN_PASS): nothing else lives in locals here.
     NWII_PIN_ALWAYS_INLINE runtime::CPUContext& pass_real() const { return real; }
+    NWII_PIN_ALWAYS_INLINE runtime::CPUContext& pass_live(uint32_t, uint32_t) const { return real; }
     // In the block's fault handler: the body has not reduced the budget yet.
     NWII_PIN_ALWAYS_INLINE void flush_fault() const {
         flush_gprs();
