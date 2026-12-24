@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/ppc_semantics.h"  // RelocSite (nxleafblk --reloc-static)
 #include "runtime/execution_image.h"
 #include "runtime/block_chain.h"
 
@@ -121,6 +122,11 @@ public:
     // declaration (hand-written dispatchers, tests, older modules that tested
     // every transition) any address is accepted.
     void declare_patch_coverage(std::span<const uint32_t> addresses);
+    // nxleafblk --reloc-static: the generated registry hands over every
+    // relocated branch site; g_reloc_static_ok is set when each word in this
+    // image decodes to the baked target (relocated_branch_target), else the
+    // blocks keep reading their words. Returns the result.
+    bool arm_static_relocations(std::span<const RelocSite> sites);
     uint64_t native_dispatch_count() const {
         return native_dispatch_count_.load(std::memory_order_relaxed);
     }

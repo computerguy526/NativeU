@@ -229,6 +229,18 @@ target_compile_options(fault_access_combo_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME fault_access_combo_test COMMAND fault_access_combo_test)
 
+# nxleafblk --so-static / --reloc-static: two fixture TUs (without / with NWII_SO_STATIC) vs the interpreter.
+add_executable(so_static_test tests/so_static_test.cpp
+    tests/generated/so_static_off_fixture.cpp tests/generated/so_static_on_fixture.cpp)
+target_link_libraries(so_static_test PRIVATE nwiiu_recomp)
+target_include_directories(so_static_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(so_static_test PRIVATE
+    NWIIU_SO_OFF_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/so_static_off_fixture.cpp"
+    NWIIU_SO_ON_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/so_static_on_fixture.cpp")
+target_compile_options(so_static_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME so_static_test COMMAND so_static_test)
+
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
 target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWiiURuntime/tests)

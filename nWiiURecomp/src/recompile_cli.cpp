@@ -276,6 +276,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     bool fault_access = false;
     bool leaf_blocks = false;
     bool lean_chain = false;
+    bool so_static = false;
+    bool reloc_static = false;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -343,6 +345,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             leaf_blocks = true;
         } else if (arguments[index] == "--lean-chain") {
             lean_chain = true;
+        } else if (arguments[index] == "--so-static") {
+            so_static = true;
+        } else if (arguments[index] == "--reloc-static") {
+            reloc_static = true;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -379,7 +385,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -426,6 +432,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         project_options.fault_access = fault_access;
         project_options.leaf_blocks = leaf_blocks;
         project_options.lean_chain = lean_chain;
+        project_options.so_static = so_static;
+        project_options.reloc_static = reloc_static;
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -496,6 +504,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.fault_access ? " fault-access=on" : "")
              << (project_options.leaf_blocks ? " leaf-blocks=on" : "")
              << (project_options.lean_chain ? " lean-chain=on" : "")
+             << (project_options.so_static ? " so-static=on" : "")
+             << (project_options.reloc_static ? " reloc-static=on" : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");

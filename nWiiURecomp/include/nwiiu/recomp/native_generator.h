@@ -69,6 +69,16 @@ struct NativeBlockOptions {
     // pointer table, no gate / null / patch tests). Needs pinned_args. Off =
     // unchanged.
     bool lean_chain{false};
+    // --so-static (nxleafblk, fablefn rev 2 waste 1): XER[SO] is 0 for the
+    // whole run (no OE form in the translated code; the runtime aborts if one
+    // ever sets it), so compares and record forms stop reading XER. The block
+    // text starts with #define NWII_SO_STATIC 1 (runtime/ppc_semantics_inl.h).
+    bool so_static{false};
+    // --reloc-static (nxleafblk, fablefn rev 2 waste 2): relocated branches
+    // take the loader's target as a constant once the executor has checked
+    // every relocated word (runtime/reloc_static.h) instead of re-reading
+    // their own instruction word per call.
+    bool reloc_static{false};
     // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
     // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
     // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part
@@ -87,6 +97,21 @@ struct NativeBlockOptions {
 };
 
 bool can_fuse_trace(uint32_t start, const NativeBlockOptions& options);
+
+// nxleafblk --so-static: the instruction can set XER[SO] (an integer OE form:
+// addo / subfo / mullwo / divwo / nego and their carrying / extended forms).
+// mtxer is unsupported by the runtime (mtspr throws) and mcrxr is not
+// decoded, so these are the only writers of SO in guest code.
+inline bool ppc_sets_so(uint32_t word) {
+    if ((word >> 26) != 31 || (word & 0x400u) == 0) return false;
+    switch ((word >> 1) & 0x1FFu) {
+    case 8: case 10: case 40: case 104: case 136: case 138: case 200:
+    case 202: case 232: case 234: case 235: case 266: case 459: case 491:
+        return true;
+    default:
+        return false;
+    }
+}
 
 std::string generate_native_block(
     std::string_view name, uint32_t start_address,
