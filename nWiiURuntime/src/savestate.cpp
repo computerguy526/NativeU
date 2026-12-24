@@ -313,7 +313,7 @@ void Machine::state_io(state::Archive& ar) {
         memory_state_io(image_.memory, ar);
     }
     ar.section("machine");
-    ar.io(threads_);
+    ar.io(threads_);  // loading builds new Thread objects, so the host-only thin lock log starts empty
     ar.fields(last_active_thread_, cross_core_wake_, scheduled_threads_, pinned_threads_,
               scheduler_slot_, enqueue_sequence_, pending_callbacks_, callback_saved_context_,
               active_callback_, callback_thread_address_, callback_return_address_,

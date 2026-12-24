@@ -23,9 +23,13 @@
 //   publish (gate, after the handler): word = owner | recursion, S only while waiters / granted / a park wait
 //     remain (those mutexes stay on the claimed list and are published again after the next gated mutex op).
 //   pin (gate): a thread parks on an unlock of mutex m (YieldPark parks with m in its wait set; TaskWait parks
-//     on key m): claim m before the park decision. A fast unlock that ran before the pin is ordered before the
-//     park's re-check (the pin's RMW reads its release); one after it fails its CAS and takes the gate, which
-//     wakes the parked thread. Pinned mutexes stay gated until no parked thread waits on them.
+//     on key m). A fast unlock after the pin fails its CAS and takes the gate, which wakes the parked thread.
+//     Pinned mutexes stay gated until no parked thread waits on them. TaskWait claims m before its re-check, so
+//     a fast unlock before the pin is seen by the check (the pin's RMW reads its release): no lost wake-up.
+//     YieldPark has no re-check and pins the wait set after on_yield chose to park, before the sleep. on_yield
+//     reads no thin word, so pinning before it would order no differently; a fast unlock before the pin (also
+//     one during the yield handler, which a gated unlock could not do) is not an early wake: the thread sleeps
+//     until its park timeout or the next gated unlock. Bounded latency, never a hang.
 // The M bit makes the guest mirror single-writer: a claim waits (spin, then yield) until no fast path is
 // writing it, and a fast path cannot start while S is set.
 //
@@ -188,7 +192,9 @@ public:
     };
     Table() : slots_(new Slot[kSlots]) {}
 
+    // nullptr for address 0: empty slots hold key 0 and must not be handed out as a mutex's word.
     std::atomic<uint64_t>* find(uint32_t address) const {
+        if (address == 0) return nullptr;
         uint32_t i = hash(address);
         for (uint32_t n = 0; n < kMaxProbe; ++n, i = (i + 1) & (kSlots - 1)) {
             const uint32_t k = slots_[i].key.load(std::memory_order_acquire);

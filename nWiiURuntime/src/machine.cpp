@@ -281,6 +281,7 @@ bool Machine::revive_thread(uint32_t thread_address) {
     target.state = ThreadState::suspended;
     target.sleeping = false;
     target.wait_object = 0;
+    target.thin_lock_n = 0;  // nxmutex: the old incarnation's lock log (a new thread object starts empty)
     return true;
 }
 
