@@ -1499,6 +1499,19 @@ std::string generate_native(
         throw std::invalid_argument("--lean-chain needs --pinned-args");
     // nxleafblk --lean-chain: pinned-form tails (fallback-form blocks keep theirs).
     const bool lean_chain = pin_form && options->lean_chain;
+    // nximport --direct-imports: the static exit of the last instruction (its
+    // loader-relocated target when it has one) when that is an import.
+    if (options != nullptr && options->direct_imports && !pin_abi)
+        throw std::invalid_argument("--direct-imports needs --pinned-args");
+    std::optional<uint32_t> import_exit;
+    if (pin_abi && options->direct_imports && (terminator.opcode() == 18 || terminator.opcode() == 16)) {
+        const uint32_t last_address =
+            start_address + static_cast<uint32_t>((instructions.size() - 1) * sizeof(uint32_t));
+        const auto relocated = branch_overrides.find(last_address);
+        const uint32_t target = relocated != branch_overrides.end() ? relocated->second
+                                                                    : terminator.branch_target(last_address);
+        if (options->direct_import_targets.contains(target)) import_exit = target;
+    }
     // nxleafblk --so-static: before the includes (runtime/ppc_semantics_inl.h).
     if (options != nullptr && options->so_static) output << "#define NWII_SO_STATIC 1\n";
     if (pin_abi) output << "#include \"runtime/pinned_args.h\"\n";
@@ -1523,7 +1536,7 @@ std::string generate_native(
     if (batch) {
         output << "#include \"runtime/batch_accounting.h\"\n";
     }
-    if (!chain.empty() || indirect_tail ||
+    if (!chain.empty() || indirect_tail || import_exit ||
         (batch && !collect && options != nullptr && options->bail_miss)) {
         output << "#include \"runtime/block_chain.h\"\n"
                   "#if NWII_CAN_CHAIN\n";
@@ -1698,7 +1711,7 @@ std::string generate_native(
     const std::string store_next =
         pc2 ? "    cpu.pc = " + std::string(nopc::kNext) + ";\n" : std::string{};
     if (collect) emit_outcome(output, terminator);
-    if (!chain.empty() || indirect_tail) {
+    if (!chain.empty() || indirect_tail || import_exit) {
         // Guarded tail call into a static successor: the same tests the shard
         // dispatcher and the executor make before entering a block, so
         // pre-emption points do not move (block_chain.h).
@@ -1765,6 +1778,17 @@ std::string generate_native(
                 output << "            NWII_MUSTTAIL return " << target.symbol << "(cpu, memory);\n";
             }
             output << "        }\n";
+        }
+        // nximport --direct-imports: the import edge, with at least one
+        // instruction of budget left (else the slice ends before the import,
+        // as in the executor); pin::import_entry flushes like flush_exit.
+        if (import_exit) {
+            output << "        if (" << next_pc << " == " << hex32(*import_exit) << " && "
+                   << (pin_form ? "cpu.budget >= 2" : "nwii::runtime::pin::entry_budget(cpu) >= 2") << ") {\n";
+            if (pc2) output << "            cpu.pc = " << hex32(*import_exit) << ";\n";
+            output << "            NWII_MUSTTAIL return nwii::runtime::pin::import_entry("
+                   << (pin_form ? "NWII_PIN_PASS" : "NWII_PIN_RELOAD") << ");\n"
+                   << "        }\n";
         }
         // nxcode: pinned blocks chain indirectly only into pinned bodies
         // (pin::indirect_target: the table holds them with

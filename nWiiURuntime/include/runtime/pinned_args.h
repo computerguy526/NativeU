@@ -313,6 +313,14 @@ void enter(BlockPointer block, runtime::CPUContext& cpu, GuestMemory& memory);
 extern bool g_leaf_entry;
 void leaf_call(BlockPointer block, runtime::CPUContext& cpu, uint8_t* attr);
 
+// nximport --direct-imports (runtime/direct_import.h): the tail of a pinned
+// block whose exit is an import, entered with cpu.pc = the import and a budget
+// of at least one instruction (budget >= 2). Flushes like flush_exit; while
+// cpu.import_direct is armed it runs the import in place
+// (Executor::direct_import) and goes on at lr through indirect_lean, else (or
+// when the import ends the chain) it returns to the executor.
+NWII_PIN_CC void import_entry(NWII_PIN_TYPES);
+
 // View of the guest memory over the pinned table. Same tests as the fast
 // branch of GuestMemory::readN / writeN.
 class GuestMemoryView {

@@ -34,6 +34,8 @@ struct ProjectSummary {
     // With ProjectOptions::hot_order: listed PCs that are recompiled blocks.
     uint64_t hot_blocks{};
     uint64_t instrumented_entries{};
+    // --direct-imports: blocks whose import edge tail-calls pin::import_entry.
+    uint64_t direct_import_sites{};
 };
 
 struct ProjectOptions {
@@ -104,6 +106,8 @@ struct ProjectOptions {
     bool reloc_static{false};
     // --fpr-local (nxfpr): native_generator.h. Off = unchanged.
     bool fpr_local{false};
+    // --direct-imports (nximport): native_generator.h. Needs --pinned-args. Off = unchanged.
+    bool direct_imports{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the
