@@ -689,8 +689,8 @@ void test_v2_header_migration() {
     h.schema = mine;
     const std::vector<uint8_t> payload(5000, 3);
     const auto [r3, p3] = savestate::decode(savestate::encode(h, payload));
-    test::require(r3.version == 3 && r3.schema == mine && r3.layout == v2.layout && p3 == payload,
-                  "v3 header carries the schema key");
+    test::require(r3.version == savestate::kFormatVersion && r3.schema == mine && r3.layout == v2.layout && p3 == payload,
+                  "header carries the schema key");
     test::require(!savestate::refusal(r3, {"uuid-new-build", v2.layout, mine}), "v3: same schema loads");
     savestate::Header other = r3;
     other.schema = "fedcba9876543210";
@@ -890,6 +890,7 @@ void test_paced_guest_time_restored() {
 namespace nwii::runtime {
 struct Gx2RuntimeTestAccess {
     using List = Gx2Runtime::RecordedDisplayList;
+    static Gx2State& state(Gx2Runtime& gx2) { return gx2.state_; }
 };
 }  // namespace nwii::runtime
 
@@ -909,6 +910,42 @@ void test_render_ticket_not_restored() {
     test::require(back.live_barrier == 0, "render-ring barrier not restored");
 }
 
+// nxssflags: GX2SetSpecialState's flag word travels with the state (format v4); a state written by an
+// older format does not have it and loads with it off.
+void test_special_flags_round_trip_and_old_state() {
+    using Access = nwii::runtime::Gx2RuntimeTestAccess;
+    auto image_a = make_image();
+    Machine a(image_a);
+    std::vector<uint32_t> ids;
+    setup_threads(a, ids);
+    a.run(1000, 37);
+    Access::state(a.cafe_runtime().gx2()).special_flags = 0x101;  // clear + clear-as-depth on
+    const auto payload = savestate::capture(a);
+
+    auto image_b = make_image();
+    Machine b(image_b);
+    savestate::restore(b, payload);
+    test::require(Access::state(b.cafe_runtime().gx2()).special_flags == 0x101, "special_flags restored");
+    test::require(savestate::capture(b) == payload, "v4 save -> load -> save: same bytes");
+
+    // A real v3 payload: the same walk with the writer held at format 3.
+    state::Archive old;
+    old.set_version(3);
+    old.section("nwustate");
+    a.state_io(old);
+    test::require(old.buffer().size() == payload.size() - sizeof(uint16_t), "v3 lacks exactly the flag word");
+    auto image_c = make_image();
+    Machine c(image_c);
+    Access::state(c.cafe_runtime().gx2()).special_flags = 0x4;  // stale: the load must not keep it
+    savestate::restore(c, old.buffer(), 3);
+    test::require(Access::state(c.cafe_runtime().gx2()).special_flags == 0, "old state: special_flags off");
+    test::require(c.coreinit().ticks() == b.coreinit().ticks() && c.context(ids[0]).gpr == a.context(ids[0]).gpr,
+                  "old state: the rest of it still loads");
+
+    // The layout of the v1..v3 writers stays readable.
+    test::require(savestate::schema_reads("cf03b3e96b0df4e8", savestate::schema_key(a)), "v3 writers' key reads");
+}
+
 int main() {
     test_archive_round_trip();
     test_archive_rejects_bad_input();
@@ -926,6 +963,7 @@ int main() {
     test_layout_unaligned_exec_mapping();
     test_paced_guest_time_restored();
     test_render_ticket_not_restored();
+    test_special_flags_round_trip_and_old_state();
     std::puts("savestate_test: all passed");
     return 0;
 }

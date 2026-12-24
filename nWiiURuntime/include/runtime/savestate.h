@@ -61,8 +61,9 @@ namespace nwii::runtime::savestate {
 
 inline constexpr char kMagic[8] = {'N', 'W', 'U', 'S', 'T', 'A', 'T', '1'};
 // v2 adds title + layout (cross-build loading). v1 states still read; they
-// load only into the build that wrote them (build_id). v3 adds schema.
-inline constexpr uint32_t kFormatVersion = 3;
+// load only into the build that wrote them (build_id). v3 adds schema. v4: payload
+// adds Gx2State::special_flags (absent in older states: 0).
+inline constexpr uint32_t kFormatVersion = 4;
 
 struct Header {
     uint32_t version{kFormatVersion};
