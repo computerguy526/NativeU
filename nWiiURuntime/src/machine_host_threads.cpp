@@ -44,6 +44,7 @@
 #include "runtime/gx2_lean.h"
 #include "runtime/host_notify.h"
 #include "runtime/sched_phase.h"
+#include "runtime/cb_ungated.h"
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -1100,6 +1101,7 @@ void Machine::host_worker(uint32_t worker) {
     // fableF1 NWIIU_SCHED_PHASE: round-phase timer (sched_phase.h). Every gate acquisition below is followed by
     // begin(); the marks then split the hold.
     schedphase::arm(cores.front());
+    cbungated::t_worker = true;  // nxcbgate: begin_callback may leave AX stage work for this worker
     const auto lock_ctl = [&host](std::unique_lock<std::mutex>& control) {
         if (schedphase::t_armed) {
             if (control.try_lock()) return;
@@ -1245,6 +1247,30 @@ void Machine::host_worker(uint32_t worker) {
         schedphase::mark(schedphase::kDispatch);
         schedphase::count(schedphase::kEndSlice);
         lock.unlock();
+        if (cbungated::t_job.kind != 0) {
+            // nxcbgate NWIIU_CB_UNGATED: the AX stage work begin_callback left, without the gate (AX lock only),
+            // before the borrowed thread runs a single instruction of the callback (runtime/cb_ungated.h).
+            const cbungated::Job job = cbungated::t_job;
+            cbungated::t_job = {};
+            const uint64_t job_t0 = schedphase::t_armed ? schedphase::g_clock() : 0;
+            bool done = false;
+            try {
+                done = job.kind == 1
+                    ? cafe_runtime_.begin_audio_callback_at(static_cast<CafeRuntime::AudioCallbackStage>(job.stage),
+                                                            job.data, job.generation)
+                    : cafe_runtime_.prepare_audio_frame_at(job.data, job.generation);
+            } catch (...) {
+                lock.lock();  // as on the gated path, the exception leaves the worker with the gate held
+                throw;
+            }
+            cbungated::g_jobs.fetch_add(1, std::memory_order_relaxed);
+            if (!done) {
+                cbungated::g_stale.fetch_add(1, std::memory_order_relaxed);
+                if (schedphase::t_slot < cbungated::kSlots)
+                    cbungated::g_slots[schedphase::t_slot].stale.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (job_t0 != 0) cbungated::add(schedphase::t_slot, cbungated::kJob, schedphase::g_clock() - job_t0);
+        }
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
         gatecost::t_main = false;
@@ -1361,6 +1387,7 @@ void Machine::host_worker(uint32_t worker) {
                     }
                     if (auto hook = gatecost::extra_hook()) line += hook(frames);
                     line += schedphase::take_line(frames, sched_ns);
+                    line += cbungated::take_line(frames, schedphase::enabled());  // nxcbgate
                     std::fprintf(stderr, "nxgate: swap=%llu frames=%llu%s\n", static_cast<unsigned long long>(swap),
                                  static_cast<unsigned long long>(frames), line.c_str());
                 }
