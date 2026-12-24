@@ -1964,6 +1964,23 @@ void SDL_CopyGPUTextureToTexture(SDL_GPUCopyPass* pass, const SDL_GPUTextureLoca
     ++cb->device->stats.copies;
 }
 
+// NWIIU_NX_RENDER_SCALE: 2D-engine stretch of a colour image (no depth).
+void SDL_BlitGPUTexture(SDL_GPUCommandBuffer* cb, const SDL_GPUBlitInfo* info) {
+    NX_LOCK;
+    auto* src = info->source.texture;
+    auto* dst = info->destination.texture;
+    if (!(src->dk_flags & DkImageFlags_Usage2DEngine) || !(dst->dk_flags & DkImageFlags_Usage2DEngine)) return;
+    full_barrier(cb);
+    DkImageView sv = view_of(src, info->source.mip_level, 0, false);
+    DkImageView dv = view_of(dst, info->destination.mip_level, 0, false);
+    const DkImageRect sr{info->source.x, info->source.y, 0, info->source.w, info->source.h, 1};
+    const DkImageRect dr{info->destination.x, info->destination.y, 0, info->destination.w, info->destination.h, 1};
+    dkCmdBufBlitImage(cb->cmd, &sv, &sr, &dv, &dr,
+                      info->filter == SDL_GPU_FILTER_LINEAR ? DkBlitFlag_FilterLinear : 0, 0);
+    full_barrier(cb);
+    ++cb->device->stats.copies;
+}
+
 void SDL_GenerateMipmapsForGPUTexture(SDL_GPUCommandBuffer* cb, SDL_GPUTexture* t) {
     NX_LOCK;
     if (!(t->dk_flags & DkImageFlags_Usage2DEngine) || t->info.num_levels < 2) return;

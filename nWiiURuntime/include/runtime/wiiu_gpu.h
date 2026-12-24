@@ -220,9 +220,11 @@ public:
         // width/height stay the GUEST size everywhere else in the renderer.
         uint8_t scale{1};
         // NWIIU_RT_SCALE (rt_scale.h): the GPU texture is width/down x height/down
-        // (a render-side downscale such as a 1024 shadow map at 512). Never
-        // combined with scale > 1.
+        // (a render-side downscale such as a 1024 shadow map at 512). A 3/4
+        // downscale has scale 3, down 4; `down > 1` always means downscaled.
         uint8_t down{1};
+        // Integer supersample factor (NWIIU_RES_SCALE); 1 when downscaled.
+        uint32_t supersample() const { return down > 1 ? 1u : scale; }
         uint32_t gw() const { return resscale::gpu_dim(width, scale, down); }
         uint32_t gh() const { return resscale::gpu_dim(height, scale, down); }
     };
@@ -631,7 +633,7 @@ public:
         return depth_array_support_ == 1;
     }
     Texture create_depth_array(uint32_t width, uint32_t height, uint32_t layers,
-                               uint32_t scale = 1) {
+                               uint32_t scale = 1, uint32_t down = 1) {
         if (!depth_array_supported()) {
             fail("no depth array format");
         }
@@ -640,8 +642,8 @@ public:
         info.format = depth_format_;
         info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
                      SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = layers;
         info.num_levels = 1;
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -650,7 +652,7 @@ public:
             fail("SDL_CreateGPUTexture depth array");
         }
         return Texture{texture, width, height, HostFormat::rgba8, 1,
-                       static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(scale), static_cast<uint8_t>(down)};
     }
 
     // Standalone depth/stencil clear (a pending clear that must land before
@@ -1020,25 +1022,42 @@ public:
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
     }
 
+    // NWIIU_NX_RENDER_SCALE: filtered whole-image stretch (a downscaled scene
+    // target into the guest-size scan texture, which needs COLOR_TARGET usage).
+    void blit_stretch(Texture source, Texture destination) {
+        flush("blit");
+        auto* command = command_buffer();
+        SDL_GPUBlitInfo info{};
+        info.source.texture = source.handle;
+        info.source.w = source.gw();
+        info.source.h = source.gh();
+        info.destination.texture = destination.handle;
+        info.destination.w = destination.gw();
+        info.destination.h = destination.gh();
+        info.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        info.filter = SDL_GPU_FILTER_LINEAR;
+        SDL_BlitGPUTexture(command, &info);
+        submit(command);
+    }
+
     void upload(Texture texture, std::span<const uint8_t> pixels_in) {
         flush_if_used(texture.handle, "upload");
         // pmload: guest-size pixels into a scaled target (nearest).
         std::vector<uint8_t> scaled_pixels;
         std::span<const uint8_t> pixels = pixels_in;
-        if (texture.scale > 1) {
+        if (texture.down > 1) {
+            // NWIIU_RT_SCALE: guest-size pixels into a downscaled target (point).
+            scaled_pixels = resscale::resample_nearest(
+                pixels_in.data(), texture.width, texture.height, texture.gw(), texture.gh(),
+                static_cast<uint32_t>(pixels_in.size() /
+                                      (static_cast<size_t>(texture.width) * texture.height)));
+            pixels = scaled_pixels;
+        } else if (texture.scale > 1) {
             scaled_pixels = resscale::upsample_nearest(
                 pixels_in.data(), texture.width, texture.height,
                 static_cast<uint32_t>(pixels_in.size() /
                                       (static_cast<size_t>(texture.width) * texture.height)),
                 texture.scale);
-            pixels = scaled_pixels;
-        } else if (texture.down > 1) {
-            // NWIIU_RT_SCALE: guest-size pixels into a downscaled target (point).
-            scaled_pixels = resscale::reduce_point(
-                pixels_in.data(), texture.gw(), texture.gh(),
-                static_cast<uint32_t>(pixels_in.size() /
-                                      (static_cast<size_t>(texture.width) * texture.height)),
-                texture.down);
             pixels = scaled_pixels;
         }
         if ((gpu_sync_bits() & 2u) != 0) {
@@ -2104,18 +2123,15 @@ public:
         std::memcpy(bytes.data(), mapped, size);
         SDL_UnmapGPUTransferBuffer(device_, transfer);
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        if (texture.down > 1 && !full) {
+            return resscale::resample_nearest(bytes.data(), iw, ih, texture.width,
+                                              texture.height, texel_bytes(texture.format));
+        }
         if (texture.scale > 1 && !full) {
             return resscale::reduce_point(bytes.data(), texture.width,
                                           texture.height,
                                           texel_bytes(texture.format),
                                           texture.scale);
-        }
-        if (texture.down > 1 && !full) {
-            return resscale::crop_rows(
-                resscale::upsample_nearest(bytes.data(), iw, ih,
-                                           texel_bytes(texture.format), texture.down),
-                iw * texture.down, texture.width, texture.height,
-                texel_bytes(texture.format));
         }
         return bytes;
     }
@@ -2138,7 +2154,7 @@ public:
         AsyncRead read;
         const uint32_t iw = texture.gw();
         const uint32_t ih = texture.gh();
-        if (texture.scale > 1 && !full) {
+        if (texture.supersample() > 1 && !full) {
             read.guest_w = texture.width;
             read.guest_h = texture.height;
             read.bpt = texel_bytes(texture.format);
@@ -2185,10 +2201,9 @@ public:
             fail("SDL_MapGPUTransferBuffer async");
         }
         if (read.down > 1) {
-            const auto expanded = resscale::crop_rows(
-                resscale::upsample_nearest(static_cast<const uint8_t*>(mapped),
-                                           read.gpu_w, read.gpu_h, read.bpt, read.down),
-                read.gpu_w * read.down, read.guest_w, read.guest_h, read.bpt);
+            const auto expanded = resscale::resample_nearest(
+                static_cast<const uint8_t*>(mapped), read.gpu_w, read.gpu_h,
+                read.guest_w, read.guest_h, read.bpt);
             consume(expanded.data(), expanded.size());
         } else if (read.scale > 1) {
             const auto reduced = resscale::reduce_point(
@@ -2209,18 +2224,20 @@ public:
                                              uint32_t w, uint32_t h) {
         flush("download");
         ptrace_blit("download_region", texture.handle, 0);
-        const uint32_t k = texture.scale;
+        const uint32_t k = texture.supersample();
         const uint32_t dn = texture.down;
+        const uint32_t up = texture.scale;
         const uint32_t gw = w, gh = h;
-        x *= k;
-        y *= k;
-        w *= k;
-        h *= k;
         if (dn > 1) {
-            x /= dn;
-            y /= dn;
-            w = std::max(1u, w / dn);
-            h = std::max(1u, h / dn);
+            x = x * up / dn;
+            y = y * up / dn;
+            w = std::max(1u, w * up / dn);
+            h = std::max(1u, h * up / dn);
+        } else {
+            x *= k;
+            y *= k;
+            w *= k;
+            h *= k;
         }
         const size_t size = static_cast<size_t>(w) * h * texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size);
@@ -2249,10 +2266,8 @@ public:
                                           texel_bytes(texture.format), k);
         }
         if (dn > 1) {
-            return resscale::crop_rows(
-                resscale::upsample_nearest(bytes.data(), w, h,
-                                           texel_bytes(texture.format), dn),
-                w * dn, gw, gh, texel_bytes(texture.format));
+            return resscale::resample_nearest(bytes.data(), w, h, gw, gh,
+                                              texel_bytes(texture.format));
         }
         return bytes;
     }
@@ -2294,14 +2309,13 @@ public:
         }
         SDL_UnmapGPUTransferBuffer(device_, transfer);
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        if (texture.down > 1 && !full) {
+            return resscale::resample_nearest(pixels.data(), iw, ih, texture.width,
+                                              texture.height, 4);
+        }
         if (texture.scale > 1 && !full) {
             return resscale::reduce_box_rgba8(pixels.data(), texture.width,
                                               texture.height, texture.scale);
-        }
-        if (texture.down > 1 && !full) {
-            return resscale::crop_rows(
-                resscale::upsample_nearest(pixels.data(), iw, ih, 4, texture.down),
-                iw * texture.down, texture.width, texture.height, 4);
         }
         return pixels;
     }
