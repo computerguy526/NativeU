@@ -414,6 +414,10 @@ set_tests_properties(gx2_render_live_dl_arena_fast_test PROPERTIES
     ENVIRONMENT "NWIIU_DL_ARENA_FAST=1")
 
 # nxL3 NWIIU_NX_DL_MEMO: display-list payload memo (equivalence vs fresh replays, invalidation, verify).
+add_executable(gx2_rbr_test tests/gx2_rbr_test.cpp)
+target_link_libraries(gx2_rbr_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_rbr_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_rbr_test COMMAND gx2_rbr_test)
 add_executable(gx2_dl_memo_test tests/gx2_dl_memo_test.cpp)
 target_link_libraries(gx2_dl_memo_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_dl_memo_test PRIVATE ../nWiiUAnalyzer/tests)

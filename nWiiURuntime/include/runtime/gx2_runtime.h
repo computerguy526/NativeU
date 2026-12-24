@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include "runtime/gx2_stream_out.h"
+#include "runtime/rbr_profile.h"
 #include "runtime/special_state.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
@@ -161,6 +162,8 @@ public:
         else if (table_.use_count() > 1) table_ = std::make_shared<Table>(*table_);
         table_->at(slot) = value;
     }
+    // nxrbr0 state hash (gx2_state_regions.h): the bound copies; null = nothing ever bound.
+    const Table* table() const { return table_.get(); }
     // nustate (savestate.h).
     NWII_STATE_FIELDS(table_)
     bool operator==(const Gx2TextureBindings& other) const {
@@ -655,6 +658,12 @@ private:
         std::vector<uint8_t> seg_run;
         bool seg_checked{};
         uint64_t seg_gen{};
+        // nxrbr0 profile counters (not saved): this recording's identity (0 = not named yet), whether its
+        // commands could be memoised at all (0 unknown, 1 yes, 2 no), and the bind state its last replay met.
+        uint64_t rec_id{};
+        uint8_t xfer_static{};
+        bool xfer_seen{};
+        Gx2StateKey xfer_entry{};
     };
     static constexpr uint8_t kSegOwn = 0, kSegBig = 1, kSegNested = 2;
     static constexpr uint32_t kSegMergeK = 8;      // own runs shorter than this join a neighbouring gated run
@@ -717,7 +726,10 @@ private:
     // Stream-out: plans the current draw's writes (gx2_stream_out.h) from the
     // bound vertex shader's MEM_STREAM writes and stream-out strides.
     void plan_stream_out(uint32_t count, uint32_t instances);
+    // nxrbr0 NWIIU_NX_DRAW_PACKET / DL_XFER=profile: per draw, under the caller's lock. Null = both off.
+    void rbr_draw() const;
     void notify(Gx2Event event) const {
+        if (rbr_ && event == Gx2Event::draw) rbr_draw();
         if (event_callback_ != nullptr) {
             if (event_dispatch_ && !async_render_) {
                 event_dispatch_([this, event] {
@@ -1017,6 +1029,10 @@ private:
         uint32_t logged{};
     } dl_memo_stats_;
     std::vector<uint8_t> dl_memo_scratch_;
+    std::unique_ptr<RbrProfile> rbr_;                   // nxrbr0
+    mutable std::vector<uint8_t> rbr_scratch_;          // nxrbr0: bytes of the state hash
+    uint64_t rbr_last_swap_{};
+    bool query_suppress_{};                             // nxrbr0: conditional render is dropping draws
     void dl_memo_report();
     // nxL3: gx2gate kind per recordable handler (index = command - 1), for gate_big.
     std::vector<uint8_t> display_list_gate_kind_;
