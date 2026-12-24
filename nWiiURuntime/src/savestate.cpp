@@ -608,9 +608,11 @@ std::pair<Header, std::vector<uint8_t>> decode(const std::vector<uint8_t>& file)
 // v2 states carry no key: they were written with the layout of the 12-21/12-22
 // play builds, which is kWireSchema's layout (checked 12-23: this walk on the
 // play3 source 27c9e0fe, the Mac play line and the Switch line gives one key).
+// cf03b3e96b0df4e8 = v1..v3 (no Gx2State::special_flags); v4 reads it through
+// the version check in Gx2State::state_io.
 namespace {
-constexpr std::string_view kWireSchema = "cf03b3e96b0df4e8";
-constexpr std::string_view kSameWire[] = {kWireSchema};
+constexpr std::string_view kWireSchema = "9fed5b303185d589";
+constexpr std::string_view kSameWire[] = {kWireSchema, "cf03b3e96b0df4e8"};
 constexpr bool kV2Wire = true;  // a v2 payload has kWireSchema's layout
 std::string g_schema_override;
 }  // namespace

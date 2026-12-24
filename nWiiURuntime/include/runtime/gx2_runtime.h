@@ -393,6 +393,11 @@ struct Gx2State {
                       vertex_texture_addresses, pixel_texture_addresses, attribute_buffers,
                       draw_count, last_draw, pixel_sampler_addresses, last_invalidate,
                       invalidate_seq, invalidate_ring);
+        // Format v4 (nxssflags): GX2SetSpecialState's flag word. Older states never carried it: off, as at boot.
+        if (nwii_ar.version() >= 4)
+            nwii_ar.fields_named("special_flags", special_flags);
+        else if (nwii_ar.loading())
+            special_flags = 0;
         if (nwii_ar.loading()) this->display_lists.from_array(display_lists);
     }
 #undef NWII_GX2_STATE_IO
