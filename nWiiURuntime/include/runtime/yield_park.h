@@ -139,6 +139,17 @@ public:
         const auto it = threads_.find(thread);
         return it != threads_.end() && it->second.parked;
     }
+    // nxmutex (mutex_thin.h): the wake set of a parked thread (nullptr if not parked), and whether any parked
+    // thread wakes on an unlock of `mutex`.
+    const std::array<uint32_t, 4>* wait_of(uint32_t thread) const {
+        const auto it = threads_.find(thread);
+        return it != threads_.end() && it->second.parked ? &it->second.wait : nullptr;
+    }
+    bool waits_on(uint32_t mutex) const {
+        for (const auto& [address, r] : threads_)
+            if (r.parked && std::find(r.wait.begin(), r.wait.end(), mutex) != r.wait.end()) return true;
+        return false;
+    }
     size_t parked_count() const {
         size_t n = 0;
         for (const auto& [address, r] : threads_) n += r.parked;

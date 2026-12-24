@@ -309,6 +309,19 @@ CafeCoreinit::CafeCoreinit(
                         {},
                         0,
                         false}}} {
+    if (mutexthin::enabled()) {
+        thin_ = std::make_unique<mutexthin::Table>();
+        thin_registration_.self = this;
+        mutexthin::registry().live.fetch_add(1);
+        mutexthin::registry().active.store(this);
+        if (schedphase::enabled()) mutexthin::stats().counting.store(true, std::memory_order_relaxed);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            std::fprintf(stderr, "MUTEX-THIN on (uncontended OSLockMutex/OSUnlockMutex/OSTryLockMutex/__ghs_mtx_* "
+                                 "off the gate)\n");
+        }
+    }
     event_lenient_ =
         envparse::flag(std::getenv("NWIIU_EVENT_LENIENT"));
     if (const char* abi_gate = std::getenv("NWIIU_WAIT_TIMEOUT_ABI");
@@ -2814,6 +2827,13 @@ void CafeCoreinit::init_mutex(uint32_t address, uint32_t pc) {
     abi::write_u32(memory_, address, abi::kMutexTagOffset, abi::kOsMutexTag,
                    pc);
     mutexes_.insert_or_assign(address, MutexState{});
+    if (thin_) {
+        std::erase(thin_claimed_, address);
+        if (auto* word = thin_->insert(address)) {
+            (void)mutexthin::claim(*word);  // waits out a fast mirror write in flight
+            thin_publish(address, *word, mutexes_.find(address)->second);
+        }
+    }
 }
 void CafeCoreinit::init_fast_mutex(uint32_t address, uint32_t name,
                                    uint32_t pc) {
@@ -2848,6 +2868,7 @@ CafeCoreinit::MutexState& CafeCoreinit::mutex(uint32_t address, uint32_t pc) {
             abi::kOsMutexTag) {
         fault("invalid mutex", address, abi::kOsMutexSize, pc);
     }
+    if (thin_) thin_claim(address, found->second);
     return found->second;
 }
 CafeCoreinit::FastMutexState& CafeCoreinit::fast_mutex(
@@ -3045,7 +3066,11 @@ HleAction CafeCoreinit::task_wait_park(CPUContext& cpu, const TaskRow& row) {
     ++stats.rechecks;
     if (timed_out) ++stats.timeouts;
     const auto key = taskwait::eval(row.wait.key, cpu, memory_);
+    // nxmutex: pin the key before the re-check (a fast unlock either precedes the pin and its producer's
+    // writes are seen by the check, or it finds S set and takes the gated unlock, which wakes us).
+    if (key) thin_pin(*key);
     if (!key || taskwait::check(row.wait, cpu, memory_) != taskwait::State::idle) {
+        thin_flush();
         // Work arrived (or the expressions fault): back to the hooked block,
         // whose thunk sees the same words and runs the guest code.
         ++stats.busy;
@@ -3065,6 +3090,7 @@ HleAction CafeCoreinit::task_wait_park(CPUContext& cpu, const TaskRow& row) {
         machine_->block_current(taskwait::kWaitObject);
     }
     if ((stats.parks & (stats.parks - 1)) == 0 || (stats.parks & 0xFFFFu) == 0) task_wait_log(stats, "park");
+    thin_flush();  // the key stays gated while parked (thin_pinned)
     return HleAction::reschedule;  // pc stays on the trampoline: the check re-runs after a wake
 }
 
@@ -3198,6 +3224,181 @@ HleAction CafeCoreinit::unlock_fast_mutex(uint32_t address,
 
     return HleAction::return_to_lr;
 }
+// ---- nxmutex NWIIU_NX_MUTEX_THIN (runtime/mutex_thin.h) --------------------
+
+namespace mutexthin {
+bool try_fast(uint8_t kind, CPUContext& cpu) {
+    auto& r = registry();
+    if (r.live.load(std::memory_order_relaxed) != 1) return false;  // two live runtimes: gated
+    CafeCoreinit* coreinit = r.active.load(std::memory_order_acquire);
+    return coreinit != nullptr && coreinit->thin_fast(kind, cpu);
+}
+}  // namespace mutexthin
+
+bool CafeCoreinit::thin_fast(uint8_t kind, CPUContext& cpu) {
+    using namespace mutexthin;
+    if (!thin_ || machine_ == nullptr) return false;
+    const uint32_t me = Machine::current_thread_address_or_zero();
+    if (me == 0) return false;
+    uint32_t address = cpu.gpr[3];
+    if (kind == kGhsLock || kind == kGhsUnlock) {
+        if ((address & 3) != 0) return false;
+        try {
+            memory_.validate_range(address, 4, cpu.pc, MemoryAccess::read);
+        } catch (const GuestFault&) {
+            return false;
+        }
+        address = memory_.read32(address, cpu.pc);
+    }
+    if ((address & 3) != 0) return false;
+    std::atomic<uint64_t>* word = thin_->find(address);
+    if (word == nullptr) {
+        stats().add(stats().declined);
+        return false;
+    }
+    // The same checks as mutex(), and the whole mirror writable before any change (a mirror write must not
+    // fault while M is held; the gated try_lock_mutex preflights the same way).
+    try {
+        memory_.validate_range(address, abi::kOsMutexSize, cpu.pc, MemoryAccess::read);
+        memory_.validate_range(address, abi::kOsMutexSize, cpu.pc, MemoryAccess::write);
+    } catch (const GuestFault&) {
+        stats().add(stats().declined);
+        return false;  // the gated handler raises the same fault as before
+    }
+    if (abi::read_u32(memory_, address, abi::kMutexTagOffset, cpu.pc) != abi::kOsMutexTag) {
+        stats().add(stats().declined);
+        return false;
+    }
+    const uint32_t pc = cpu.pc;
+    const auto mirror = [this, address, pc](uint32_t owner, uint32_t recursion) {
+        abi::write_u32(memory_, address, abi::kMutexOwnerOffset, owner, pc);
+        abi::write_u32(memory_, address, abi::kMutexRecursionOffset, recursion, pc);
+    };
+    Fast result;
+    switch (kind) {
+    case kLock:
+    case kGhsLock:
+        result = fast_lock(*word, me, false, mirror);
+        // OSLockMutex records the mutex for YieldPark (on_lock); merged by the next gated lock / yield.
+        if (result == Fast::done && kind == kLock && yield_park() != nullptr) Machine::note_thin_lock(address);
+        break;
+    case kTryLock:
+        result = fast_lock(*word, me, true, mirror);
+        if (result == Fast::busy) {
+            cpu.gpr[3] = 0;
+            stats().add(stats().fast);
+            return true;
+        }
+        if (result == Fast::done) cpu.gpr[3] = 1;
+        break;
+    case kUnlock:
+    case kGhsUnlock:
+        result = fast_unlock(*word, me, mirror);
+        break;
+    default:
+        return false;
+    }
+    stats().add(result == Fast::done ? stats().fast : stats().declined);
+    return result == Fast::done;
+}
+
+uint64_t CafeCoreinit::thin_word(uint32_t address) const {
+    if (!thin_) return mutexthin::kSlow;
+    const auto* word = thin_->find(address);
+    return word == nullptr ? mutexthin::kSlow : word->load(std::memory_order_acquire);
+}
+
+void CafeCoreinit::thin_claim(uint32_t address, MutexState& state) {
+    std::atomic<uint64_t>* word = thin_->find(address);
+    if (word == nullptr) return;
+    const uint64_t old = mutexthin::claim(*word);
+    if ((old & mutexthin::kSlow) != 0) return;  // already gated: the MutexState is the truth (on the list)
+    if (!mutexthin::stale_claim_for_test().load(std::memory_order_relaxed)) {
+        state.owner = mutexthin::owner_of(old);
+        state.recursion = mutexthin::rec_of(old);
+    }
+    state.granted = 0;
+    if (std::find(thin_claimed_.begin(), thin_claimed_.end(), address) == thin_claimed_.end())
+        thin_claimed_.push_back(address);
+    mutexthin::stats().add(mutexthin::stats().claims);
+}
+
+bool CafeCoreinit::thin_pinned(uint32_t address) const {
+    if (mutexthin::ignore_pin_for_test().load(std::memory_order_relaxed)) return false;
+    if (task_wait_.parked_count() != 0 && task_wait_.has_key(address)) return true;
+    const YieldPark* park = yield_park();
+    return park != nullptr && park->parked_count() != 0 && park->waits_on(address);
+}
+
+void CafeCoreinit::thin_publish(uint32_t address, std::atomic<uint64_t>& word, const MutexState& state) {
+    const bool gated = !state.waiters.empty() || state.granted != 0 || state.recursion > mutexthin::kRecMax ||
+                       (state.owner == 0) != (state.recursion == 0) || thin_pinned(address);
+    const auto in_list = std::find(thin_claimed_.begin(), thin_claimed_.end(), address);
+    if (gated) {
+        word.store(mutexthin::pack(state.owner, state.recursion & mutexthin::kRecMax) | mutexthin::kSlow,
+                   std::memory_order_release);
+        if (in_list == thin_claimed_.end()) thin_claimed_.push_back(address);
+        mutexthin::stats().add(mutexthin::stats().gated_publish);
+        return;
+    }
+    if (in_list != thin_claimed_.end()) thin_claimed_.erase(in_list);
+    word.store(mutexthin::pack(state.owner, state.recursion), std::memory_order_release);
+}
+
+void CafeCoreinit::thin_flush() {
+    if (!thin_ || thin_claimed_.empty()) return;
+    std::vector<uint32_t> claimed;
+    claimed.swap(thin_claimed_);
+    for (const uint32_t address : claimed) {
+        const auto found = mutexes_.find(address);
+        std::atomic<uint64_t>* word = thin_->find(address);
+        if (found == mutexes_.end() || word == nullptr) continue;  // destroyed: the word keeps S
+        thin_publish(address, *word, found->second);
+    }
+}
+
+void CafeCoreinit::thin_pin(uint32_t address) {
+    if (!thin_) return;
+    const auto found = mutexes_.find(address);
+    if (found == mutexes_.end() || thin_->find(address) == nullptr) return;
+    thin_claim(address, found->second);
+    if (std::find(thin_claimed_.begin(), thin_claimed_.end(), address) == thin_claimed_.end())
+        thin_claimed_.push_back(address);
+    mutexthin::stats().add(mutexthin::stats().pins);
+}
+
+void CafeCoreinit::thin_merge_park_log(uint32_t thread) {
+    YieldPark* park = yield_park();
+    if (!thin_ || park == nullptr) return;
+    Machine::take_thin_locks([park, thread](uint32_t mutex) { park->on_lock(thread, mutex); });
+}
+
+void CafeCoreinit::thin_save_sync() {
+    if (!thin_) return;
+    thin_->for_each([this](uint32_t address, std::atomic<uint64_t>& word) {
+        const uint64_t v = word.load(std::memory_order_acquire);
+        if ((v & mutexthin::kSlow) != 0) return;
+        const auto found = mutexes_.find(address);
+        if (found == mutexes_.end()) return;
+        found->second.owner = mutexthin::owner_of(v);
+        found->second.recursion = mutexthin::rec_of(v);
+    });
+}
+
+void CafeCoreinit::thin_rebuild() {
+    if (!thin_) return;
+    thin_claimed_.clear();
+    thin_->for_each([this](uint32_t address, std::atomic<uint64_t>& word) {
+        if (mutexes_.find(address) == mutexes_.end()) word.store(mutexthin::kSlow, std::memory_order_release);
+    });
+    for (const auto& [address, state] : mutexes_) {
+        if (auto* word = thin_->insert(address)) {
+            (void)mutexthin::claim(*word);
+            thin_publish(address, *word, state);
+        }
+    }
+}
+
 uint32_t CafeCoreinit::pointer_to_mutex(CPUContext& cpu,
                                         GuestMemory& memory) const {
     const uint32_t pointer = cpu.gpr[3];
@@ -4761,9 +4962,17 @@ runtime.register_handler(
             // multicore2: also with parallel guest cores (NWIIU_GUEST_CORES=2|3): every HLE handler runs under the
             // one HLE gate, so the policy's tables stay single-writer, and the host scheduler honours timed sleeps
             // and wake_thread from any core. Without it a poll thread spins its whole quantum on the main core.
+            if (auto* park = yield_park(); park != nullptr) thin_merge_park_log(machine_->current_thread_address());
             if (auto* park = yield_park(); park != nullptr &&
                 park->on_yield(machine_->current_thread_address(), cpu.lr,
                                cpu.instruction_count)) {
+                // nxmutex: an unlock of a mutex in the wake set must take the gated path (yield_park_wake).
+                if (thin_) {
+                    if (const auto* wait = park->wait_of(machine_->current_thread_address())) {
+                        for (const uint32_t m : *wait)
+                            if (m != 0) thin_pin(m);
+                    }
+                }
                 machine_->sleep_current_on(YieldPark::kWaitObject,
                                            park->config().park_ticks);
                 if ((park->stats().parks & 0x3FFFu) == 0) {
@@ -5510,9 +5719,12 @@ runtime.register_handler(
         "coreinit", "OSLockMutex",
         [this](CPUContext& cpu, GuestMemory&) {
             if (auto* park = yield_park(); park != nullptr && machine_ != nullptr) {
+                thin_merge_park_log(machine_->current_thread_address());
                 park->on_lock(machine_->current_thread_address(), cpu.gpr[3]);
             }
-            return lock_mutex(cpu.gpr[3], cpu);
+            const auto action = lock_mutex(cpu.gpr[3], cpu);
+            thin_flush();
+            return action;
         });
 runtime.register_handler(
     "coreinit", "OSFastMutex_Lock",
@@ -5538,7 +5750,9 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSTryLockMutex",
         [this](CPUContext& cpu, GuestMemory&) {
-            return try_lock_mutex(cpu.gpr[3], cpu);
+            const auto action = try_lock_mutex(cpu.gpr[3], cpu);
+            thin_flush();
+            return action;
         });
     // Both APIs replace registrations. The original form uses the current
     // thread and core. Setting all cores returns the calling core's old value.
@@ -5574,6 +5788,7 @@ runtime.register_handler(
             const auto action = unlock_mutex(address, cpu);
             yield_park_wake(address);
             task_wait_wake(address, true);
+            thin_flush();  // after the wakes: a mutex no parked thread waits on any more goes back to thin
             return action;
         });
 runtime.register_handler(
@@ -5733,7 +5948,9 @@ runtime.register_handler(
             if (cpu.gpr[3] >= abi::kGhsIobCount) {
                 fault("invalid GHS file lock index", cpu.gpr[3], 4, cpu.pc);
             }
-            return lock_mutex(abi::kGhsMutex, cpu);
+            const auto action = lock_mutex(abi::kGhsMutex, cpu);
+            thin_flush();
+            return action;
         });
     runtime.register_handler(
         "coreinit", "__ghs_flock_ptr",
@@ -5772,17 +5989,23 @@ runtime.register_handler(
             if (cpu.gpr[3] >= abi::kGhsIobCount) {
                 fault("invalid GHS file lock index", cpu.gpr[3], 4, cpu.pc);
             }
-            return unlock_mutex(abi::kGhsMutex, cpu);
+            const auto action = unlock_mutex(abi::kGhsMutex, cpu);
+            thin_flush();
+            return action;
         });
     runtime.register_handler(
         "coreinit", "__ghsLock",
         [this](CPUContext& cpu, GuestMemory&) {
-            return lock_mutex(abi::kGhsMutex, cpu);
+            const auto action = lock_mutex(abi::kGhsMutex, cpu);
+            thin_flush();
+            return action;
         });
     runtime.register_handler(
         "coreinit", "__ghsUnlock",
         [this](CPUContext& cpu, GuestMemory&) {
-            return unlock_mutex(abi::kGhsMutex, cpu);
+            const auto action = unlock_mutex(abi::kGhsMutex, cpu);
+            thin_flush();
+            return action;
         });
     runtime.register_handler(
         "coreinit", "__ghs_mtx_dst",
@@ -5795,6 +6018,10 @@ runtime.register_handler(
                       abi::kOsMutexSize, cpu.pc);
             }
             mutexes_.erase(address);
+            if (thin_) {
+                std::erase(thin_claimed_, address);
+                if (auto* word = thin_->find(address)) word->store(mutexthin::kSlow, std::memory_order_release);
+            }
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
             memory.write32(pointer, 0, cpu.pc);
             if (ghs_guest_heap_mutexes_.erase(address) != 0) {
@@ -5850,12 +6077,16 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "__ghs_mtx_lock",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            return lock_mutex(pointer_to_mutex(cpu, memory), cpu);
+            const auto action = lock_mutex(pointer_to_mutex(cpu, memory), cpu);
+            thin_flush();
+            return action;
         });
     runtime.register_handler(
         "coreinit", "__ghs_mtx_unlock",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            return unlock_mutex(pointer_to_mutex(cpu, memory), cpu);
+            const auto action = unlock_mutex(pointer_to_mutex(cpu, memory), cpu);
+            thin_flush();
+            return action;
         });
     runtime.register_handler(
         "coreinit", "exit", [](CPUContext&, GuestMemory&) {

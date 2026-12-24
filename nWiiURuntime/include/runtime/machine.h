@@ -95,6 +95,21 @@ public:
     Executor& executor() { return executor_; }
 
     uint32_t current_thread_address() const;
+    // nxmutex (mutex_thin.h): 0 when no guest thread runs on this host thread (no throw).
+    static uint32_t current_thread_address_or_zero();
+    // nxmutex: the current guest thread's log of mutexes it locked without the gate since the log was last
+    // taken (YieldPark on_lock order; distinct, at most kThinLockLog). Only the host thread running the guest
+    // thread touches it.
+    static constexpr uint32_t kThinLockLog = 5;
+    static void note_thin_lock(uint32_t mutex);
+    // Calls f(mutex) for each logged entry in order, then clears the log.
+    template <class F>
+    static void take_thin_locks(F&& f) {
+        if (current_ == nullptr || current_->thin_lock_n == 0) return;
+        const uint8_t n = current_->thin_lock_n;
+        current_->thin_lock_n = 0;
+        for (uint8_t i = 0; i < n; ++i) f(current_->thin_locks[i]);
+    }
     uint32_t current_core_id() const;
     void pin_current_core();
     void unpin_current_core();
@@ -192,6 +207,9 @@ private:
         // ready (set by enqueue).
         uint64_t ready_tick{};
         bool detached_at_exit{};
+        // nxmutex: host-only (not saved), see note_thin_lock.
+        std::array<uint32_t, kThinLockLog> thin_locks{};
+        uint8_t thin_lock_n{};
         NWII_STATE_FIELDS(cpu, address, priority, state, affinity, wait_object,
                           enqueue_sequence, wake_tick, sleeping, pinned_core,
                           ready_tick, detached_at_exit)

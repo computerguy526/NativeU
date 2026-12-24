@@ -335,10 +335,12 @@ namespace {
 thread_local ImportCache<1024, 2> t_import_cache;
 thread_local uint64_t t_leaf_import_calls = 0;
 thread_local uint64_t t_mem_ungated_calls = 0;  // nxmemfree
+thread_local uint64_t t_mutex_thin_calls = 0;   // nxmutex
 } // namespace
 
 uint64_t leaf_import_calls() { return t_leaf_import_calls; }
 uint64_t mem_ungated_calls() { return t_mem_ungated_calls; }
+uint64_t mutex_thin_calls() { return t_mutex_thin_calls; }
 
 void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
                                     const HleHandler*& handler) const {
@@ -1457,11 +1459,14 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     // touch the recorded display-list table run without the gate.
     const bool mem_ungated = imports && memfree::enabled() &&
                              !startup_trace::enabled();
-    const auto lean_import_call = [this, leaf_imports, mem_ungated](CPUContext& cpu) -> bool {
+    // nxmutex NWIIU_NX_MUTEX_THIN (mutex_thin.h): uncontended mutex lock / unlock / trylock without the gate.
+    const bool mutex_thin = imports && mutexthin::enabled() && !startup_trace::enabled();
+    const auto lean_import_call = [this, leaf_imports, mem_ungated, mutex_thin](CPUContext& cpu) -> bool {
         const ImportTarget* import_target = nullptr;
         const HleHandler* import_handler = nullptr;
         bool gate_free = false;
         bool copy_free = false;
+        uint8_t thin_kind = mutexthin::kNone;
         uint8_t import_kind = gx2gate::kNone;
         if (gx2lean::on(gx2lean::kImport)) {
             const auto* binding = t_import_cache.lookup(
@@ -1475,6 +1480,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                 copy_free = mem_ungated && binding->memfree == memfree::kCopy &&
                             binding->handler != nullptr &&
                             !memfree::copy_needs_gate(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
+                if (mutex_thin && binding->handler != nullptr) thin_kind = binding->mutexthin;
             }
         } else if (const auto import = image_.imports.find(cpu.pc);
                    import != image_.imports.end()) {
@@ -1491,7 +1497,11 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         ++t_lean_import_calls;
         const uint32_t import_pc = cpu.pc;  // nxprobes: handlers may move cpu.pc
         HleAction action;
-        if (gate_free) {
+        if (thin_kind != mutexthin::kNone && mutexthin::try_fast(thin_kind, cpu)) {
+            // nxmutex: handled on the thin word (no waiters, no hand-off, no park wait on it).
+            ++t_mutex_thin_calls;
+            action = HleAction::return_to_lr;
+        } else if (gate_free) {
             // nximport NWIIU_LEAF_IMPORT (leaf_imports.h): no gate-protected
             // state, never blocks or reschedules: call it without the HLE gate.
             ++t_leaf_import_calls;

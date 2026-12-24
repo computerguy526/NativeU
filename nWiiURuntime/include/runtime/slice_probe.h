@@ -10,8 +10,12 @@
 //     tbl:empty|miss|hit;.."  memcpy / memmove / OSBlockMove: handler time (= what the big gate is held for),
 //     on_guest_copy share, whether the call ran inside the HLE gate, and what the recorded display-list table did
 //     with it (empty table / no list touched / a list copied or dropped).
+//   " mtx=fast:<n/f>,declined:<n/f>,claims:<n/f>,gated:<n/f>,pins:<n/f>"  nxmutex NWIIU_NX_MUTEX_THIN: thin mutex
+//     imports run without the gate / that took it, gated claims of a thin word, publishes that kept the mutex
+//     gated (waiters / hand-off / park wait), park pins. Only with the word on.
 // Word off: every probe is one bool test on an import path. No state is read or written by the guest.
 
+#include "runtime/mutex_thin.h"
 #include "runtime/sched_phase.h"
 
 #include <algorithm>
@@ -197,6 +201,15 @@ inline std::string take_line(uint64_t frames, const char* (*name)(void*, uint32_
                       i ? ";" : "", kCopyName[i], c.calls / f, c.ns / 1e6 / f, c.gcopy_ns / 1e6 / f,
                       c.bytes / 1024.0 / f, c.gated / f, (c.calls - c.gated) / f, c.size[0] / f, c.size[1] / f,
                       c.size[2] / f, c.size[3] / f, c.table[0] / f, c.table[1] / f, c.table[2] / f);
+        out += buf;
+    }
+    if (mutexthin::enabled()) {
+        auto& m = mutexthin::stats();
+        const auto take = [](std::atomic<uint64_t>& c) { return static_cast<double>(c.exchange(0, std::memory_order_relaxed)); };
+        const double fast = take(m.fast), declined = take(m.declined), claims = take(m.claims),
+                     gated = take(m.gated_publish), pins = take(m.pins);
+        std::snprintf(buf, sizeof buf, " mtx=fast:%.1f,declined:%.1f,claims:%.1f,gated:%.1f,pins:%.1f", fast / f,
+                      declined / f, claims / f, gated / f, pins / f);
         out += buf;
     }
     s.ends.clear();
