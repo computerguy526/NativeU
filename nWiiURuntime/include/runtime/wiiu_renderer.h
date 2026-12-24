@@ -340,11 +340,16 @@ public:
         // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (default off): per-site inline caches (draw_packet.h).
         if (pkt_mode_ != drawpkt::Mode::off) {
             pkt_table_.configure(envparse::count_at_least(std::getenv("NWIIU_NX_DRAW_PACKET_N"), 16, 4096));
-            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu tex=on shader=%s\n", drawpkt::mode_name(pkt_mode_),
-                         pkt_table_.capacity(),
+            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu tex=on shader=%s geom=%s\n",
+                         drawpkt::mode_name(pkt_mode_), pkt_table_.capacity(),
                          shader_memo_.handle_mode() ? "on"
                                                     : "idle (needs NWIIU_SHADER_MEMO + NX_GEN kind shader + "
-                                                      "NX_SHADER_BULK, no NX_GEN_VERIFY)");
+                                                      "NX_SHADER_BULK, no NX_GEN_VERIFY)",
+                         pkt_geom_mode() ? (prep_draw_mode_ == prepdraw::Mode::Reuse ||
+                                                    prep_draw_mode_ == prepdraw::Mode::Verify
+                                                ? "on"
+                                                : "idle (needs NWIIU_PREP_DRAW=1|verify)")
+                                         : "idle (needs NX_GEN kind span, fast, no NX_GEN_VERIFY, VTX_CACHE_FAST)");
         }
         // csrender NWIIU_RENDER_THREAD=1|serial (default off): live-read
         // render thread (render_thread.h). The guest thread queues events
@@ -5264,6 +5269,7 @@ private:
     // decoded from. Never uniforms, targets or state.
     struct PrepRecord {
         bool built{};
+        uint64_t serial{};  // nxdrawpkt slot 3: unique per build (a packet's record is still this one)
         uint8_t stale{};
         uint32_t max_index{}, range_first{};
         std::vector<WiiUGpu::VertexStream> streams;  // view set, data empty
@@ -5302,6 +5308,44 @@ private:
             if (stream_cache_.span_signature(mem_, key, swap_count_, fresh) != sig) return false;
         }
         return true;
+    }
+    // pm-prepdraw stage 1 lookup of one draw: content key, blacklist, table probe, span check (a stale record is
+    // dropped and rebuilt by this draw). rec = a current record to reuse; build = build one after the draw.
+    struct PrepLookup {
+        PrepRecord* rec{};
+        prepdraw::Table<PrepRecord>::Entry* entry{};
+        bool build{};
+        bool operator==(const PrepLookup&) const = default;
+    };
+    PrepLookup prep_lookup(const Gx2State& state, const LatteTranslation& translated) {
+        PrepLookup out;
+        auto& st = prep_draw_.stats();
+        prepdraw::Digest prep_digest;
+        if (prep_draw_key(state, translated, prep_digest) &&
+            prep_blacklist_.count(prep_digest.a ^ prep_digest.b) == 0) {
+            prepdraw::Table<PrepRecord>::Entry* entry = nullptr;
+            const auto probe = prep_draw_.probe(prep_digest, swap_count_, &entry);
+            out.entry = entry;
+            if (entry != nullptr && entry->payload.built) {
+                if (prep_spans_current(entry->payload)) {
+                    out.rec = &entry->payload;
+                } else {
+                    ++st.stale;
+                    const uint64_t tag = prep_digest.a ^ prep_digest.b;
+                    if (++prep_stale_counts_[tag] >= 3) {
+                        if (prep_blacklist_.size() >= 4096) prep_blacklist_.clear();
+                        prep_blacklist_.insert(tag);
+                        ++prep_blacklist_epoch_;  // nxdrawpkt slot 3
+                    }
+                    prep_draw_bytes_ -= entry->payload.bytes;
+                    entry->payload = PrepRecord{};  // rebuilt below from the legacy path
+                    out.build = true;
+                }
+            } else if (entry != nullptr && probe != decltype(probe)::Miss) {
+                out.build = prep_draw_bytes_ < prep_draw_budget_;
+            }
+        }
+        return out;
     }
 
     // NWIIU_PREP_STATS=1: one stderr line per 150 swaps with the B gates'
@@ -5917,6 +5961,101 @@ private:
         return drawpkt::tex_slot<PktTexSide, PktTex, PktTexProbe>(side, pkt_cur_->p.tex, slot, descriptor, sampler,
                                                                   pkt_stats_.tex, pkt_mode_ == drawpkt::Mode::verify);
     }
+    // Slot 3, geometry: the PREP-DRAW lookup (prep_lookup: content key with the index digest, blacklist, table
+    // probe, span check) per site. Hit = every key input except the index bytes equal (compared as a word image,
+    // no hashing), index bytes and every span of the record unchanged by write generation (known for this
+    // command), no table erase or blacklist change since, and the table entry still holds the same record
+    // (serial). Needs PREP_DRAW=1|verify reuse and NX_GEN span kind fast without verify (boot line).
+    bool pkt_geom_mode() const {
+        return gen_map_ != nullptr && gen_cfg_.fast && !gen_cfg_.verify && gen_cfg_.has(wgen::kSpan) &&
+               vtx_cache_fast_on_ && gen_map_->usable();
+    }
+    // Every input of prep_draw_key except the index bytes (and the translation / flags it depends on), unhashed.
+    bool pkt_geom_image(const Gx2State& state, const LatteTranslation& translated, std::vector<uint64_t>& k,
+                        drawpkt::GeomSpan& index) {
+        const auto& d = state.last_draw;
+        k.push_back(reinterpret_cast<uintptr_t>(&translated));
+        k.push_back(current_shader_hash_);
+        k.push_back(uint64_t{vtx_int_on_} | uint64_t{instance_fetch_on()} << 1 | uint64_t{instancing_on()} << 2 |
+                    uint64_t{special_state_on_} << 3);
+        k.push_back((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
+        k.push_back((uint64_t{d.index_type} << 32) ^ d.offset);
+        k.push_back((uint64_t{d.instances} << 32) ^ d.base_instance);
+        uint64_t sw = 0;
+        k.push_back(specialstate::prep_key_word(special_state_on_, state.special_flags, sw));
+        k.push_back(sw);
+        if (d.indexed) {
+            const uint32_t index_size = d.index_type == 0 || d.index_type == 4 ? 2u : 4u;
+            const uint64_t isz = uint64_t{d.count} * index_size;
+            if (isz == 0 || isz > (4u << 20) || uint64_t{d.indices} + isz > (uint64_t{1} << 32)) return false;
+            index = {d.indices, static_cast<uint32_t>(isz), 0};
+        }
+        for (const auto& input : translated.vertex_inputs) {
+            if (input.buffer >= state.attribute_buffers.size()) return false;
+            const auto& b = state.attribute_buffers[input.buffer];
+            k.push_back((uint64_t{b.valid} << 63) ^ (uint64_t{input.buffer} << 56) ^ b.address);
+            k.push_back((uint64_t{b.size} << 32) ^ b.stride);
+        }
+        const auto tex = [&](uint32_t descriptor) {
+            k.push_back(descriptor);
+            if (descriptor == 0) return;
+            for (const uint32_t off : {0x04u, 0x08u, 0x14u, 0x24u, 0x84u}) k.push_back(mem_.read32(descriptor + off, 0));
+        };
+        for (const uint32_t slot : translated.vs_sampler_slots)
+            tex(slot < state.vertex_texture_addresses.size() ? state.vertex_texture_addresses[slot] : 0);
+        for (const uint32_t slot : translated.ps_sampler_slots)
+            tex(slot < state.pixel_texture_addresses.size() ? state.pixel_texture_addresses[slot] : 0);
+        return true;
+    }
+    using PktGeomEntry = prepdraw::Table<PrepRecord>::Entry;
+    struct PktGeomSide {
+        WiiURenderer& r;
+        const Gx2State& state;
+        const LatteTranslation& translated;
+        bool mode() const { return r.pkt_geom_mode(); }
+        bool image(std::vector<uint64_t>& out, drawpkt::GeomSpan& index) {
+            return r.pkt_geom_image(state, translated, out, index);
+        }
+        uint32_t range_gen(uint32_t a, uint32_t n) const { return r.gen_map_->range_gen(a, n); }
+        uint32_t gen_epoch() const { return r.current_live_->gen_epoch; }
+        uint64_t epoch() const { return r.prep_draw_.erases() + r.prep_blacklist_epoch_; }
+        PrepLookup slow(drawpkt::GeomProbe<PktGeomEntry>& probe) {
+            const PrepLookup look = r.prep_lookup(state, translated);
+            if (look.rec == nullptr) return look;
+            probe.ok = true;
+            probe.entry = look.entry;
+            probe.serial = look.rec->serial;
+            probe.spans_ok = true;
+            for (const auto& [key, sig] : look.rec->spans) {
+                uint64_t lo = 0, hi = 0;
+                // span_signature's generation path covers exactly these spans (else it hashes: not kept)
+                if (!drawprep::stream_span(key, lo, hi) || hi > (uint64_t{1} << 32) || hi - lo > 0xFFFFFFFFull) {
+                    probe.spans_ok = false;
+                    break;
+                }
+                probe.spans.push_back({static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo), 0});
+            }
+            return look;
+        }
+        bool alive(const drawpkt::GeomEntry<PktGeomEntry>& e) const {
+            return e.entry->payload.built && e.entry->payload.serial == e.serial;
+        }
+        PrepLookup stored(const drawpkt::GeomEntry<PktGeomEntry>& e) const { return {&e.entry->payload, e.entry, false}; }
+        PrepLookup hit(drawpkt::GeomEntry<PktGeomEntry>& e) {
+            auto& st = r.prep_draw_.stats();  // as prep_draw_key + probe count a hit
+            ++st.draws;
+            ++st.eligible;
+            r.prep_draw_.touch(*e.entry, r.swap_count_);
+            return stored(e);
+        }
+        static bool same(const PrepLookup& a, const PrepLookup& b) { return a == b; }
+        void mismatch(const char* what) { r.pkt_mismatch("geom", what, state.vertex_shader_address, state.last_draw.indices); }
+    };
+    PrepLookup pkt_geom(const Gx2State& state, const LatteTranslation& translated) {
+        PktGeomSide side{*this, state, translated};
+        return drawpkt::geom_slot(side, pkt_cur_->p.geom, pkt_geom_scratch_, pkt_stats_.geom,
+                                  pkt_mode_ == drawpkt::Mode::verify);
+    }
     void pkt_report() {
         std::fputs(drawpkt::report(pkt_stats_, pkt_last_, swap_count_,
                                    static_cast<double>(swap_count_ - pkt_last_swap_), pkt_table_.size(),
@@ -6087,36 +6226,16 @@ private:
         PrepRecord* prep_rec = nullptr;
         prepdraw::Table<PrepRecord>::Entry* prep_entry = nullptr;
         bool prep_build = false;
-        prepdraw::Digest prep_digest;
         const bool prep_reuse = (prep_draw_mode_ == prepdraw::Mode::Reuse ||
                                  prep_draw_mode_ == prepdraw::Mode::Verify) &&
                                 prep_reuse_allowed() &&
                                 !so_gpu_draw_;  // yoshidraw2: memory under pending records is stale
         if (prep_reuse) {
-            auto& st = prep_draw_.stats();
-            if (prep_draw_key(state, translated, prep_digest) &&
-                prep_blacklist_.count(prep_digest.a ^ prep_digest.b) == 0) {
-                prepdraw::Table<PrepRecord>::Entry* entry = nullptr;
-                const auto probe = prep_draw_.probe(prep_digest, swap_count_, &entry);
-                prep_entry = entry;
-                if (entry != nullptr && entry->payload.built) {
-                    if (prep_spans_current(entry->payload)) {
-                        prep_rec = &entry->payload;
-                    } else {
-                        ++st.stale;
-                        const uint64_t tag = prep_digest.a ^ prep_digest.b;
-                        if (++prep_stale_counts_[tag] >= 3) {
-                            if (prep_blacklist_.size() >= 4096) prep_blacklist_.clear();
-                            prep_blacklist_.insert(tag);
-                        }
-                        prep_draw_bytes_ -= entry->payload.bytes;
-                        entry->payload = PrepRecord{};  // rebuilt below from the legacy path
-                        prep_build = true;
-                    }
-                } else if (entry != nullptr && probe != decltype(probe)::Miss) {
-                    prep_build = prep_draw_bytes_ < prep_draw_budget_;
-                }
-            }
+            // nxdrawpkt slot 3: the same lookup through this site's packet
+            const PrepLookup look = pkt_cur_ != nullptr ? pkt_geom(state, translated) : prep_lookup(state, translated);
+            prep_rec = look.rec;
+            prep_entry = look.entry;
+            prep_build = look.build;
         }
         const bool prep_skip = prep_rec != nullptr && prep_draw_mode_ == prepdraw::Mode::Reuse;
         if (cp_draw.active) {
@@ -7715,6 +7834,7 @@ private:
                     r.indices = std::make_shared<const std::vector<uint32_t>>(indices);
                     r.bytes += indices.size() * 4 + sizeof(PrepRecord);
                     r.built = true;
+                    r.serial = ++prep_serial_;
                     prep_draw_bytes_ += r.bytes;
                     entry->payload = std::move(r);
                     ++prep_draw_.stats().built;
@@ -14258,9 +14378,12 @@ private:
         drawprep::ShaderMemo::Handle h{};
         // slot 2, textures (vertex slots 0-31, pixel slots 32-63)
         std::vector<PktTex> tex;
+        // slot 3, geometry (the PREP-DRAW lookup)
+        drawpkt::GeomEntry<prepdraw::Table<PrepRecord>::Entry> geom;
     };
     drawpkt::Table<PktPayload> pkt_table_;
     drawpkt::Table<PktPayload>::Entry* pkt_cur_{};
+    std::vector<uint64_t> pkt_geom_scratch_;  // slot 3 input image of the current draw
     drawpkt::Stats pkt_stats_, pkt_last_;
     uint64_t pkt_last_swap_{};
     std::unique_ptr<wgen::Store> gen_store_;            // guest thread only
@@ -15144,6 +15267,8 @@ private:
     std::vector<drawprep::StreamKey> prep_keys_;
     std::unordered_map<uint64_t, uint8_t> prep_stale_counts_;
     std::unordered_set<uint64_t> prep_blacklist_;
+    uint64_t prep_blacklist_epoch_{};  // nxdrawpkt slot 3: moves on every blacklist insert / clear
+    uint64_t prep_serial_{};           // nxdrawpkt slot 3: PrepRecord::serial source
     size_t prep_draw_bytes_{};
     size_t prep_draw_budget_{[] {
         const char* v = NWII_CACHED_GETENV("NWIIU_PREP_DRAW_MB");

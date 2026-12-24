@@ -8,7 +8,11 @@
 //    and one negative control per check of handle_hit (each must produce a stale result the model catches);
 //  - slot 2 (textures): drawpkt::tex_slot against a renderer-shaped model of gpu_sampled_texture in lockstep
 //    (fast and verify), and one negative control per rule (descriptor bytes, epoch, shared image, torn copy,
-//    dim, refresh on hit).
+//    dim, refresh on hit);
+//  - slot 3 (geometry): drawpkt::geom_slot against a model of prep_lookup (content key, blacklist, admission table,
+//    records with span signatures, renderer reads the bytes captured at the command's generation epoch) in
+//    lockstep, fast and verify; one negative control per rule (image, index generation, span generations, table
+//    epoch, record serial, generation known for the command, torn inputs).
 #undef NDEBUG
 #include "runtime/cafe_runtime.h"
 #include "runtime/draw_packet.h"
@@ -23,8 +27,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <deque>
 #include <map>
+#include <memory>
 #include <random>
+#include <set>
+#include <unordered_map>
 #include <span>
 #include <string>
 #include <vector>
@@ -696,6 +704,350 @@ void tex_negative_controls() {
         test::require(!c.refresh || bad > 0, "verify counts it");
     }
 }
+// ---- slot 3, geometry -----------------------------------------------------------------------------------------------
+// A model of prep_lookup: key = hash(image words + index bytes), blacklist after 3 stales, admission on the second
+// sighting, records built after the draw with one vertex span and its signature, table erasures (eviction) that keep
+// the entry object alive (a stale pointer is then a wrong result the model sees, not a crash). The render thread
+// reads `view` (the bytes captured at the command, generation epoch `epoch`); a late write after the capture moves
+// the live generation without changing the view.
+struct GRec {
+    bool built{};
+    uint64_t serial{};
+    uint32_t addr{}, size{};
+    uint64_t sig{};
+};
+struct GTEntry {
+    uint64_t key{};
+    uint64_t last_used{};
+    bool dead{};
+    GRec payload;
+};
+struct GLook {
+    GTEntry* entry{};
+    GRec* rec{};
+    bool build{};
+};
+struct GSite {
+    uint32_t index_addr{}, count{}, vb_addr{}, vb_size{}, desc{}, mode{};
+};
+struct GRig {
+    static constexpr uint32_t kRam = 1u << 14, kPage = 256;
+    std::vector<uint8_t> ram = std::vector<uint8_t>(kRam), view = std::vector<uint8_t>(kRam);
+    std::vector<uint32_t> page_gen = std::vector<uint32_t>(kRam / kPage, 1);
+    uint32_t clock{1}, epoch{1};
+    std::deque<GTEntry> pool;
+    std::unordered_map<uint64_t, GTEntry*> table;
+    std::set<uint64_t> seen, blacklist;
+    std::map<uint64_t, int> stale_counts;
+    uint64_t erases{}, bl_epoch{}, serial{}, swap{1}, hits{};
+    uint64_t torn_at{};  // != 0: the next slow lookup sees this descriptor word rewritten first (un-notified)
+    void write(uint32_t a, uint32_t n, uint32_t seed, bool notified = true) {
+        for (uint32_t i = 0; i < n; ++i) ram[a + i] = static_cast<uint8_t>(seed * 131 + i * 7);
+        if (!notified) return;
+        ++clock;
+        for (uint32_t p = a / kPage; p <= (a + n - 1) / kPage; ++p) page_gen[p] = clock;
+    }
+    void capture() {
+        view = ram;
+        epoch = clock;
+    }
+    uint32_t range_gen(uint32_t a, uint32_t n) const {
+        uint32_t g = 0;
+        for (uint32_t p = a / kPage; p <= (a + n - 1) / kPage; ++p) g = std::max(g, page_gen[p]);
+        return g;
+    }
+    uint32_t r32(uint32_t a) const { return uint32_t{view[a]} << 24 | uint32_t{view[a + 1]} << 16 | uint32_t{view[a + 2]} << 8 | view[a + 3]; }
+    uint64_t hash(uint32_t a, uint32_t n) const {
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < n; ++i) h = (h ^ view[a + i]) * 1099511628211ull;
+        return h;
+    }
+    bool image(const GSite& s, std::vector<uint64_t>& out, drawpkt::GeomSpan& index) const {
+        out.push_back(s.mode);
+        out.push_back(s.count);
+        out.push_back(uint64_t{s.vb_addr} << 32 | s.vb_size);
+        out.push_back(s.desc);
+        out.push_back(r32(s.desc + 4));
+        out.push_back(r32(s.desc + 8));
+        index = {s.index_addr, s.count * 2, 0};
+        return true;
+    }
+    uint64_t key(const GSite& s) const {
+        std::vector<uint64_t> w;
+        drawpkt::GeomSpan idx;
+        image(s, w, idx);
+        uint64_t h = hash(idx.addr, idx.size);
+        for (const uint64_t v : w) h = (h ^ v) * 0x100000001B3ull + (h >> 29);
+        return h;
+    }
+    GLook slow(const GSite& s) {
+        if (torn_at != 0) {
+            write(static_cast<uint32_t>(torn_at), 4, 77, false);
+            view = ram;  // the live descriptor read by the lookup itself
+            torn_at = 0;
+        }
+        GLook out;
+        const uint64_t k = key(s);
+        if (blacklist.count(k) != 0) return out;
+        GTEntry* e = nullptr;
+        if (const auto it = table.find(k); it != table.end()) {
+            e = it->second;
+            e->last_used = swap;
+            ++hits;
+        } else if (!seen.insert(k).second) {
+            pool.push_back({k, swap, false, {}});
+            e = &pool.back();
+            table[k] = e;
+        } else {
+            return out;
+        }
+        out.entry = e;
+        if (e->payload.built) {
+            if (hash(e->payload.addr, e->payload.size) == e->payload.sig) {
+                out.rec = &e->payload;
+            } else {
+                if (++stale_counts[k] >= 3) {
+                    blacklist.insert(k);
+                    ++bl_epoch;
+                }
+                e->payload = {};
+                out.build = true;
+            }
+        } else {
+            out.build = true;
+        }
+        return out;
+    }
+    void after(const GSite& s, const GLook& l) {  // the build at the end of the draw
+        if (l.build && l.entry != nullptr && !l.entry->payload.built)
+            l.entry->payload = {true, ++serial, s.vb_addr, s.vb_size, hash(s.vb_addr, s.vb_size)};
+    }
+    void erase_key(uint64_t k) {
+        if (const auto it = table.find(k); it != table.end()) {
+            it->second->dead = true;  // object kept: a stale pointer stays readable
+            table.erase(it);
+            ++erases;
+        }
+    }
+};
+using GEntry = drawpkt::GeomEntry<GTEntry>;
+struct GSide {
+    GRig& r;
+    const GSite& s;
+    bool mode() const { return true; }
+    bool image(std::vector<uint64_t>& out, drawpkt::GeomSpan& index) const { return r.image(s, out, index); }
+    uint32_t range_gen(uint32_t a, uint32_t n) const { return r.range_gen(a, n); }
+    uint32_t gen_epoch() const { return r.epoch; }
+    uint64_t epoch() const { return r.erases + r.bl_epoch; }
+    GLook slow(drawpkt::GeomProbe<GTEntry>& probe) {
+        const GLook l = r.slow(s);
+        if (l.rec != nullptr) {
+            probe.ok = true;
+            probe.entry = l.entry;
+            probe.serial = l.rec->serial;
+            probe.spans_ok = true;
+            probe.spans.push_back({l.rec->addr, l.rec->size, 0});
+        }
+        return l;
+    }
+    static bool alive(const GEntry& e) { return e.entry->payload.built && e.entry->payload.serial == e.serial; }
+    static GLook stored(const GEntry& e) { return {e.entry, &e.entry->payload, false}; }
+    GLook hit(GEntry& e) {
+        e.entry->last_used = r.swap;
+        ++r.hits;
+        return stored(e);
+    }
+    static bool same(const GLook& a, const GLook& b) { return a.entry == b.entry && a.rec == b.rec && a.build == b.build; }
+    uint64_t mismatches{};
+    void mismatch(const char*) { ++mismatches; }
+};
+// Results of the two rigs compared by value (the rigs own separate objects).
+bool same_look(const GLook& a, const GLook& b) {
+    const auto id = [](const GLook& l) {
+        return std::tuple{l.entry ? l.entry->key : 0, l.entry ? l.entry->dead : false, l.rec != nullptr,
+                          l.rec ? l.rec->serial : 0, l.rec ? l.rec->built : false, l.build};
+    };
+    return id(a) == id(b);
+}
+struct GeomModel {
+    GRig a, b;  // a = packets, b = today's path
+    std::mt19937 rng;
+    std::vector<GSite> sites;
+    std::vector<GEntry> packets;
+    std::vector<uint64_t> scratch;
+    drawpkt::SlotStats st;
+    uint32_t faults;
+    bool verify;
+    uint64_t stale{}, bad_logged{};
+    GeomModel(uint32_t seed, uint32_t f, bool v) : rng(seed), faults(f), verify(v) {
+        // index buffers 0x0000-0x0FFF, vertex buffers 0x1000-0x2FFF, descriptors 0x3000-0x30FF
+        for (uint32_t i = 0; i < 5; ++i)
+            sites.push_back({i * 0x200, 32 + i * 8, 0x1000 + i * 0x300, 0x180, 0x3000 + (i % 3) * 0x20, 4});
+        sites.push_back(sites[0]);  // two sites with the same content share a table entry
+        both([&](GRig& r) {
+            for (uint32_t a0 = 0; a0 < 0x3100; a0 += 0x80) r.write(a0, 0x80, a0);
+            r.capture();
+        });
+        packets.resize(sites.size());
+    }
+    template <class F>
+    void both(F&& f) {
+        f(a);
+        f(b);
+    }
+    uint32_t pick(uint32_t n) { return static_cast<uint32_t>(rng() % n); }
+    void act() {
+        const uint32_t i = pick(static_cast<uint32_t>(sites.size()));
+        GSite& s = sites[i];
+        const uint32_t x = static_cast<uint32_t>(rng());
+        bool late = false;
+        switch (pick(20)) {
+        case 0: both([&](GRig& r) { r.write(s.index_addr + (x % 16) * 2, 2, x); }); break;   // index bytes
+        case 1: both([&](GRig& r) { r.write(s.vb_addr + x % 0x100, 8, x); }); break;          // vertex bytes
+        case 2: both([&](GRig& r) { r.write(s.desc + 4 + (x % 2) * 4, 4, x, false); }); break;  // descriptor (no notify)
+        case 3: s.vb_addr = 0x1000 + (x % 6) * 0x300; break;                                  // attribute re-pointed
+        case 4: s.count = 32 + (x % 4) * 8; break;
+        case 5: both([&](GRig& r) {  // table eviction
+            if (!r.table.empty()) {
+                auto it = r.table.begin();
+                std::advance(it, x % r.table.size());
+                r.erase_key(it->first);
+            }
+        }); break;
+        case 6: both([&](GRig& r) {  // a record dropped without an erase (PREP verify mismatch)
+            if (!r.table.empty()) {
+                auto it = r.table.begin();
+                std::advance(it, x % r.table.size());
+                it->second->payload = {};
+            }
+        }); break;
+        case 7: late = true; break;  // a write after the capture (bytes seen by the render thread are older)
+        case 8: both([](GRig& r) { ++r.swap; }); break;
+        case 9: both([&](GRig& r) { r.write(s.vb_addr + x % 0x100, 8, x); r.write(s.vb_addr + x % 0x100, 8, x - 1); }); break;
+        default: break;
+        }
+        both([](GRig& r) { r.capture(); });
+        if (late) {
+            const uint32_t which = pick(2);
+            both([&](GRig& r) { r.write(which ? s.vb_addr + x % 0x100 : s.index_addr, 4, x ^ 0x55); });
+        }
+    }
+    void draw() {
+        for (size_t i = 0; i < sites.size(); ++i) {
+            GSide side{a, sites[i]};
+            const GLook got = drawpkt::geom_slot(side, packets[i], scratch, st, verify, faults);
+            a.after(sites[i], got);
+            const GLook ref = b.slow(sites[i]);
+            b.after(sites[i], ref);
+            stale += !same_look(got, ref);
+            bad_logged += side.mismatches;
+        }
+    }
+    void run(uint32_t steps) {
+        for (uint32_t i = 0; i < steps; ++i) {
+            act();
+            draw();
+            draw();
+        }
+    }
+};
+
+void geom_slots() {
+    drawpkt::SlotStats total;
+    for (uint32_t seed = 1; seed <= 30; ++seed)
+        for (const bool verify : {false, true}) {
+            GeomModel m(seed, 0, verify);
+            m.run(400);
+            test::require(m.stale == 0, "geometry packets match today's lookup");
+            test::require(m.st.bad == 0 && m.bad_logged == 0, "verify finds nothing");
+            test::require(m.a.hits == m.b.hits, "a packet hit counts as a table hit");
+            total.lookups += m.st.lookups, total.hit += m.st.hit, total.miss_key += m.st.miss_key;
+            total.miss_epoch += m.st.miss_epoch, total.miss_check += m.st.miss_check;
+            total.uncache += m.st.uncache, total.checked += m.st.checked;
+        }
+    std::printf("geom slots: lookups=%llu hit=%llu miss_key=%llu miss_epoch=%llu miss_check=%llu uncache=%llu "
+                "checked=%llu\n",
+                static_cast<unsigned long long>(total.lookups), static_cast<unsigned long long>(total.hit),
+                static_cast<unsigned long long>(total.miss_key), static_cast<unsigned long long>(total.miss_epoch),
+                static_cast<unsigned long long>(total.miss_check), static_cast<unsigned long long>(total.uncache),
+                static_cast<unsigned long long>(total.checked));
+    test::require(total.hit > total.lookups / 4 && total.miss_key > 0 && total.miss_epoch > 0 &&
+                      total.miss_check > 0 && total.uncache > 0,
+                  "the model exercises hits and every miss reason");
+}
+
+// The descriptor rewritten while the slow lookup runs (live read): the stored image would name other bytes.
+void geom_torn() {
+    for (const uint32_t faults : {0u, uint32_t{drawpkt::kGeomFaultTorn}}) {
+        GRig r;
+        for (uint32_t a0 = 0; a0 < 0x3100; a0 += 0x80) r.write(a0, 0x80, a0);
+        r.capture();
+        GSite s{0x0, 32, 0x1000, 0x180, 0x3000, 4};
+        GEntry e;
+        std::vector<uint64_t> scratch;
+        drawpkt::SlotStats st;
+        const auto run = [&] {
+            GSide side{r, s};
+            const GLook l = drawpkt::geom_slot(side, e, scratch, st, false, faults);
+            r.after(s, l);
+            return l;
+        };
+        const uint32_t old_word = r.r32(0x3004);
+        run();
+        run();
+        run();  // record built and current: stored
+        // the record of the rewritten descriptor exists too
+        r.write(0x3004, 4, 77, false);
+        r.capture();
+        run();
+        run();
+        run();
+        r.ram[0x3004] = uint8_t(old_word >> 24), r.ram[0x3005] = uint8_t(old_word >> 16);
+        r.ram[0x3006] = uint8_t(old_word >> 8), r.ram[0x3007] = uint8_t(old_word);
+        r.capture();
+        e.valid = false;  // next lookup goes slow, and the guest rewrites the descriptor during it
+        r.torn_at = 0x3004;
+        run();
+        // the guest writes the old word back: the right record is the one of the old word
+        r.ram[0x3004] = uint8_t(old_word >> 24), r.ram[0x3005] = uint8_t(old_word >> 16);
+        r.ram[0x3006] = uint8_t(old_word >> 8), r.ram[0x3007] = uint8_t(old_word);
+        r.capture();
+        const GLook got = run();
+        GRig ref = r;  // a copy evaluates today's path without disturbing r
+        const GLook want_copy = ref.slow(s);
+        const bool ok = got.rec != nullptr && want_copy.rec != nullptr && got.entry->key == want_copy.entry->key;
+        std::printf("geom torn faults=%u: %s\n", faults, ok ? "ok" : "stale");
+        test::require(ok == (faults == 0), "torn inputs: not stored (control: stale)");
+    }
+}
+
+void geom_negative_controls() {
+    const struct {
+        uint32_t fault;
+        const char* name;
+    } controls[] = {{drawpkt::kGeomFaultImage, "image"},       {drawpkt::kGeomFaultIndex, "index generation"},
+                    {drawpkt::kGeomFaultSpans, "span generations"}, {drawpkt::kGeomFaultEpoch, "table epoch"},
+                    {drawpkt::kGeomFaultAlive, "record serial"}, {drawpkt::kGeomFaultKnown, "known generation"}};
+    for (const auto& c : controls) {
+        uint64_t stale = 0, bad = 0;
+        for (uint32_t seed = 1; seed <= 20 && stale == 0; ++seed) {
+            GeomModel m(seed, c.fault, false);
+            m.run(400);
+            stale += m.stale;
+        }
+        for (uint32_t seed = 1; seed <= 20 && bad == 0; ++seed) {
+            GeomModel m(seed, c.fault, true);
+            m.run(400);
+            test::require(m.stale == 0, "verify serves the fresh result");
+            bad += m.st.bad;
+        }
+        std::printf("geom negative control %s: stale=%llu verify_bad=%llu\n", c.name,
+                    static_cast<unsigned long long>(stale), static_cast<unsigned long long>(bad));
+        test::require(stale > 0, "a dropped rule is caught by the model");
+        test::require(bad > 0, "verify counts it");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -710,6 +1062,9 @@ int main() {
     tex_slots();
     tex_torn();
     tex_negative_controls();
+    geom_slots();
+    geom_torn();
+    geom_negative_controls();
     std::printf("draw_packet_test: ok\n");
     return 0;
 }

@@ -142,7 +142,7 @@ struct SlotStats {
 
 struct Stats {
     uint64_t draws{}, site{};
-    SlotStats shader, tex;
+    SlotStats shader, tex, geom;
     uint64_t bad_logged{};
 };
 
@@ -151,7 +151,7 @@ inline std::string report(const Stats& now, const Stats& last, uint64_t swap, do
                           size_t cap, uint64_t sweeps) {
     const double f = frames > 0 ? frames : 1;
     const auto d = [](uint64_t a, uint64_t b) { return static_cast<double>(a - b); };
-    char text[640];
+    char text[1280];
     const auto slot = [&](const SlotStats& n, const SlotStats& l, const char* name, char* out, size_t size) {
         const double look = d(n.lookups, l.lookups);
         std::snprintf(out, size,
@@ -163,12 +163,14 @@ inline std::string report(const Stats& now, const Stats& last, uint64_t swap, do
                       d(n.uncache, l.uncache) / f, static_cast<unsigned long long>(n.checked),
                       static_cast<unsigned long long>(n.bad));
     };
-    char s1[256], s2[256];
+    char s1[256], s2[256], s3[256];
     slot(now.shader, last.shader, "shader", s1, sizeof s1);
     slot(now.tex, last.tex, "tex", s2, sizeof s2);
-    std::snprintf(text, sizeof text, "pkt: swap=%llu draws/f=%.1f site/f=%.1f | %s | %s | packets=%zu/%zu sweeps=%llu\n",
+    slot(now.geom, last.geom, "geom", s3, sizeof s3);
+    std::snprintf(text, sizeof text,
+                  "pkt: swap=%llu draws/f=%.1f site/f=%.1f | %s | %s | %s | packets=%zu/%zu sweeps=%llu\n",
                   static_cast<unsigned long long>(swap), d(now.draws, last.draws) / f,
-                  d(now.site, last.site) / f, s1, s2, packets, cap, static_cast<unsigned long long>(sweeps));
+                  d(now.site, last.site) / f, s1, s2, s3, packets, cap, static_cast<unsigned long long>(sweeps));
     return text;
 }
 
@@ -340,6 +342,154 @@ auto tex_slot(R& r, std::vector<Entry>& list, uint32_t slot, uint32_t d, uint32_
     e->src = probe.src;
     e->epoch = r.tex_epoch();
     e->stamp = r.swap();
+    return result;
+}
+
+// ---- slot 3, geometry -------------------------------------------------------------------------------------------
+// The PREP-DRAW lookup of a draw (gx2_prep_draw.h): content key (index digest + key words), blacklist test, table
+// probe and the record's span check, per site. The renderer side (WiiURenderer::pkt_geom) supplies R:
+//   bool mode()                                       generation rule usable for spans (NX_GEN span kind, fast,
+//                                                     no verify); else the slot only counts (uncache)
+//   bool image(std::vector<uint64_t>& out, GeomSpan& index)
+//                                                     every key input except the index bytes (key words, attribute
+//                                                     buffers, texture descriptor words, translation, flags) and the
+//                                                     index span; false = a shape the slot does not keep
+//   uint32_t range_gen(uint32_t a, uint32_t n)       write generation of guest bytes
+//   uint32_t gen_epoch()                              generation clock at this command's capture (~0u = read now)
+//   uint64_t epoch()                                  prep table erasures + blacklist changes
+//   Result slow(GeomProbe& probe)                     today's lookup; probe.ok when it found a built record whose
+//                                                     spans are current (probe.spans = their guest ranges, false
+//                                                     when one has no generation range)
+//   bool alive(const Entry& e)                        the stored table entry still holds the stored record (built,
+//                                                     same serial)
+//   Result hit(Entry& e)                              the fast result (table last-use + hit counters, as a probe)
+//   Result stored(const Entry& e)                     the same result without those side effects (verify)
+//   bool same(const Result&, const Result&)
+//   void mismatch(const char* what)
+// Why a hit equals today's result: equal inputs + equal index bytes give the same digest; the blacklist did not
+// change, so the digest is still allowed; no table erase happened, so the probe finds the same entry (its node is
+// stable in the unordered_map); the entry still holds the record built then (serial); and every span the record
+// was checked against has the same write generation, known for this command, so prep_spans_current would hold
+// (the same rule StreamCache::span_signature uses). Index bytes use the same generation rule.
+struct GeomSpan {
+    uint32_t addr{}, size{}, gen{};
+};
+template <class TEntry>
+struct GeomProbe {
+    bool ok{};
+    TEntry* entry{};
+    uint64_t serial{};
+    bool spans_ok{};
+    std::vector<GeomSpan> spans;  // addr / size (gen filled by geom_slot)
+};
+template <class TEntry>
+struct GeomEntry {
+    bool valid{};
+    std::vector<uint64_t> image;
+    GeomSpan index{};
+    std::vector<GeomSpan> spans;
+    TEntry* entry{};
+    uint64_t serial{};
+    uint64_t epoch{};
+};
+// Negative controls of draw_packet_test only: each bit drops one rule.
+enum : uint32_t {
+    kGeomFaultImage = 1,   // image not compared
+    kGeomFaultIndex = 2,   // index generation not compared
+    kGeomFaultSpans = 4,   // span generations not compared
+    kGeomFaultEpoch = 8,   // table / blacklist epoch not compared
+    kGeomFaultAlive = 16,  // record serial not compared
+    kGeomFaultKnown = 32,  // gen <= command epoch not required
+    kGeomFaultTorn = 64,   // inputs not re-read after the slow path
+};
+
+template <class R>
+bool geom_span_current(R& r, const GeomSpan& s, uint32_t epoch, uint32_t faults, uint32_t rule) {
+    if (s.size == 0) return true;
+    if (faults & rule) return true;
+    const uint32_t gen = r.range_gen(s.addr, s.size);
+    return gen == s.gen && (gen <= epoch || (faults & kGeomFaultKnown));
+}
+
+template <class R, class TEntry>
+auto geom_slot(R& r, GeomEntry<TEntry>& e, std::vector<uint64_t>& scratch, SlotStats& st, bool verify,
+               uint32_t faults = 0) {
+    ++st.lookups;
+    if (!r.mode()) {
+        ++st.uncache;
+        GeomProbe<TEntry> probe;
+        return r.slow(probe);
+    }
+    scratch.clear();
+    GeomSpan index{};
+    const bool shape = r.image(scratch, index);
+    const uint32_t epoch = r.gen_epoch();
+    bool hit = false;
+    if (!e.valid) ++st.miss_new;
+    else if (!shape || index.addr != e.index.addr || index.size != e.index.size ||
+             (!(faults & kGeomFaultImage) && scratch != e.image))
+        ++st.miss_key;
+    else if ((!(faults & kGeomFaultEpoch) && e.epoch != r.epoch()) || (!(faults & kGeomFaultAlive) && !r.alive(e)))
+        ++st.miss_epoch;
+    else {
+        hit = geom_span_current(r, e.index, epoch, faults, kGeomFaultIndex);
+        for (size_t i = 0; hit && i < e.spans.size(); ++i)
+            hit = geom_span_current(r, e.spans[i], epoch, faults, kGeomFaultSpans);
+        if (!hit) ++st.miss_check;
+    }
+    if (hit) {
+        ++st.hit;
+        if (!verify) return r.hit(e);
+        ++st.checked;
+        GeomProbe<TEntry> probe;
+        const auto fresh = r.slow(probe);
+        if (!r.same(fresh, r.stored(e))) {
+            ++st.bad;
+            r.mismatch("record");
+            e.valid = false;
+        }
+        return fresh;
+    }
+    // Miss: today's path, then refill. Generations are read before (the index bytes the key hashed) and the
+    // inputs again after: a guest write in between (live descriptor) or a moved generation is not stored.
+    e.valid = false;
+    if (shape && index.size != 0) index.gen = r.range_gen(index.addr, index.size);
+    GeomProbe<TEntry> probe;
+    const auto result = r.slow(probe);
+    if (!shape || !probe.ok || !probe.spans_ok) {
+        ++st.uncache;
+        return result;
+    }
+    if (!(faults & kGeomFaultTorn)) {
+        std::vector<uint64_t> after;
+        GeomSpan index_after{};
+        if (!r.image(after, index_after) || after != scratch || index_after.addr != index.addr ||
+            index_after.size != index.size ||
+            (index.size != 0 && r.range_gen(index.addr, index.size) != index.gen)) {
+            ++st.uncache;
+            return result;
+        }
+    }
+    if (index.size != 0 && index.gen > epoch && !(faults & kGeomFaultKnown)) {
+        ++st.uncache;
+        return result;
+    }
+    for (auto& s : probe.spans) {
+        s.gen = r.range_gen(s.addr, s.size);
+        // known for this command: no write after its capture (a later write has a generation above the epoch),
+        // so the bytes the slow path checked are the ones at this generation
+        if (s.gen > epoch && !(faults & kGeomFaultKnown)) {
+            ++st.uncache;
+            return result;
+        }
+    }
+    e.valid = true;
+    e.image.swap(scratch);
+    e.index = index;
+    e.spans = std::move(probe.spans);
+    e.entry = probe.entry;
+    e.serial = probe.serial;
+    e.epoch = r.epoch();
     return result;
 }
 
