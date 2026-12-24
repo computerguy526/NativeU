@@ -3,10 +3,13 @@
 // whether a list transfer memo / persistent draw packets are worth building (nxslow "fableRBR"). No behaviour
 // change. Guest thread(s), under the same lock discipline as the dlmemo counters.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace nwii::runtime {
 
@@ -41,6 +44,24 @@ struct RbrProfile {
         uint64_t swap{};
     };
     std::unordered_map<uint64_t, Seen> sites;  // (rec_id, index)
+    // nxhit0: which state members moved between two entries of one recording (names = stateregions::w_names).
+    struct Entry {
+        std::vector<uint64_t> hashes;
+        uint64_t swap{};
+    };
+    std::unordered_map<uint64_t, Entry> entries;  // rec_id
+    std::vector<uint64_t> moved;                  // per member, since the last report
+    const char* const* names{};
+
+    void entry(uint64_t rec_id, std::vector<uint64_t>& hashes, uint64_t swap) {
+        auto& e = entries[rec_id];
+        if (e.hashes.size() == hashes.size()) {
+            moved.resize(hashes.size());
+            for (size_t i = 0; i < hashes.size(); ++i) moved[i] += e.hashes[i] != hashes[i];
+        }
+        e.hashes.swap(hashes);
+        e.swap = swap;
+    }
 
     void draw(const Gx2StateKey& key, uint64_t swap) {
         ++p.draws;
@@ -67,6 +88,17 @@ struct RbrProfile {
                 x.miss_barrier / f, x.hit_bind / f, x.cmds_in_hit / f, x.draws_in_hit / f);
             out += text;
             x = {};
+            out += "xfer-prof-moved/f:";
+            std::vector<std::pair<uint64_t, size_t>> top;
+            for (size_t i = 0; i < moved.size(); ++i)
+                if (moved[i] != 0) top.emplace_back(moved[i], i);
+            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (size_t i = 0; i < top.size() && i < 12; ++i) {
+                std::snprintf(text, sizeof text, " %s=%.1f", names[top[i].second], top[i].first / f);
+                out += text;
+            }
+            out += '\n';
+            moved.clear();
         }
         if (pkt) {
             std::snprintf(text, sizeof text,
@@ -77,6 +109,7 @@ struct RbrProfile {
             p = {};
         }
         std::erase_if(sites, [swap](const auto& e) { return e.second.swap + 2 < swap; });
+        std::erase_if(entries, [swap](const auto& e) { return e.second.swap + 2 < swap; });
         return out;
     }
 };

@@ -96,6 +96,22 @@ inline void put(Bytes& b, const Gx2TextureBindings& v) {
     put(b, uint8_t{0xFF});
 }
 
+// nxhit0: one hash per W member (last_draw last), for the profile's "which member moved" line.
+#define NWII_NAME(name) #name,
+inline constexpr const char* w_names[] = {NWII_GX2_STATE_W(NWII_NAME) NWII_GX2_STATE_W_DRAW(NWII_NAME)};
+#undef NWII_NAME
+inline void field_hashes(const Gx2State& s, std::vector<uint8_t>& scratch, std::vector<uint64_t>& out) {
+    out.clear();
+    Bytes b{scratch};
+#define NWII_FIELD(name)                                                                                             \
+    scratch.clear();                                                                                                 \
+    put(b, s.name);                                                                                                  \
+    out.push_back(XXH3_64bits(scratch.data(), scratch.size()));
+    NWII_GX2_STATE_W(NWII_FIELD)
+    NWII_GX2_STATE_W_DRAW(NWII_FIELD)
+#undef NWII_FIELD
+}
+
 // `scratch` is reused between calls (~5 KB).
 inline Gx2StateKey state_key(const Gx2State& s, std::vector<uint8_t>& scratch) {
     scratch.clear();

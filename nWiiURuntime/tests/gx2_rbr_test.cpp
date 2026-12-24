@@ -6,11 +6,13 @@
 #include "runtime/gx2_state_regions.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <initializer_list>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nwii::runtime {
@@ -93,9 +95,9 @@ void regions() {
     }
 }
 
-enum : uint32_t { Begin, End, Call, PixelTexture, DrawEx, UniformReg, ClearColor };
-constexpr std::array<const char*, 7> kNames{"GX2BeginDisplayListEx", "GX2EndDisplayList", "GX2CallDisplayList",
-    "GX2SetPixelTexture", "GX2DrawEx", "GX2SetVertexUniformReg", "GX2ClearColor"};
+enum : uint32_t { Begin, End, Call, PixelTexture, DrawEx, UniformReg, ClearColor, Restart };
+constexpr std::array<const char*, 8> kNames{"GX2BeginDisplayListEx", "GX2EndDisplayList", "GX2CallDisplayList",
+    "GX2SetPixelTexture", "GX2DrawEx", "GX2SetVertexUniformReg", "GX2ClearColor", "GX2SetPrimitiveRestartIndex"};
 constexpr uint32_t kReturn = 0x02000000, kData = 0x10000000, kList = 0x30000000;
 
 struct Fixture {
@@ -181,10 +183,23 @@ void profile_counters() {
     test::require(rbr.x.lists == rbr.x.elig + rbr.x.miss_inelig &&
                   rbr.x.elig == rbr.x.hit + rbr.x.miss_hash + rbr.x.miss_block + rbr.x.miss_barrier,
                   "counters add up");
+    // nxhit0: a list without payload is compared too, and the report names the member that moved
+    f.record(kList + 0x3000, {Restart});
+    const uint64_t empty_hits = rbr.x.hit, block = rbr.x.miss_block;
+    for (int i = 0; i < 3; ++i) f.call(kList + 0x3000);
+    test::require(rbr.x.miss_block == block + 1 && rbr.x.hit > empty_hits, "a payload-less list can hit");
+    rbr.moved.clear();
+    f.issue(PixelTexture, {kData + 0x200, 2});
+    f.call(kList + 0x3000);
+    test::require(std::count_if(rbr.moved.begin(), rbr.moved.end(), [](uint64_t n) { return n != 0; }) > 0, "moved");
+    for (size_t i = 0; i < rbr.moved.size(); ++i)
+        test::require(rbr.moved[i] == 0 || std::string_view(stateregions::w_names[i]).starts_with("pixel_"),
+                      "only the texture members moved");
     const std::string text = rbr.report(300, 300);
     test::require(text.find("xfer-prof:") != std::string::npos && text.find("pkt-prof:") != std::string::npos,
                   "report lines");
     test::require(rbr.x.lists == 0 && rbr.p.draws == 0, "report resets");
+    test::require(text.find("xfer-prof-moved/f:") != std::string::npos, "moved line");
 }
 
 // The words change nothing but the counters.
