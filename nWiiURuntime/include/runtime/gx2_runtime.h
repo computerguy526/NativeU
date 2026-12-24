@@ -28,6 +28,7 @@
 #include <cstdlib>
 
 namespace nwii::runtime {
+namespace listxfer { struct Memo; }  // nxdlxfer (runtime/gx2_list_xfer.h)
 class CafeRuntime;
 class ExecutionImage;
 class GuestMemory;
@@ -670,6 +671,11 @@ private:
         uint8_t xfer_static{};
         bool xfer_seen{};
         Gx2StateKey xfer_entry{};
+        // nxdlxfer NWIIU_NX_DL_XFER=1|verify (not saved): the list transfer memo of this recording
+        // (runtime/gx2_list_xfer.h) and whether it can have one (0 unknown, 1 yes, 2 no). Dies with the entry:
+        // a new recording replaces the whole entry, a guest copy / save-state load resets both.
+        std::shared_ptr<const listxfer::Memo> xfer_memo;
+        uint8_t xfer_ok{};
     };
     static constexpr uint8_t kSegOwn = 0, kSegBig = 1, kSegNested = 2;
     static constexpr uint32_t kSegMergeK = 8;      // own runs shorter than this join a neighbouring gated run
@@ -1049,6 +1055,26 @@ private:
         uint32_t logged{};
     } dl_memo_stats_;
     std::vector<uint8_t> dl_memo_scratch_;
+    // nxdlxfer NWIIU_NX_DL_XFER=1|verify (default off; needs NWIIU_NX_DL_MEMO=1 or check).
+    enum : uint8_t { kXferOff = 0, kXferFast = 1, kXferVerify = 2 };
+    uint8_t xfer_mode_{kXferOff};
+    int64_t xfer_cap_bytes_{};
+    std::shared_ptr<std::atomic<int64_t>> xfer_bytes_;  // live memo memory
+    // per recordable handler (index = command - 1): kXferSkip setter (patched), kXferRun uniform registers /
+    // draws (run), kXferOther (list ineligible)
+    enum : uint8_t { kXferSkip = 0, kXferRun = 1, kXferOther = 2 };
+    std::vector<uint8_t> display_list_xfer_kind_;
+    std::vector<uint8_t> display_list_xfer_payload_only_;  // 1 = reads guest memory at r3 unless a payload is there
+    struct XferStats {
+        uint64_t lists{}, fast{}, built{}, fail_dep{}, fail_static{}, fail_cap{}, verified{}, moved{};
+        uint64_t skipped{}, ran{}, runs{};
+        uint64_t bad{};    // verify: predicted state != walked state (cumulative)
+        uint32_t logged{};
+        uint64_t last_swap{};
+    } xfer_stats_;
+    std::vector<uint8_t> xfer_pred_;  // verify: predicted state bytes (sizeof(Gx2State), spans only)
+    bool xfer_list_ok(const RecordedDisplayList& list);
+    void xfer_report();
     std::unique_ptr<RbrProfile> rbr_;                   // nxrbr0
     mutable std::vector<uint8_t> rbr_scratch_;          // nxrbr0: bytes of the state hash
     uint64_t rbr_last_swap_{};
