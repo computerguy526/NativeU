@@ -248,6 +248,18 @@ target_compile_options(runner_cli_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME runner_cli_test COMMAND runner_cli_test)
 
+# nxfpc: built with the generated shards' options at -O2 (where an unguarded build would fuse).
+add_executable(fp_contract_test tests/fp_contract_test.cpp)
+target_link_libraries(fp_contract_test PRIVATE nwiiu_recomp)
+if(NOT MSVC)
+    target_compile_options(fp_contract_test PRIVATE -O2)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        target_compile_options(fp_contract_test PRIVATE -mfma)
+    endif()
+endif()
+nwiiu_generated_compile_options(fp_contract_test)
+add_test(NAME fp_contract_test COMMAND fp_contract_test)
+
 add_executable(project_generator_test tests/project_generator_test.cpp)
 target_link_libraries(project_generator_test PRIVATE nwiiu_recomp)
 target_include_directories(project_generator_test PRIVATE ../nWiiUAnalyzer/tests)

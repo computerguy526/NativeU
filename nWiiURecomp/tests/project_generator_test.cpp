@@ -250,6 +250,8 @@ void test_deterministic_project() {
     const auto cmake = read_file(first / "program.cmake");
     require_contains(cmake, "add_executable(wwhd-native",
                      "cmake defines the generated build-hook target");
+    require_contains(cmake, "nwiiu_generated_compile_options(wwhd-recompiled)",
+                     "generated shards take the no-fp-contract options");
     require_contains(cmake, "${CMAKE_CURRENT_LIST_DIR}/block_0000.cpp",
                      "cmake locates shard beside fragment");
     require_contains(cmake, "${CMAKE_CURRENT_LIST_DIR}/registry.cpp",

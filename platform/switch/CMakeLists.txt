@@ -77,6 +77,8 @@ add_library(nwiiu_runtime STATIC ${lzma}
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # nxbest: SO_CPU kernels must match the GPU path bit for bit (no fused multiply-add contraction), as on the Mac.
 set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+# nxfpc: the interpreter's copies of the same semantics, no fused fmul+fadd either (cmake/NwiiuGenerated.cmake).
+set_source_files_properties(${R}/ppc_semantics.cpp ${R}/executor.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 # nxrcpu: -DNWIIU_NX_HOT_O2=ON builds the render-thread TUs at -O2 instead of the tree's -Os (hw22 hub samples:
 # BulkView::read32 and other one-line helpers are out-of-line calls at -Os). Code size stays dominated by the
 # generated shards (still -Os). Default OFF.
@@ -190,6 +192,8 @@ if(NWIIU_NX_GENERATED)
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_profile.inc "${nx_profile}")
     add_library(nx_recompiled OBJECT ${NWIIU_NX_GENERATED}/registry.cpp ${nx_shards})
     target_link_libraries(nx_recompiled PRIVATE nwiiu_runtime)
+    include(${NU}/cmake/NwiiuGenerated.cmake)
+    nwiiu_generated_compile_options(nx_recompiled)
     if(NOT NWIIU_NX_SDL3_INCLUDE)
         message(FATAL_ERROR "nxm2: the title runner needs -DNWIIU_NX_SDL3_INCLUDE (SDL3 headers)")
     endif()
