@@ -28,7 +28,7 @@ clang -O1 -ffp-contract=off -fno-fast-math -Wall -Wno-unused-function wiiu_a64_h
 
 
 def tables_h(meta):
-    pcs, entries = meta["pcs"], [e for e, _ in meta["ranges"]]
+    pcs, entries = meta["pcs"], sorted(e for e, _ in meta["ranges"])   # the host binary-searches these
     headers = sorted({h for v in meta["headers"].values() for h in v})
 
     def arr(name, vals):
@@ -64,7 +64,7 @@ def zoo_function(rng, n=48, kind=None):
     imm = lambda: rng.choice([0, 1, 4, 8, 16, 0x7FFF, -1, -4, -0x8000, rng.randrange(-0x8000, 0x8000)])
     disp = lambda: rng.choice([0, 4, 8, 12, -4, -8, 0x100, rng.randrange(-0x200, 0x200) & ~3])
     def one():
-        k = rng.randrange(40) if kind is None else kind
+        k = rng.randrange(42) if kind is None else kind
         d, a, b = G(), GN(), G()
         if k == 0: return [_d(14, d, rng.choice([0, a]), imm())]
         if k == 1: return [_d(15, d, rng.choice([0, a]), imm())]
@@ -124,6 +124,10 @@ def zoo_function(rng, n=48, kind=None):
         if k == 34: return [_x(rng.choice([0, 32]), rng.randrange(8) << 2, FR(), FR(), 0, op=4)]    # ps_cmpu0 / o0
         if k == 35: return [_x(rng.choice([193, 449, 257, 289]), rng.randrange(32), rng.randrange(32), rng.randrange(32), 0, op=19)]
         if k == 36: return [_x(19, G(), 0, 0), _x(144, G(), 0, 0) | (rng.randrange(256) << 12)]   # mfcr / mtcrf
+        if k == 37: return [_af(63, FR(), FR(), FR(), FR(), 23) | rng.randrange(2)]                  # fsel(.)
+        if k == 38: return [_x(rng.choice([14, 15]), FR(), 0, FR(), rng.randrange(2), op=63)]      # fctiw(.) / fctiwz(.)
+        if k == 39: return [_x(26, FR(), 0, FR(), rng.randrange(2), op=63)]                        # frsqrte(.)
+        if k == 40: return [_x(983, FR(), rng.choice([0, GN()]), G())]                             # stfiwx
         return [_x(444, d, a, a)]   # mr
     while len(out) < n:
         if kind is not None:
@@ -150,6 +154,9 @@ def zoo_function(rng, n=48, kind=None):
     return out
 
 
+ZOO_CLASSES = 42
+
+
 def zoo(a):
     import random
     import struct
@@ -158,7 +165,7 @@ def zoo(a):
     words, entries = [], []
     pc = base
     for _ in range(a.n):
-        k = a.kind if a.kind is None or a.kind >= 0 else (len(entries) % 38 if len(entries) < 38 * 4 else None)
+        k = a.kind if a.kind is None or a.kind >= 0 else (len(entries) % ZOO_CLASSES if len(entries) < ZOO_CLASSES * 4 else None)
         fn = zoo_function(rng, kind=k)
         entries.append(pc)
         words += fn

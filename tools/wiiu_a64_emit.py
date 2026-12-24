@@ -165,6 +165,7 @@ NATIVE = {
     "stfsx", "stfsux", "stfdx", "stfdux",
     "fadd", "fsub", "fmul", "fdiv", "fadds", "fsubs", "fmuls", "fdivs", "fmadd", "fmsub", "fnmadd", "fnmsub",
     "fmadds", "fmsubs", "fnmadds", "fnmsubs", "fmr", "fneg", "fabs", "fnabs", "frsp", "fcmpu",
+    "fsel", "fctiw", "fctiwz", "frsqrte", "stfiwx",
     "sync", "isync", "eieio", "dcbt", "dcbst", "dcbf", "icbi", "nop",
 }
 
@@ -181,7 +182,10 @@ PS_NATIVE = {"ps_neg", "ps_mr", "ps_nabs", "ps_abs", "ps_merge00", "ps_merge01",
 
 
 FP_OPS = PS_NATIVE | {"fadd", "fsub", "fmul", "fdiv", "fadds", "fsubs", "fmuls", "fdivs", "fmadd", "fmsub", "fnmadd", "fnmsub",
-          "fmadds", "fmsubs", "fnmadds", "fnmsubs", "fmr", "fneg", "fabs", "fnabs", "frsp", "fcmpu"}
+          "fmadds", "fmsubs", "fnmadds", "fnmsubs", "fmr", "fneg", "fabs", "fnabs", "frsp", "fcmpu",
+          "fsel", "fctiw", "fctiwz", "frsqrte"}
+# native forms with an out-of-line helper slow path that returns (x30 must be saved)
+COLD_HELPER_OPS = ("frsqrte",)
 
 
 def decode(pc, w):
@@ -403,6 +407,8 @@ def decode(pc, w):
                 i.gr = [rD] + ab
             elif i.op == "stfiwx":
                 i.gr, i.fr = ab, [rD]
+                f.update(t=rD, a=rA, b=rB, size=4, upd=0, idx=True)
+                i.mem = "store"
             elif i.op in ("dcbz", "tw"):
                 i.gr = ab if i.op == "dcbz" else [rA, rB]
     elif op == 59:
@@ -505,8 +511,9 @@ def decode(pc, w):
     if i.op in ("rlwimi",) and f["mb"] > f["me"]:
         i.native = False
     if i.op in ("fadds", "fsubs", "fmuls", "fdivs", "fmadds", "fmsubs", "fnmadds", "fnmsubs", "fadd", "fsub", "fmul",
-                "fdiv", "fmadd", "fmsub", "fnmadd", "fnmsub", "fmr", "fneg", "fabs", "fnabs", "frsp") and f.get("rc"):
-        i.native = False   # Rc=1 FP copies FPSCR bits into CR1: helper
+                "fdiv", "fmadd", "fmsub", "fnmadd", "fnmsub", "fmr", "fneg", "fabs", "fnabs", "frsp", "fsel", "fctiw",
+                "fctiwz", "frsqrte") and f.get("rc"):
+        i.native = False   # Rc=1 FP copies FPSCR bits into CR1 (the runtime executor stops on it): helper
     if i.kind in ("cond",) and i.f.get("bo", 0) & 0x14 == 0x14:
         i.kind = "jump"
     if i.native and reserved_form(i):
@@ -715,6 +722,7 @@ class Emit:
         self.uses_fp = uses_fp
         # anything that can reach a host `bl` (calls, helpers, cold helper paths of fcmp / ps_cmp / psq) saves x30
         self.nonleaf = any(i.kind in ("call", "icall") or not i.native or i.op in COLD_BL_OPS or i.op.startswith("psq")
+                           or i.op in COLD_HELPER_OPS
                            for i in fn.ins.values())
         self.uid = 0
         self.exits = collections.Counter()
@@ -908,7 +916,8 @@ class Emit:
             h = self.gmap.get(r)
             if h is not None:
                 self.a("str w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r))
-        for r in sorted(set(i.fr)):
+        # fw too: a helper may write only lane 0 of fD, and the reload below takes both lanes from ctx
+        for r in sorted(set(i.fr) | set(i.fw)):
             h = self.fmap.get(r)
             if h is not None:
                 self.a("str q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r))
@@ -1541,10 +1550,15 @@ class Emit:
         f = i.f
         size = f["size"]
         op = i.op
-        fp = op.startswith("lf") or op.startswith("stf")
+        fp = (op.startswith("lf") or op.startswith("stf")) and op != "stfiwx"
         brx = op.endswith("brx")
+        if op == "stfiwx":   # low word of ps0, raw bits
+            src = self.frd(f["t"], 16)
+            self.a("fmov w2, s%s" % src[1:])
+            self.a("rev w2, w2")
+            val = "w2"
         # the store value must be read before ea() may overwrite scratch 0 / 1
-        if i.mem == "store" and not fp:
+        if i.mem == "store" and not fp and op != "stfiwx":
             if size == 1:
                 val = self.rd(f["t"], 2)
                 if f["upd"] and f["t"] == f["a"] and val != "w2":   # stbu rS == rA stores the old rA
@@ -1728,7 +1742,95 @@ class Emit:
             return self.fset_single(f["d"], 16)
         if op in ("fcmpu", "ps_cmpu0", "ps_cmpo0"):
             return self.fcmp(i)
+        if op == "fsel":
+            return self.e_fsel(i)
+        if op in ("fctiw", "fctiwz"):
+            return self.e_fctiw(i)
+        if op == "frsqrte":
+            return self.e_frsqrte(i)
         raise NotImplementedError(op)
+
+    def fset_lane0_x(self, r, x):
+        """ps0 of guest FPR r = the 64 bits of x<x>, ps1 unchanged (raw-bit set_double)."""
+        h = self.fmap.get(r)
+        if h is not None:
+            self.a("mov v%d.d[0], x%d" % (h, x))
+        else:
+            self.a("str x%d, [x29, #%d]" % (x, CTX["fpr"] + 16 * r), "ctx")
+
+    def e_fsel(self, i):
+        """fsel: ps0 = (fA >= 0.0) ? fC : fB, raw bits (NaN -> fB, -0.0 -> fC); ps1 unchanged. Rc=1 stays on the
+        helper (the runtime executor stops on the FP record bit)."""
+        f = i.f
+        a, c, b = self.frd(f["a"], 0), self.frd(f["c"], 1), self.frd(f["b"], 2)
+        self.a("fcmp %s, #0.0" % a)
+        # ge = N==V: false when unordered (NZCV 0011); hs would pick fC for NaN (the must-differ control)
+        self.a("fcsel d16, %s, %s, %s" % (c, b, "hs" if MUTATE == "fselnan" else "ge"))
+        self.fset_double(f["d"], 16)
+
+    def e_fctiw(self, i):
+        """fctiwz / fctiw as the interpreter: lane 0 = zero-extended int32, 0x80000000 for NaN and anything whose
+        rounded value is outside [-2^31, 2^31) (both signs: the interpreter does not saturate to 0x7FFFFFFF);
+        fctiw rounds by FPSCR[RN] (0 nearest-even, 1 zero, 2 +inf, 3 -inf). ps1 unchanged, no FPSCR effects (none
+        modelled); Rc=1 stays on the helper."""
+        f = i.f
+        b = self.frd(f["b"], 16)
+        if i.op == "fctiw":
+            self.a("ldr w16, [x29, #%d]" % CTX["fpscr"])
+            self.a("frintn d0, %s" % b)
+            self.a("frintz d1, %s" % b)
+            self.a("frintp d2, %s" % b)
+            self.a("frintm d3, %s" % b)
+            self.a("tst w16, #1")
+            self.a("fcsel d4, d1, d0, ne")      # RN 1 / 3 -> zero / -inf
+            self.a("fcsel d5, d3, d2, ne")
+            self.a("tst w16, #2")
+            self.a("fcsel d17, d5, d4, ne")
+            b = "d17"
+        self.a("fcvtzs x0, %s" % b)             # 64-bit, saturating: anything outside int32 fails the check below
+        self.a("movz w1, #0x8000, lsl #16")
+        self.a("cmp x0, w0, sxtw")
+        self.a("csel w0, w0, w1, eq")
+        if MUTATE != "fctinan":
+            self.a("fcmp %s, %s" % (b, b))
+            self.a("csel w0, w0, w1, vc")       # NaN: fcvtzs gave 0
+        self.fset_lane0_x(f["d"], 0)
+
+    def e_frsqrte(self, i):
+        """frsqrte = the Broadway estimate exactly as the interpreter (approximate_rsqrt, Dolphin table): positive
+        normal inputs inline (table lookup), zero / inf / NaN / negative / denormal -> the helper out of line."""
+        f = i.f
+        slow, back = self.new("R"), self.new("S")
+        b = self.frd(f["b"], 16)
+        self.a("fmov x0, %s" % b)
+        self.a("lsr x1, x0, #52")               # sign | exponent
+        self.a("sub w2, w1, #1")
+        self.a("cmp w2, #0x7fd")                # exponent 1..0x7FE and sign clear, else slow
+        self.a("b.hs %s" % slow)
+        self.a("ubfx x2, x0, #48, #4")          # table entry = (E & 1) << 4 | mantissa[51:48]
+        self.a("bfi w2, w1, #4, #1")
+        tab = frsqrte_tab_label()
+        if FLAVOUR["macho"]:
+            self.a("adrp x16, %s@PAGE" % tab)
+            self.a("add x16, x16, %s@PAGEOFF" % tab)
+        else:
+            self.a("adrp x16, %s" % tab)
+            self.a("add x16, x16, :lo12:%s" % tab)
+        self.a("add x16, x16, x2, lsl #3")
+        self.a("ldpsw x2, x16, [x16]")          # base, dec
+        self.a("ubfx x0, x0, #37, #11")         # index % 2048 = mantissa[47:37]
+        self.a("madd x2, x16, x0, x2")          # base + dec * k
+        self.a("mov w16, #0xbfc")
+        self.a("sub w1, w16, w1")
+        self.a("lsr w1, w1, #%d" % (2 if MUTATE == "rsqexp" else 1))   # new exponent = (0xBFC - E) >> 1
+        self.a("lsl x1, x1, #52")
+        self.a("orr x0, x1, x2, lsl #26")
+        self.fset_lane0_x(f["d"], 0)
+        self.lab(back)
+        ex_fail = self.exit_stub(i.pc, "helper") if NX() else None
+        self.c(slow + ":")
+        self.cold_helper_call(i, reload=True, fail=ex_fail)
+        self.c("b %s" % back)
 
     def fcmp(self, i):
         f = i.f
@@ -1762,19 +1864,26 @@ class Emit:
             h = self.gmap.get(r)
             if h is not None:
                 self.c("str w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r))
-        for r in sorted(set(i.fr)):
+        # fw too: the step may write only lane 0 of fD, the reload below takes both lanes from ctx
+        for r in sorted(set(i.fr) | (set(i.fw) if reload else set())):
             h = self.fmap.get(r)
             if h is not None:
                 self.c("str q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r))
+        if reload:   # the path comes back: x17 (CR field cache) must survive the C call
+            self.c("str x17, [sp, #-16]!")
         self.c("movz w1, #%d" % (i.w & 0xFFFF))
         self.c("movk w1, #%d, lsl #16" % (i.w >> 16))
         self.c("movz w2, #%d" % (i.pc & 0xFFFF))
         self.c("movk w2, #%d, lsl #16" % (i.pc >> 16))
         if NX():
             self.c("bl %s" % ("nufn_helper_f" if self.uses_fp else "nufn_helper"))
+            if reload:   # pop before the failure test: the fail exit leaves with a balanced stack
+                self.c("ldr x17, [sp], #16")
             self.c("cbnz w0, %s" % fail)
         else:
             self.c("bl %s" % ("nxa_helper_f" if self.uses_fp else "nxa_helper"))
+            if reload:
+                self.c("ldr x17, [sp], #16")
         if reload:
             for r in sorted(set(i.gw)):
                 h = self.gmap.get(r)
@@ -2356,7 +2465,14 @@ nxa_ext:
     ldr x27, [x29, #BUDGET]
     ldr x30, [sp], #16
     ret
+// frsqrte estimate table (base, dec) x 32, = kFrsqrteTable in nWiiURuntime ppc_semantics_inl.h (Dolphin FloatUtils)
+    .p2align 3
+    .global nxa_frsqrte_tab
+nxa_frsqrte_tab:
 """
+
+
+FRSQRTE_TAB = [(27781120, -1384), (24950784, -1267), (22358016, -1165), (19972096, -1077), (17768448, -999), (15724544, -930), (13819904, -869), (12042240, -814), (10375168, -764), (8810496, -720), (7335936, -680), (5945344, -643), (4628480, -609), (3381248, -579), (2197504, -550), (1071104, -523), (67084288, -1956), (63082496, -1792), (59416576, -1648), (56041472, -1522), (52924416, -1412), (50032640, -1316), (47341568, -1228), (44826624, -1150), (42471424, -1082), (40259584, -1018), (38174720, -962), (36204544, -910), (34344960, -862), (32579584, -818), (30904320, -778), (29310976, -742)]
 
 
 def runtime_s(gmap, fmap):
@@ -2369,7 +2485,7 @@ def runtime_s(gmap, fmap):
                  ("HELPER", "helper"), ("EXTCALL", "extcall")):
         s = s.replace("#" + k + "]", "#%d]" % CTX[v])
     s = s.replace("LOADMAP\n", "\n".join(load) + "\n").replace("STOREMAP\n", "\n".join(store) + "\n")
-    return s
+    return s + "".join("    .word %d, %d\n" % e for e in FRSQRTE_TAB)
 
 
 RUNTIME_NX = r"""
@@ -2507,6 +2623,15 @@ def text_section():
     return "    .text"
 
 
+def frsqrte_tab_label():
+    """the frsqrte table: assembler-local in the NX tier object, global in the harness blob."""
+    return L("nufn_frsqrte_tab") if NX() else "nxa_frsqrte_tab"
+
+
+def frsqrte_tab_asm():
+    return ("    .p2align 3\n%s:\n" % frsqrte_tab_label()) + "".join("    .word %d, %d\n" % e for e in FRSQRTE_TAB)
+
+
 def runtime_nx(gmap, fmap):
     load = ["    ldr w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r) for r, h in sorted(gmap.items())]
     load += ["    ldr q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r) for r, h in sorted(fmap.items())]
@@ -2522,7 +2647,7 @@ def runtime_nx(gmap, fmap):
                                                                                               csym("nufn_ext_c"))
     s = s.replace("LOADMAP\n", "\n".join(load) + "\n").replace("STOREMAP\n", "\n".join(store) + "\n")
     s = s.replace("KEPTMAP\n", ("\n".join(kept) + "\n") if kept else "")
-    return s
+    return s + frsqrte_tab_asm()
 
 
 def nx_tables(fns, text, emitters):

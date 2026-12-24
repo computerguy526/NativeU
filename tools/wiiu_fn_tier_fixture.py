@@ -62,7 +62,7 @@ def build(seed, zoo_n):
         return pc
 
     for k in range(zoo_n):
-        kind = k % 38 if k < 38 * 2 else None
+        kind = k % H.ZOO_CLASSES if k < H.ZOO_CLASSES * 2 else None
         ws = H.zoo_function(rng, kind=kind)
         # Executor::step refuses fnmadd(s) (op 59/63 xo 31; the generator emits them): keep them out of the
         # reference runs (fnmsub(s) instead)
