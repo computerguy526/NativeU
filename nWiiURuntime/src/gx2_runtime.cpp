@@ -19,6 +19,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_state_regions.h"
+#include "runtime/gx2_list_xfer.h"
 #include "runtime/frame_spike.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/gx2_uniform_words.h"
@@ -2048,7 +2049,29 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
             std::fprintf(stderr, "rbr: %s=%s not built (profile): off\n", name, v);
             return false;
         };
-        const bool xfer = profile_word("NWIIU_NX_DL_XFER");
+        // nxdlxfer: NWIIU_NX_DL_XFER=1|verify is the list transfer memo itself (below), profile the counters.
+        const char* xfer_word = std::getenv("NWIIU_NX_DL_XFER");
+        const std::string_view xfer_value = xfer_word != nullptr ? xfer_word : "";
+        if (xfer_value == "1" || xfer_value == "verify") {
+            const char* refuse = nullptr;
+            if (dl_memo_mode_ != kDlMemoFast && dl_memo_mode_ != kDlMemoCheck)
+                refuse = "needs NWIIU_NX_DL_MEMO=1 or check";
+            for (const char* diag : {"NWIIU_RENDER_TRACE", "NWIIU_UNIFORM_TRACE", "NWIIU_SHADER_SET_TRACE",
+                                     "NWIIU_TEXTURE_BIND_TRACE", "NWIIU_DL_SLOW", "NWIIU_DL_TIME_PROFILE"})
+                if (refuse == nullptr && std::getenv(diag) != nullptr) refuse = diag;
+            if (refuse != nullptr) {
+                std::fprintf(stderr, "xfer: NWIIU_NX_DL_XFER=%s refused (%s): off\n", xfer_word, refuse);
+            } else {
+                xfer_mode_ = xfer_value == "1" ? kXferFast : kXferVerify;
+                xfer_cap_bytes_ = static_cast<int64_t>(envparse::count_at_least(
+                                      std::getenv("NWIIU_NX_DL_XFER_KB"), 1, 2048)) << 10;
+                xfer_bytes_ = std::make_shared<std::atomic<int64_t>>(0);
+                std::fprintf(stderr, "xfer: mode=%s cap_kb=%lld dlmemo=%s\n", xfer_value == "1" ? "fast" : "verify",
+                             static_cast<long long>(xfer_cap_bytes_ >> 10),
+                             dl_memo_mode_ == kDlMemoFast ? "fast" : "check");
+            }
+        }
+        const bool xfer = xfer_value != "1" && xfer_value != "verify" && profile_word("NWIIU_NX_DL_XFER");
         const bool pkt = profile_word("NWIIU_NX_DRAW_PACKET");
         if (xfer || pkt) {
             rbr_ = std::make_unique<RbrProfile>();
@@ -2645,6 +2668,8 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
         copy->memo_valid = false;  // nxL3: no block yet
         copy->rec_id = 0;          // nxrbr0: a new recording
         copy->xfer_seen = false;
+        copy->xfer_memo.reset();   // nxdlxfer: memo of the source entry stays with it
+        copy->xfer_ok = 0;
         copy->last_used = state_.swap_count;
     }
 
@@ -3444,6 +3469,79 @@ void Gx2Runtime::dl_memo_report() {
     st.last_swap = state_.swap_count;
 }
 
+// nxdlxfer: can this recording have a list transfer memo? Only own-tier setters (patched), uniform registers and
+// draws (run); no clear / copy / target / invalidate / nested call / stream-out setup. A setter that reads guest
+// memory at r3 (the *Reg forms, textures by value) qualifies only when the recording carries those bytes as its
+// payload; sampler-by-value setters touch more than the state (their arena), so never.
+bool Gx2Runtime::xfer_list_ok(const RecordedDisplayList& list) {
+    if (display_list_xfer_kind_.size() != display_list_handler_names_.size()) {
+        const bool sampler_value = gx2gate::sampler_value_word() || sampler_value_enabled() ||
+                                   sampler_value_log_enabled();
+        static const bool texture_value = [] {
+            const char* v = std::getenv("NWIIU_TEXTURE_VALUE");
+            return v && v[0] == '1' && !v[1];
+        }();
+        display_list_xfer_kind_.resize(display_list_handler_names_.size());
+        display_list_xfer_payload_only_.resize(display_list_handler_names_.size());
+        for (size_t i = 0; i < display_list_handler_names_.size(); ++i) {
+            const std::string_view name = display_list_handler_names_[i];
+            uint8_t kind = kXferOther, payload_only = 0;
+            if (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg" || name == "GX2DrawEx" ||
+                name == "GX2DrawIndexedEx" || name == "GX2DrawIndexedEx2") {
+                kind = kXferRun;
+            } else if (gx2gate::classify("gx2", name, sampler_value) == gx2gate::kOwn) {
+                kind = kXferSkip;
+                if (name == "GX2SetDepthStencilControlReg" || name == "GX2SetPolygonControlReg" ||
+                    name == "GX2SetAlphaTestReg" || name == "GX2SetStencilMaskReg")
+                    payload_only = state_regs_on();  // they read the register words only with the word on
+                else if (name == "GX2SetBlendConstantColorReg") payload_only = blend_constant_enabled();
+                else if (name == "GX2SetPolygonOffsetReg") payload_only = poly_offset_enabled();
+                else if (name == "GX2SetPixelTexture" || name == "GX2SetVertexTexture") payload_only = texture_value;
+                else if (name == "GX2SetPixelSampler" && sampler_value) kind = kXferOther;
+                else if (name.ends_with("Reg")) payload_only = 1;
+            }
+            display_list_xfer_kind_[i] = kind;
+            display_list_xfer_payload_only_[i] = payload_only;
+        }
+    }
+    if (list.xfer_ok != 0) return list.xfer_ok == 1;
+    bool ok = !list.commands.empty();
+    size_t run = 0;
+    for (const auto& c : list.commands) {
+        if (!ok) break;
+        if (c.command == 0 || c.command > display_list_xfer_kind_.size()) {
+            ok = false;
+            break;
+        }
+        const uint8_t kind = display_list_xfer_kind_[c.command - 1];
+        run += kind == kXferRun;
+        ok = kind != kXferOther && !(display_list_xfer_payload_only_[c.command - 1] && c.data.empty());
+    }
+    ok = ok && run <= 512;  // build images: (run + 2) x ~5 KB
+    const_cast<RecordedDisplayList&>(list).xfer_ok = ok ? 1 : 2;
+    if (!ok) ++xfer_stats_.fail_static;
+    return ok;
+}
+
+void Gx2Runtime::xfer_report() {
+    auto& st = xfer_stats_;
+    const double f = static_cast<double>(std::max<uint64_t>(1, state_.swap_count - st.last_swap));
+    std::fprintf(stderr,
+        "xfer: swap=%llu mode=%s lists/f=%.1f fast/f=%.1f fast%%=%.1f built/f=%.2f verified/f=%.1f "
+        "fail(static=%llu dep=%llu cap=%llu) moved/f=%.2f skipped_cmds/f=%.0f ran_cmds/f=%.0f runs/f=%.0f memo_kb=%lld bad=%llu\n",
+        static_cast<unsigned long long>(state_.swap_count), xfer_mode_ == kXferFast ? "fast" : "verify",
+        st.lists / f, st.fast / f, st.lists ? 100.0 * st.fast / st.lists : 0.0, st.built / f, st.verified / f,
+        static_cast<unsigned long long>(st.fail_static), static_cast<unsigned long long>(st.fail_dep),
+        static_cast<unsigned long long>(st.fail_cap), st.moved / f, st.skipped / f, st.ran / f, st.runs / f,
+        static_cast<long long>(xfer_bytes_->load(std::memory_order_relaxed) >> 10),
+        static_cast<unsigned long long>(st.bad));
+    const auto keep = st;
+    st = XferStats{};
+    st.fail_static = keep.fail_static, st.fail_dep = keep.fail_dep, st.fail_cap = keep.fail_cap;
+    st.bad = keep.bad, st.logged = keep.logged;
+    st.last_swap = state_.swap_count;
+}
+
 void Gx2Runtime::apply_prepared_command(
     PreparedCommand kind, const RecordedDisplayListCommand& recorded,
     uint32_t data_address, uint32_t pc) {
@@ -3716,6 +3814,101 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             replay_scratch_.push_back(std::make_unique<CPUContext>());
     }
 
+    // One recorded command through its handler (the walk, and nxdlxfer's second pass and fast path).
+    const auto invoke = [&](const RecordedDisplayListCommand& recorded, uint32_t data_address,
+                            uint32_t stack_words) {
+        const uint32_t command = recorded.command;
+        try {
+            const auto kind = display_list_prepared_commands_[command - 1];
+            if (prepared_replay_ && !prepared_replay_diagnostics_ &&
+                kind != PreparedCommand::generic) {
+                apply_prepared_command(kind, recorded, data_address, pc);
+                if (prepared_replay_trace_) ++prepared_replay_commands_;
+            } else if (lean_replay) {
+                // gx2lean replay: the handler sees the same registers as in
+                // the fresh context below (pc, r1, r3-r10, f1-f8 lane 0, all
+                // other gpr / lr / ctr / cr / xer zero, f1-f8 lane 1 zero);
+                // nothing else of the scratch is reset because no GX2
+                // handler reads it.
+                CPUContext& replay = *replay_scratch_[scratch_depth];
+                replay.gpr.fill(0);
+                replay.pc = pc;
+                replay.lr = 0;
+                replay.ctr = 0;
+                replay.xer = 0;
+                replay.cr.fill(0);
+                for (uint32_t index = 0; index < 8; ++index) {
+                    replay.gpr[3 + index] = recorded.gpr[index];
+                    replay.fpr[1 + index] = {recorded.fpr[index], 0};
+                }
+                if (stack_words != 0)
+                    replay.gpr[1] = kDisplayListReplayScratch - stack_arg_offset_;
+                if (!recorded.data.empty()) {
+                    switch (display_list_payload_arg_[command - 1]) {
+                    case PayloadArg::indices_r6: replay.gpr[6] = data_address; break;
+                    case PayloadArg::uniforms_r5: replay.gpr[5] = data_address; break;
+                    case PayloadArg::depth_pair_r3_r4:
+                        replay.gpr[3] = data_address;
+                        replay.gpr[4] = data_address + kDepthReplayStride;
+                        break;
+                    case PayloadArg::surface_pair_r3_r6:
+                        replay.gpr[3] = data_address;
+                        replay.gpr[6] = data_address + kCopySurfaceReplayStride;
+                        break;
+                    case PayloadArg::r3: replay.gpr[3] = data_address; break;
+                    case PayloadArg::r4: replay.gpr[4] = data_address; break;
+                    }
+                }
+                const auto action = display_list_handlers_[command - 1](replay, memory_);
+                if (action != HleAction::return_to_lr) {
+                    throw std::runtime_error(
+                        "GX2 display list command requested control transfer");
+                }
+                if (prepared_replay_trace_) ++generic_replay_commands_;
+            } else {
+                CPUContext replay;
+                replay.pc = pc;
+                for (uint32_t index = 0; index < 8; ++index) {
+                    replay.gpr[3 + index] = recorded.gpr[index];
+                    replay.fpr[1 + index][0] = recorded.fpr[index];
+                }
+                if (stack_words != 0)
+                    replay.gpr[1] = kDisplayListReplayScratch - stack_arg_offset_;
+                if (!recorded.data.empty()) {
+                    const auto& name = display_list_handler_names_[command - 1];
+                    if (name == "GX2ConvertDepthBufferToTextureSurface") {
+                        replay.gpr[3] = data_address;
+                        replay.gpr[4] = data_address + kDepthReplayStride;
+                    } else if (name == "GX2CopySurface") {
+                        replay.gpr[3] = data_address;
+                        replay.gpr[6] = data_address + kCopySurfaceReplayStride;
+                    } else if (indexed_draw_command(name)) {
+                        replay.gpr[6] = data_address;
+                    } else if (stream_out_payload_command(name)) {
+                        replay.gpr[4] = data_address;
+                    }
+                    else if (name == "GX2SetVertexUniformReg" ||
+                             name == "GX2SetPixelUniformReg") {
+                        replay.gpr[5] = data_address;
+                    } else {
+                        replay.gpr[3] = data_address;
+                    }
+                }
+                const auto action = display_list_handlers_[command - 1](replay, memory_);
+                if (action != HleAction::return_to_lr) {
+                    throw std::runtime_error(
+                        "GX2 display list command requested control transfer");
+                }
+                if (prepared_replay_trace_) ++generic_replay_commands_;
+            }
+        } catch (const GuestFault& fault) {
+            throw GuestFault(
+                "GX2 display list " +
+                    display_list_handler_names_[command - 1] + ": " +
+                    fault.what(),
+                fault.address, fault.width, pc, fault.access);
+        }
+    };
     if (slow.on) slow.line.cmds = static_cast<uint32_t>(display_list.commands.size());
     uint32_t slow_index = 0;
     // fableF2: the walk uses a pointer pair and locals taken here, never the entry (a segmented replay's window
@@ -3750,8 +3943,165 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             memo_compare = false;
         }
     };
-    for (const RecordedDisplayListCommand* recorded_it = commands_begin; recorded_it != commands_end;
-         ++recorded_it) {
+    // nxdlxfer NWIIU_NX_DL_XFER (runtime/gx2_list_xfer.h). Only on a DL_MEMO hit of a whole-list call (the block
+    // holds this recording's payload bytes, so the handlers that still run read exactly what the walk would) or
+    // for a recording without payload.
+    std::shared_ptr<const listxfer::Memo> xfer_hold;
+    const listxfer::Memo* xfer_use = nullptr;    // fast path: skip the walk
+    const listxfer::Memo* xfer_track = nullptr;  // walk with a hook per run point (build or verify)
+    std::unique_ptr<listxfer::Memo> xfer_new;    // build: pass 2 is done, pass 1 is this walk
+    std::vector<uint8_t> xfer_e1, xfer_e2, xfer_img;  // build images (points packed in xfer_img)
+    std::vector<uint8_t> xfer_r2;
+    uint32_t xfer_point = 0;
+    bool xfer_failed = false;
+    const uint64_t xfer_memo_bad0 = dl_memo_stats_.bad;
+    if (xfer_mode_ != kXferOff) {
+        ++xfer_stats_.lists;
+        if (((memo_hit && memo_skip) || list->payload_size == 0) && size >= list_size && size != 0 && !profile &&
+            !slow.on &&
+            !prepared_replay_diagnostics_ && xfer_list_ok(*list)) {
+            // a payload's replay address is an argument (GX2SetPixelTexture binds the copy in the block): a memo
+            // holds the block it was built with; a moved block builds a new one
+            if (list->xfer_memo &&
+                (list->xfer_memo->ncmds != list->commands.size() || list->xfer_memo->block != list_replay_address)) {
+                list->xfer_memo.reset();
+                ++xfer_stats_.moved;
+            }
+            if (list->xfer_memo) {
+                xfer_hold = list->xfer_memo;
+                if (xfer_mode_ == kXferFast && !memo_compare) xfer_use = xfer_hold.get();
+                else if (xfer_mode_ == kXferVerify) xfer_track = xfer_hold.get();
+            } else if (!list->xfer_memo && xfer_bytes_->load(std::memory_order_relaxed) >= xfer_cap_bytes_) {
+                ++xfer_stats_.fail_cap;
+            } else if (!list->xfer_memo) {
+                // Steps, payload offsets and the stack scratch the walk leaves.
+                auto m = std::make_unique<listxfer::Memo>();
+                m->ncmds = list->commands.size();
+                m->block = list_replay_address;
+                std::vector<uint32_t> offsets(m->ncmds, ~0u);
+                uint32_t offset = 0;
+                for (size_t i = 0; i < m->ncmds; ++i) {
+                    const auto& c = commands_begin[i];
+                    if (!c.data.empty()) {
+                        offset = (offset + 15) & ~uint32_t{15};
+                        offsets[i] = offset;
+                        offset += static_cast<uint32_t>(c.data.size());
+                        ++m->data_cmds;
+                        m->data_bytes += c.data.size();
+                    }
+                    if (display_list_xfer_kind_[c.command - 1] == kXferRun)
+                        m->steps.push_back({static_cast<uint32_t>(i), offsets[i], 0});
+                    const uint32_t words = display_list_stack_words_[c.command - 1];
+                    if (m->stack.size() < words) m->stack.resize(words);
+                    for (uint32_t w = 0; w < words; ++w) m->stack[w] = c.stack[w];
+                }
+                // Pass 2: the setters alone, from a state whose predicted bytes are all flipped.
+                const uint32_t n = listxfer::layout().bytes;
+                const Gx2State saved = state_;
+                Gx2State perturbed = state_;
+                listxfer::perturb(perturbed);
+                listxfer::capture(perturbed, xfer_e2);
+                xfer_r2.resize(size_t{n} * (m->steps.size() + 1));
+                state_ = perturbed;
+                bool ok = true;
+                try {
+                    size_t k = 0;
+                    for (size_t i = 0; i < m->ncmds; ++i) {
+                        const auto& c = commands_begin[i];
+                        if (k < m->steps.size() && m->steps[k].index == i) {
+                            listxfer::capture(listxfer::layout().spans, listxfer::bytes_of(state_),
+                                              xfer_r2.data() + size_t{n} * k++);
+                            continue;
+                        }
+                        const uint32_t words = display_list_stack_words_[c.command - 1];
+                        for (uint32_t w = 0; w < words; ++w)
+                            memory_.write32(kDisplayListReplayScratch + w * 4, c.stack[w], pc);
+                        invoke(c, offsets[i] == ~0u ? 0u : list_replay_address + offsets[i], words);
+                    }
+                    listxfer::capture(listxfer::layout().spans, listxfer::bytes_of(state_),
+                                      xfer_r2.data() + size_t{n} * k);
+                } catch (...) {
+                    ok = false;
+                }
+                Gx2State after = state_;
+                state_ = saved;
+                if (ok) {
+                    // the setters may write predicted bytes only (not last_draw, the counters, the uniform
+                    // registers or the texture binding tables)
+                    listxfer::copy_predicted(after, perturbed);
+                    ok = after == perturbed;
+                }
+                if (ok) {
+                    listxfer::capture(state_, xfer_e1);
+                    xfer_img.resize(size_t{n} * (m->steps.size() + 1));
+                    xfer_new = std::move(m);
+                    xfer_track = xfer_new.get();
+                } else {
+                    ++xfer_stats_.fail_dep;
+                    list->xfer_ok = 2;
+                }
+            }
+        }
+    }
+    // A point of xfer_track: build = take the state, verify = compare with the prediction.
+    std::vector<uint8_t>& xfer_pred = xfer_pred_;
+    if (xfer_track != nullptr && xfer_new == nullptr) {
+        xfer_pred.resize(sizeof(Gx2State));
+        for (const auto& sp : listxfer::layout().spans)
+            std::memcpy(xfer_pred.data() + sp.off, listxfer::bytes_of(state_) + sp.off, sp.len);
+    }
+    const auto xfer_at_point = [&](uint32_t k) {
+        if (xfer_failed) return;
+        if (xfer_new != nullptr) {
+            listxfer::capture(listxfer::layout().spans, listxfer::bytes_of(state_),
+                              xfer_img.data() + size_t{listxfer::layout().bytes} * k);
+            return;
+        }
+        const auto& m = *xfer_track;
+        const uint32_t begin = k == 0 ? 0 : m.steps[k - 1].runs_end;
+        const uint32_t end = k < m.steps.size() ? m.steps[k].runs_end : m.exit_runs_end;
+        listxfer::apply(m, begin, end, xfer_pred.data());
+        const uint32_t at = listxfer::first_difference(xfer_pred.data(), listxfer::bytes_of(state_));
+        if (at == ~0u) return;
+        xfer_failed = true;
+        ++xfer_stats_.bad;
+        if (xfer_stats_.logged < 24) {
+            ++xfer_stats_.logged;
+            std::fprintf(stderr, "xfer-mismatch list=%08X point=%u/%zu cmd=%u off=%u swap=%llu\n", address, k,
+                         m.steps.size(), k < m.steps.size() ? m.steps[k].index : ~0u, at,
+                         static_cast<unsigned long long>(state_.swap_count));
+        }
+    };
+    if (xfer_use != nullptr) {
+        // The fast path: the commands that still run, each after its patches; the setters are not called.
+        const auto& m = *xfer_use;
+        if (seg) gx2gate::seg_drop_big();
+        uint8_t* const state_bytes = listxfer::bytes_of(state_);
+        uint32_t applied = 0;
+        for (const auto& step : m.steps) {
+            listxfer::apply(m, applied, step.runs_end, state_bytes);
+            applied = step.runs_end;
+            const RecordedDisplayListCommand& recorded = commands_begin[step.index];
+            if (rbr_) rbr_->site = {rbr_id, step.index, memo_skip};
+            const uint32_t stack_words = display_list_stack_words_[recorded.command - 1];
+            for (uint32_t w = 0; w < stack_words; ++w)
+                memory_.write32(kDisplayListReplayScratch + w * 4, recorded.stack[w], pc);
+            invoke(recorded, step.data_offset == ~0u ? 0u : list_replay_address + step.data_offset, stack_words);
+        }
+        listxfer::apply(m, applied, m.exit_runs_end, state_bytes);
+        for (uint32_t w = 0; w < m.stack.size(); ++w)
+            memory_.write32(kDisplayListReplayScratch + w * 4, m.stack[w], pc);
+        ++xfer_stats_.fast;
+        xfer_stats_.skipped += m.ncmds - m.steps.size();
+        xfer_stats_.ran += m.steps.size();
+        xfer_stats_.runs += m.runs.size();
+        if (memo_on) {
+            dl_memo_stats_.data_commands += m.data_cmds;
+            memo_bytes += m.data_bytes;
+        }
+    }
+    for (const RecordedDisplayListCommand* recorded_it = xfer_use != nullptr ? commands_end : commands_begin;
+         recorded_it != commands_end; ++recorded_it) {
         const RecordedDisplayListCommand& recorded = *recorded_it;
         if (seg) {
             const size_t index = static_cast<size_t>(recorded_it - commands_begin);
@@ -3879,96 +4229,10 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                 replay_data_offset += static_cast<uint32_t>(recorded.data.size());
         }
         if (slow.on) slow.write_ns += SlowDiag::since(slow_w0);
-        try {
-            const auto kind = display_list_prepared_commands_[command - 1];
-            if (prepared_replay_ && !prepared_replay_diagnostics_ &&
-                kind != PreparedCommand::generic) {
-                apply_prepared_command(kind, recorded, data_address, pc);
-                if (prepared_replay_trace_) ++prepared_replay_commands_;
-            } else if (lean_replay) {
-                // gx2lean replay: the handler sees the same registers as in
-                // the fresh context below (pc, r1, r3-r10, f1-f8 lane 0, all
-                // other gpr / lr / ctr / cr / xer zero, f1-f8 lane 1 zero);
-                // nothing else of the scratch is reset because no GX2
-                // handler reads it.
-                CPUContext& replay = *replay_scratch_[scratch_depth];
-                replay.gpr.fill(0);
-                replay.pc = pc;
-                replay.lr = 0;
-                replay.ctr = 0;
-                replay.xer = 0;
-                replay.cr.fill(0);
-                for (uint32_t index = 0; index < 8; ++index) {
-                    replay.gpr[3 + index] = recorded.gpr[index];
-                    replay.fpr[1 + index] = {recorded.fpr[index], 0};
-                }
-                if (stack_words != 0)
-                    replay.gpr[1] = kDisplayListReplayScratch - stack_arg_offset_;
-                if (!recorded.data.empty()) {
-                    switch (display_list_payload_arg_[command - 1]) {
-                    case PayloadArg::indices_r6: replay.gpr[6] = data_address; break;
-                    case PayloadArg::uniforms_r5: replay.gpr[5] = data_address; break;
-                    case PayloadArg::depth_pair_r3_r4:
-                        replay.gpr[3] = data_address;
-                        replay.gpr[4] = data_address + kDepthReplayStride;
-                        break;
-                    case PayloadArg::surface_pair_r3_r6:
-                        replay.gpr[3] = data_address;
-                        replay.gpr[6] = data_address + kCopySurfaceReplayStride;
-                        break;
-                    case PayloadArg::r3: replay.gpr[3] = data_address; break;
-                    case PayloadArg::r4: replay.gpr[4] = data_address; break;
-                    }
-                }
-                const auto action = display_list_handlers_[command - 1](replay, memory_);
-                if (action != HleAction::return_to_lr) {
-                    throw std::runtime_error(
-                        "GX2 display list command requested control transfer");
-                }
-                if (prepared_replay_trace_) ++generic_replay_commands_;
-            } else {
-                CPUContext replay;
-                replay.pc = pc;
-                for (uint32_t index = 0; index < 8; ++index) {
-                    replay.gpr[3 + index] = recorded.gpr[index];
-                    replay.fpr[1 + index][0] = recorded.fpr[index];
-                }
-                if (stack_words != 0)
-                    replay.gpr[1] = kDisplayListReplayScratch - stack_arg_offset_;
-                if (!recorded.data.empty()) {
-                    const auto& name = display_list_handler_names_[command - 1];
-                    if (name == "GX2ConvertDepthBufferToTextureSurface") {
-                        replay.gpr[3] = data_address;
-                        replay.gpr[4] = data_address + kDepthReplayStride;
-                    } else if (name == "GX2CopySurface") {
-                        replay.gpr[3] = data_address;
-                        replay.gpr[6] = data_address + kCopySurfaceReplayStride;
-                    } else if (indexed_draw_command(name)) {
-                        replay.gpr[6] = data_address;
-                    } else if (stream_out_payload_command(name)) {
-                        replay.gpr[4] = data_address;
-                    }
-                    else if (name == "GX2SetVertexUniformReg" ||
-                             name == "GX2SetPixelUniformReg") {
-                        replay.gpr[5] = data_address;
-                    } else {
-                        replay.gpr[3] = data_address;
-                    }
-                }
-                const auto action = display_list_handlers_[command - 1](replay, memory_);
-                if (action != HleAction::return_to_lr) {
-                    throw std::runtime_error(
-                        "GX2 display list command requested control transfer");
-                }
-                if (prepared_replay_trace_) ++generic_replay_commands_;
-            }
-        } catch (const GuestFault& fault) {
-            throw GuestFault(
-                "GX2 display list " +
-                    display_list_handler_names_[command - 1] + ": " +
-                    fault.what(),
-                fault.address, fault.width, pc, fault.access);
-        }
+        if (xfer_track != nullptr && xfer_point < xfer_track->steps.size() &&
+            xfer_track->steps[xfer_point].index == static_cast<uint32_t>(recorded_it - commands_begin))
+            xfer_at_point(xfer_point++);
+        invoke(recorded, data_address, stack_words);
         if (profile) {
             const uint64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - command_start).count();
@@ -3990,6 +4254,39 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     if (seg) {
         seg_revalidate();
         gx2gate::seg_drop_big();
+    }
+    if (xfer_track != nullptr) {
+        const bool whole = !seg_detached && memo_complete && xfer_point == xfer_track->steps.size() &&
+                           dl_memo_stats_.bad == xfer_memo_bad0;
+        if (whole) xfer_at_point(xfer_point);  // the exit
+        if (xfer_new != nullptr) {
+            const uint32_t n = listxfer::layout().bytes;
+            std::vector<const uint8_t*> r1, r2;
+            for (size_t k = 0; k <= xfer_new->steps.size(); ++k) {
+                r1.push_back(xfer_img.data() + size_t{n} * k);
+                r2.push_back(xfer_r2.data() + size_t{n} * k);
+            }
+            if (!whole) {
+                // a window replaced the recording, the payload check repaired a byte: try at the next call
+            } else if (listxfer::build_runs(xfer_e1.data(), xfer_e2.data(), r1, r2, *xfer_new)) {
+                xfer_new->blob.shrink_to_fit();
+                xfer_new->mask.shrink_to_fit();
+                xfer_new->runs.shrink_to_fit();
+                xfer_new->charge(xfer_bytes_);
+                list->xfer_memo = std::shared_ptr<const listxfer::Memo>(std::move(xfer_new));
+                ++xfer_stats_.built;
+            } else {
+                ++xfer_stats_.fail_dep;
+                list->xfer_ok = 2;
+            }
+        } else if (whole || xfer_failed) {
+            ++xfer_stats_.verified;
+            if (xfer_failed && !seg_detached) {
+                // verify found a wrong prediction: this recording walks from now on
+                list->xfer_memo.reset();
+                list->xfer_ok = 2;
+            }
+        }
     }
     if (rbr_ && rbr_->xfer) {
         auto& x = rbr_->x;
@@ -4755,6 +5052,7 @@ runtime.register_handler(
             }
             if ((dl_memo_mode_ != kDlMemoOff || gx2gate::word_level() >= 2) && state_.swap_count % 300 == 0)
                 dl_memo_report();
+            if (xfer_mode_ != kXferOff && state_.swap_count % 300 == 0) xfer_report();
             if (rbr_ && state_.swap_count % 300 == 0) {
                 const std::string lines = rbr_->report(state_.swap_count,
                     static_cast<double>(state_.swap_count - rbr_last_swap_));
@@ -7917,6 +8215,8 @@ void Gx2Runtime::state_io(state::Archive& ar) {
         list.rec_id = 0;
         list.xfer_static = 0;
         list.xfer_seen = false;
+        list.xfer_memo.reset();  // nxdlxfer
+        list.xfer_ok = 0;
     }
     if (rbr_) rbr_->sites.clear();
     query_suppress_ = false;
