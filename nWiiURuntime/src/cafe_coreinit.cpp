@@ -4838,6 +4838,8 @@ runtime.register_handler(
             }
             if (!machine_->return_from_callback()) {
                 machine_->exit_current(static_cast<int32_t>(cpu.gpr[3]));
+            } else if (machine_->take_sync_direct()) {
+                return HleAction::resume;  // nxsyncdirect: the sync step goes on, no round (slice_inline.h)
             } else if (machine_->inline_after_return()) {
                 return HleAction::resume;  // nxslice: same thread, same core, context already restored / next step
             }

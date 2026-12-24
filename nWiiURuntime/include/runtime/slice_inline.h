@@ -38,6 +38,23 @@
 //     import is. A spin delays a park by at most <us>.
 // Counters (sliceprobe armed: NWIIU_SCHED_PHASE=1 + NWIIU_NX_LOCK_CENSUS=1) on the nxgate: line:
 //   " inline=sync:<n/f>,cb:<n/f>,rdv:<n/f>,refused:<n/f>,spin:<ok>/<timeout>/<skip>"
+//
+// nxsyncdirect (2026-12-24): word NWIIU_NX_SYNC_DIRECT=1 (default 0 = today's code, any SYNC_CB_INLINE level).
+//   nxcensus20 rig census (best20, Yoshi level): ~350 synchronous callback steps per frame (MP tasks: MPRunTasksFromTaskQ
+//   runs each task as a module-entry batch that returns through OSExitThread) still cost a slice end + round (~150/f)
+//   or an in-place round (~200/f inlined); level 1/2 refused ~300/f, because an equal-priority peer or the other Cafe
+//   core of the same worker wins the FIFO / rotation at every task boundary.
+//   On the console MPRunTasksFromTaskQ is a plain call loop on the calling thread: a task boundary is not a scheduling
+//   point. With the word, a sync step (task / default-heap hook / module entry starting or returning) goes on in the
+//   same slice with no round at all (no enqueue, no wake-up, no pick), exactly like guest code that called the task
+//   function itself, unless
+//     * a queued callback waits for a context (pending_callbacks_), or
+//     * a ready thread of strictly higher priority (lower number) may run on this Cafe core (pick_for_core's
+//       eligibility: affinity, pinned core, pinned-core slot, not active on another worker).
+//   Then today's path runs unchanged (inline level 1/2 or the slice end). Deviations, all bounded by the slice's old
+//   instruction endpoint (the quantum): equal-priority peers, the other Cafe core of a shared worker, sleepers,
+//   alarms and the starve guard are served at the next round instead of at the task boundary, as for any guest code.
+//   Counters (sliceprobe armed): " sdirect=<n/f>,fallback:<n/f>" on the nxgate: line.
 
 #include <array>
 #include <atomic>
@@ -53,6 +70,10 @@ inline int level_from(const char* word) {
     const int v = std::atoi(word);
     return v < 0 ? 0 : v > 2 ? 2 : v;
 }
+inline int direct_from(const char* word) {
+    if (word == nullptr || word[0] == '\0') return 0;
+    return std::atoi(word) > 0 ? 1 : 0;
+}
 inline uint32_t spin_from(const char* word) {
     if (word == nullptr || word[0] == '\0') return 0;
     const long v = std::atol(word);
@@ -61,6 +82,11 @@ inline uint32_t spin_from(const char* word) {
 // Read on first use. Tests may assign before a run.
 inline int& level() {
     static int v = level_from(std::getenv("NWIIU_NX_SYNC_CB_INLINE"));
+    return v;
+}
+// nxsyncdirect NWIIU_NX_SYNC_DIRECT (read on first use; tests may assign).
+inline int& direct() {
+    static int v = direct_from(std::getenv("NWIIU_NX_SYNC_DIRECT"));
     return v;
 }
 inline uint32_t& spin_us() {
@@ -83,6 +109,7 @@ enum Kind : uint32_t { kSync, kCallback, kRendezvous, kKinds };
 struct Counters {
     std::array<std::atomic<uint64_t>, kKinds> inlined{};
     std::atomic<uint64_t> refused{}, spin_ok{}, spin_timeout{}, spin_skip{};
+    std::atomic<uint64_t> direct{}, direct_fallback{};  // nxsyncdirect
 };
 inline Counters& counters() {
     static Counters c;
@@ -114,6 +141,22 @@ inline std::string take_line(uint64_t frames) {
                   c.inlined[kRendezvous].exchange(0) / f, c.refused.exchange(0) / f, c.spin_ok.exchange(0) / f,
                   c.spin_timeout.exchange(0) / f, c.spin_skip.exchange(0) / f);
     return buf;
+}
+
+// nxsyncdirect: " sdirect=<n/f>,fallback:<n/f>" (printed when the word is on).
+inline std::string take_direct_line(uint64_t frames) {
+    auto& c = counters();
+    const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
+    char buf[80];
+    std::snprintf(buf, sizeof buf, " sdirect=%.1f,fallback:%.1f", c.direct.exchange(0) / f,
+                  c.direct_fallback.exchange(0) / f);
+    return buf;
+}
+
+// Test hook (negative control): the direct path ignores ready higher-priority threads.
+inline std::atomic<bool>& direct_ignore_priority_for_test() {
+    static std::atomic<bool> v{false};
+    return v;
 }
 
 }  // namespace nwii::runtime::sliceinline

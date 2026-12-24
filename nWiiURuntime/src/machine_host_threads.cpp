@@ -1043,7 +1043,53 @@ bool Machine::inline_after_return() {
     return continue_inline(t_last_return_sync_ ? sliceinline::kSync : sliceinline::kCallback);
 }
 
+// nxsyncdirect (slice_inline.h): a sync step is a call inside the thread's own code on the console. Go on unless a
+// queued callback waits for a context or a ready thread of higher priority may take this Cafe core (pick_for_core's
+// eligibility rules). Under the gate, current thread running.
+bool Machine::sync_direct_ok() {
+    auto& counters = sliceinline::counters();
+    if (host_ == nullptr || current_ == nullptr || t_worker_cores_ == nullptr ||
+        current_->state != ThreadState::running)
+        return false;
+    bool ok = pending_callbacks_.empty();
+    if (ok && !sliceinline::direct_ignore_priority_for_test().load(std::memory_order_relaxed)) {
+        const uint32_t core = current_core_;
+        const int32_t priority = current_->priority;
+        const auto& owners = host_->active;
+        for (const auto& candidate : threads_) {
+            if (candidate.state != ThreadState::ready || candidate.priority >= priority ||
+                (candidate.affinity & (1u << core)) == 0 ||
+                (candidate.pinned_core < 3 && candidate.pinned_core != core) ||
+                std::find(owners.begin(), owners.end(), &candidate) != owners.end())
+                continue;
+            const uint32_t pinned_address = pinned_threads_[core];
+            if (pinned_address != 0 && pinned_address != candidate.address) {
+                const auto& pinned = thread(pinned_address);
+                if (pinned.state != ThreadState::waiting && pinned.state != ThreadState::suspended &&
+                    pinned.state != ThreadState::moribund)
+                    continue;
+            }
+            ok = false;
+            break;
+        }
+    }
+    if (!ok) {
+        counters.direct_fallback.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    counters.direct.fetch_add(1, std::memory_order_relaxed);
+    sliceprobe::t_exit_noted = false;  // the slice does not end here: no stale OSExitThread cause for a later end
+    return true;
+}
+
+bool Machine::take_sync_direct() {
+    const bool v = t_sync_direct_;
+    t_sync_direct_ = false;
+    return v;
+}
+
 HleAction Machine::resume_or_reschedule() {
+    if (sliceinline::direct() != 0 && sync_direct_ok()) return HleAction::resume;  // nxsyncdirect
     if (sliceinline::level() == 0 || host_ == nullptr || current_ == nullptr ||
         current_->state != ThreadState::running)
         return HleAction::reschedule;
@@ -1567,6 +1613,7 @@ void Machine::host_worker(uint32_t worker) {
                     line += cbungated::take_line(frames, schedphase::enabled());  // nxcbgate
                     if (sliceinline::level() != 0 || sliceinline::spin_us() != 0)
                         line += sliceinline::take_line(frames);  // nxslice
+                    if (sliceinline::direct() != 0) line += sliceinline::take_direct_line(frames);  // nxsyncdirect
                     line += sliceprobe::take_line(
                         frames,
                         [](void* ctx, uint32_t pc) -> const char* {
@@ -1695,6 +1742,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
         if (sliceinline::level() != 0 || sliceinline::spin_us() != 0)
             std::fprintf(stderr, "nxslice: sync_cb_inline=%d rendezvous_spin_us=%u\n", sliceinline::level(),
                          sliceinline::spin_us());
+        if (sliceinline::direct() != 0) std::fprintf(stderr, "nxsyncdirect: sync_direct=1\n");
         cafe_runtime_.gx2().set_event_dispatch(
             [host = host_.get()](const std::function<void()>& work) {
                 host->run_on_main(work);

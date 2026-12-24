@@ -186,6 +186,9 @@ public:
     //   rendezvous_spin      after block_current on a rendezvous: true = released meanwhile and goes on (resume).
     bool inline_after_return();
     HleAction resume_or_reschedule();
+    // nxsyncdirect NWIIU_NX_SYNC_DIRECT (slice_inline.h): true once after return_from_callback() kept a sync step
+    // running on this thread (no enqueue): the handler returns HleAction::resume. Clears the flag.
+    bool take_sync_direct();
     bool inline_after_rendezvous_release();
     bool rendezvous_spin(uint32_t missing_cores);
 
@@ -293,6 +296,9 @@ private:
     static thread_local size_t* t_worker_next_core_;                    // and its rotation (host_worker locals)
     static thread_local uint32_t t_worker_index_;
     static thread_local bool t_last_return_sync_;                       // return_from_callback took the sync path
+    static thread_local bool t_sync_direct_;                            // nxsyncdirect: ... and kept it running
+    // nxsyncdirect: the current thread (running, on a host worker) may go on past a sync step with no round.
+    bool sync_direct_ok();
     void notify_host_threads();
     // cooperative scheduler on a dedicated guest host thread while
     // the main thread renders (only when the renderer enabled async mode).

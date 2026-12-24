@@ -44,6 +44,7 @@ thread_local const std::vector<uint32_t>* Machine::t_worker_cores_ = nullptr;  /
 thread_local size_t* Machine::t_worker_next_core_ = nullptr;
 thread_local uint32_t Machine::t_worker_index_ = 0;
 thread_local bool Machine::t_last_return_sync_ = false;
+thread_local bool Machine::t_sync_direct_ = false;
 
 namespace {
 
@@ -1086,6 +1087,7 @@ bool Machine::return_from_callback() {
                           current_->address == callback_thread_address_;
     // nxmalloc: with NWIIU_NX_MALLOC=1 a thread's (empty) batch vector stays in the map, so test for a batch.
     t_last_return_sync_ = false;
+    t_sync_direct_ = false;
     if (synchronous != synchronous_callbacks_.end() && !synchronous->second.empty() &&
         (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
         t_last_return_sync_ = true;  // nxslice
@@ -1109,6 +1111,11 @@ bool Machine::return_from_callback() {
             if (complete) {
                 complete(current_->cpu, result);
             }
+        }
+        // nxsyncdirect: the next step / the caller goes on in this slice; no requeue, no wake-up, no round.
+        if (sliceinline::direct() != 0 && sync_direct_ok()) {
+            t_sync_direct_ = true;
+            return true;
         }
         enqueue(*current_);
         return true;

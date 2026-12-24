@@ -14,6 +14,13 @@
 //                              spin off / 50 us / level 2; spin catches releases (spin ok > 0).
 //   slice_inline_test stress   three workers: core 0 / 1 meet at 2000 rendezvous (spin) while core 2 runs sync
 //                              batches, level 2 + spin, 3 rounds (TSan build: no report).
+//   slice_inline_test direct   nxsyncdirect NWIIU_NX_SYNC_DIRECT=1 (alone with and without level 2; a higher-priority
+//                              thread H on core 1 woken by every task; equal-priority peers; cores 0 + 2 rotating):
+//                                alone / higher: each worker's event sequence identical to the word off, sync steps
+//                                  go on with no round (sdirect count), H still preempts at the task end (fallback)
+//                                peers / rotate: every thread's own event sequence identical (the interleaving at
+//                                  task boundaries may change: that is the point), every thread still runs
+//                              negative control: higher with the priority check skipped (test hook) must differ.
 //   slice_inline_test stress_racy  negative control: the spin polls the thread state without the gate (test
 //                              hook). Under a TSan build the race must be reported (ctest WILL_FAIL).
 #undef NDEBUG
@@ -45,7 +52,9 @@ constexpr uint32_t kProg = 0x02000000;   // sync loop
 constexpr uint32_t kTask = 0x02000100;   // task body
 constexpr uint32_t kRdv = 0x02000200;    // rendezvous loop
 constexpr uint32_t kApi = 0x02100000;    // imports (unmapped stubs)
-constexpr uint32_t kExit = kApi, kLog = kApi + 4, kSync = kApi + 8, kWait = kApi + 12;
+constexpr uint32_t kHigh = 0x02000300;   // nxsyncdirect: H = log, park, repeat
+constexpr uint32_t kExit = kApi, kLog = kApi + 4, kSync = kApi + 8, kWait = kApi + 12, kPark = kApi + 16;
+constexpr uint32_t kParkObject = 0x10003000;
 constexpr uint32_t kStacks = 0x10010000, kRdvMem = 0x10002000;
 
 void map_words(ExecutionImage& image, uint32_t address, std::vector<uint32_t> words) {
@@ -81,6 +90,7 @@ struct Result {
     std::array<std::vector<uint32_t>, 2> seq;  // per host worker: (core << 28) | value, in order
     uint64_t sync_inlined{}, cb_inlined{}, rdv_inlined{}, refused{}, spin_ok{}, spin_timeout{}, spin_skip{};
     uint64_t steps{};
+    uint64_t direct{}, fallback{};  // nxsyncdirect
 };
 
 struct World {
@@ -88,6 +98,7 @@ struct World {
     std::unique_ptr<Machine> machine;
     Result r;
     uint32_t tasks_per_sync = 3;
+    bool high = false;  // nxsyncdirect: H (priority 10, core 1) parks; every core-1 task wakes it
 
     // one thread program per core; `extra` = (core, priority) of further sync threads on core 1
     void build(bool sync_c0, bool sync_c2, bool rdv, int peer_priority, uint32_t rdv_passes, uint32_t spin) {
@@ -136,12 +147,22 @@ struct World {
             w.push_back(kSelfLoop);          // 12
             map_words(image, kRdv, w);
         }
+        {
+            std::vector<uint32_t> w;
+            const auto at = [&] { return kHigh + static_cast<uint32_t>(w.size()) * 4; };
+            w.push_back(mr(3, 29));
+            w.push_back(bl(at(), kLog));
+            w.push_back(bl(at(), kPark));
+            w.push_back(b(at(), kHigh));
+            map_words(image, kHigh, w);
+        }
         image.memory.map(kStacks, 0x60000, {true, true, false});
         image.memory.map(kRdvMem, 0x4000 * 2, {true, true, false});
         image.imports.emplace(kExit, nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
         image.imports.emplace(kWait, nwii::runtime::ImportTarget{"coreinit", "OSWaitRendezvous"});
         image.imports.emplace(kLog, nwii::runtime::ImportTarget{"test", "Log"});
         image.imports.emplace(kSync, nwii::runtime::ImportTarget{"test", "Sync"});
+        image.imports.emplace(kPark, nwii::runtime::ImportTarget{"test", "Park"});
         si::spin_us() = spin;
         machine = std::make_unique<Machine>(image);
         auto& m = *machine;
@@ -149,7 +170,14 @@ struct World {
         m.executor().register_hle(kLog, [this](CPUContext& cpu, GuestMemory&) {
             const uint32_t core = machine->current_core_id();
             r.seq[core == 1 ? 1 : 0].push_back(core << 28 | (cpu.gpr[3] & 0x0FFFFFFF));
+            // nxsyncdirect: a core-1 task (event >= 0x100) makes H ready; H outranks the task's thread.
+            if (high && core == 1 && (cpu.gpr[3] & 0x0FFFFFFF) >= 0x100) machine->wake_waiters(kParkObject);
             return HleAction::return_to_lr;
+        });
+        m.executor().register_hle(kPark, [this](CPUContext& cpu, GuestMemory&) {
+            cpu.pc = cpu.lr;
+            machine->block_current(kParkObject);
+            return HleAction::reschedule;
         });
         m.executor().register_hle(kSync, [this](CPUContext& cpu, GuestMemory&) {
             cpu.pc = cpu.lr;
@@ -201,6 +229,14 @@ struct World {
                 const uint32_t t = m.add_thread(ctx, peer_priority);
                 m.set_thread_affinity(t, 2u);
             }
+            if (high) {
+                CPUContext ctx;
+                ctx.pc = kHigh;
+                ctx.gpr[1] = kStacks + 0x58000 - 0x100;
+                ctx.gpr[29] = 5;
+                const uint32_t t = m.add_thread(ctx, 10);
+                m.set_thread_affinity(t, 2u);
+            }
         }
     }
     struct Job {
@@ -216,7 +252,8 @@ struct World {
         auto& c = si::counters();
         const uint64_t s0 = c.inlined[si::kSync].load(), cb0 = c.inlined[si::kCallback].load(),
                        rd0 = c.inlined[si::kRendezvous].load(), rf0 = c.refused.load(), ok0 = c.spin_ok.load(),
-                       to0 = c.spin_timeout.load(), sk0 = c.spin_skip.load();
+                       to0 = c.spin_timeout.load(), sk0 = c.spin_skip.load(), di0 = c.direct.load(),
+                       fb0 = c.direct_fallback.load();
         const auto stop = machine->run(budget, quantum);
         test::require(stop.category == StopCategory::instruction_budget, "run ends on the budget (" + stop.reason + ")");
         r.sync_inlined = c.inlined[si::kSync].load() - s0;
@@ -226,6 +263,8 @@ struct World {
         r.spin_ok = c.spin_ok.load() - ok0;
         r.spin_timeout = c.spin_timeout.load() - to0;
         r.spin_skip = c.spin_skip.load() - sk0;
+        r.direct = c.direct.load() - di0;
+        r.fallback = c.direct_fallback.load() - fb0;
     }
 };
 
@@ -259,6 +298,7 @@ Result run_sync(int level, bool c0, bool c2, int peer, bool ignore_pick = false)
     Result r;
     for (uint64_t budget = 400'000; budget <= (400'000ull << 10); budget *= 2) {
         si::level() = level;
+        si::direct() = 0;  // nxsyncdirect would take these steps first (word in the env)
         si::ignore_pick_for_test() = ignore_pick;
         World w;
         w.build(c0, c2, false, peer, 0, 0);
@@ -344,6 +384,123 @@ void test_order() {
     std::printf("order negative control: %s\n", why.c_str());
 }
 
+// ---- nxsyncdirect ----
+Result run_direct(int level, int direct, bool c0, bool c2, int peer, bool high, bool ignore_priority = false) {
+    Result r;
+    for (uint64_t budget = 400'000; budget <= (400'000ull << 10); budget *= 2) {
+        si::level() = level;
+        si::direct() = direct;
+        si::direct_ignore_priority_for_test() = ignore_priority;
+        World w;
+        w.high = high;
+        w.build(c0, c2, false, peer, 0, 0);
+        w.run(budget, 1000);
+        si::level() = 0;
+        si::direct() = 0;
+        si::direct_ignore_priority_for_test() = false;
+        r = std::move(w.r);
+        if ((!(c0 || c2) || r.seq[0].size() >= kMinEvents) && r.seq[1].size() >= kMinEvents) break;
+    }
+    return r;
+}
+
+// Events of one guest thread (tag: prog event = tag, task event = tag << 8 | i), in that thread's order.
+std::vector<uint32_t> thread_events(const Result& r, uint32_t tag) {
+    std::vector<uint32_t> out;
+    for (const auto& seq : r.seq)
+        for (const uint32_t e : seq) {
+            const uint32_t v = e & 0x0FFFFFFF;
+            if ((v < 0x100 ? v : v >> 8) == tag) out.push_back(v);
+        }
+    return out;
+}
+
+bool same_thread_prefix(const Result& a, const Result& b, uint32_t tag, size_t min_len, std::string* why) {
+    const auto x = thread_events(a, tag), y = thread_events(b, tag);
+    const size_t n = std::min(x.size(), y.size());
+    if (n < min_len) {
+        *why = "thread " + std::to_string(tag) + " too short: " + std::to_string(n);
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (x[i] != y[i]) {
+            *why = "thread " + std::to_string(tag) + " differs at " + std::to_string(i);
+            return false;
+        }
+    return true;
+}
+
+size_t task_events(const Result& r, int worker) {
+    size_t n = 0;
+    for (const uint32_t e : r.seq[worker]) n += (e & 0x0FFFFFFF) >= 0x100;
+    return n;
+}
+
+void test_direct() {
+    test::require(si::direct_from(nullptr) == 0 && si::direct_from("") == 0 && si::direct_from("0") == 0 &&
+                      si::direct_from("1") == 1 && si::direct_from("7") == 1 && si::direct_from("-1") == 0,
+                  "direct word");
+    si::counters().direct = 30;
+    si::counters().direct_fallback = 6;
+    test::require(si::take_direct_line(3) == " sdirect=10.0,fallback:2.0", "sdirect= field");
+    test::require(si::take_direct_line(3) == " sdirect=0.0,fallback:0.0", "sdirect= reset");
+
+    // alone (+ level 2, the rig's setting): same sequence per worker, sync steps with no round.
+    const Result off = run_direct(0, 0, true, false, -1, false);
+    test::require(off.direct == 0 && off.fallback == 0, "word off: no direct step");
+    for (const int level : {0, 2}) {
+        const Result on = run_direct(level, 1, true, false, -1, false);
+        std::string why;
+        test::require(same_prefix(off, on, kMinEvents, &why), "direct alone level " + std::to_string(level) + ": " + why);
+        const size_t steps1 = task_events(on, 1);
+        test::require(steps1 > 0 && on.direct >= steps1,
+                      "direct alone: every task step goes on in place (" + std::to_string(on.direct) + " direct for " +
+                          std::to_string(steps1) + " core-1 tasks)");
+        test::require(on.sync_inlined == 0, "direct alone: no in-place round left");
+        std::printf("direct alone level %d: %zu/%zu events identical, direct %llu, fallback %llu, inlined %llu\n",
+                    level, std::min(off.seq[0].size(), on.seq[0].size()), std::min(off.seq[1].size(), on.seq[1].size()),
+                    static_cast<unsigned long long>(on.direct), static_cast<unsigned long long>(on.fallback),
+                    static_cast<unsigned long long>(on.sync_inlined));
+    }
+
+    // higher: H (priority 10) is made ready by every core-1 task and must run at that task's end, as today.
+    const Result hoff = run_direct(0, 0, true, false, -1, true);
+    const size_t h_events = thread_events(hoff, 5).size();
+    test::require(h_events * 4 >= task_events(hoff, 1), "higher: H runs after the tasks (word off)");
+    {
+        const Result on = run_direct(0, 1, true, false, -1, true);
+        std::string why;
+        test::require(same_prefix(hoff, on, kMinEvents, &why), "direct higher: " + why);
+        test::require(on.fallback > 0, "direct higher: ready higher-priority thread = today's path");
+        std::printf("direct higher: identical, H events %zu, direct %llu, fallback %llu\n", thread_events(on, 5).size(),
+                    static_cast<unsigned long long>(on.direct), static_cast<unsigned long long>(on.fallback));
+        const Result bad = run_direct(0, 1, true, false, -1, true, true);
+        test::require(!same_prefix(hoff, bad, kMinEvents, &why) && why.find("differs") != std::string::npos,
+                      "negative control: ignoring the higher-priority thread changes the order (" + why + ")");
+        std::printf("direct negative control: %s\n", why.c_str());
+    }
+
+    // peers / rotate: each thread's own events identical; nobody starves (the quantum still ends slices).
+    struct Case {
+        const char* name;
+        bool c0, c2;
+        int peer;
+        std::vector<uint32_t> tags;
+    };
+    const Case cases[] = {{"peers", false, false, 16, {1, 4}}, {"rotate", true, true, -1, {1, 2, 3}}};
+    for (const auto& k : cases) {
+        const Result koff = run_direct(0, 0, k.c0, k.c2, k.peer, false);
+        const Result kon = run_direct(2, 1, k.c0, k.c2, k.peer, false);
+        for (const uint32_t tag : k.tags) {
+            std::string why;
+            test::require(same_thread_prefix(koff, kon, tag, 50, &why), std::string("direct ") + k.name + ": " + why);
+        }
+        test::require(kon.direct > 0, std::string("direct ") + k.name + ": steps go on in place");
+        std::printf("direct %s: per-thread sequences identical, direct %llu, fallback %llu\n", k.name,
+                    static_cast<unsigned long long>(kon.direct), static_cast<unsigned long long>(kon.fallback));
+    }
+}
+
 Result run_rdv(int level, uint32_t spin, uint32_t passes, bool sync_c2, uint64_t budget) {
     si::level() = level;
     World w;
@@ -409,6 +566,7 @@ int main(int argc, char** argv) {
     else if (mode == "order") test_order();
     else if (mode == "rdv") test_rdv();
     else if (mode == "stress") test_stress(false);
+    else if (mode == "direct") test_direct();
     else if (mode == "stress_racy") test_stress(true);
     else {
         std::fprintf(stderr, "unknown mode %s\n", mode.c_str());

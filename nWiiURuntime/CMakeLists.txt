@@ -1425,6 +1425,7 @@ add_test(NAME slice_inline_unit_test COMMAND slice_inline_test unit)
 add_test(NAME slice_inline_order_test COMMAND slice_inline_test order)
 add_test(NAME slice_inline_rdv_test COMMAND slice_inline_test rdv)
 add_test(NAME slice_inline_stress_test COMMAND slice_inline_test stress)
+add_test(NAME slice_inline_direct_test COMMAND slice_inline_test direct)  # nxsyncdirect
 # spin catches depend on both host workers running at once
 set_tests_properties(slice_inline_rdv_test PROPERTIES RUN_SERIAL TRUE)
 if(NWIIU_TSAN)
