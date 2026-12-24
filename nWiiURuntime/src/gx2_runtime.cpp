@@ -2081,6 +2081,7 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
         if (xfer || pkt) {
             rbr_ = std::make_unique<RbrProfile>();
             rbr_->xfer = xfer;
+            rbr_->names = stateregions::w_names;
             rbr_->pkt = pkt;
             std::fprintf(stderr, "rbr: xfer=%s pkt=%s%s\n", xfer ? "profile" : "off", pkt ? "profile" : "off",
                          xfer && dl_memo_mode_ == kDlMemoOff
@@ -3767,6 +3768,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     uint64_t rbr_id = 0, rbr_draws0 = 0;
     Gx2StateKey rbr_entry{};
     bool rbr_eligible = false;
+    std::vector<uint64_t> rbr_fields;  // nxhit0
     if (rbr_) {
         if (list->rec_id == 0) list->rec_id = next_rec_id_++;
         rbr_id = list->rec_id;
@@ -3780,7 +3782,10 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             }
             rbr_eligible = list->xfer_static == 1 && !query_suppress_ && !prepared_replay_diagnostics_ &&
                            !slow.on;
-            if (rbr_eligible) rbr_entry = stateregions::state_key(state_, rbr_scratch_);
+            if (rbr_eligible) {
+                rbr_entry = stateregions::state_key(state_, rbr_scratch_);
+                stateregions::field_hashes(state_, rbr_scratch_, rbr_fields);
+            }
             rbr_->so_draw = false;
         }
     }
@@ -4314,7 +4319,8 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             ++x.elig;
             const bool current = !seg_detached && list->rec_id == rbr_id;
             if (rbr_barrier) ++x.miss_barrier;
-            else if (!memo_hit || !current || !list->xfer_seen) ++x.miss_block;
+            // nxhit0: a list without payload never has a memo block; it is comparable all the same.
+            else if (!current || (!memo_hit && list->payload_size != 0) || !list->xfer_seen) ++x.miss_block;
             else if (!(list->xfer_entry == rbr_entry)) {
                 ++x.miss_hash;
                 x.hit_bind += list->xfer_entry.same_bind(rbr_entry);
@@ -4324,6 +4330,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                 x.draws_in_hit += state_.draw_count - rbr_draws0;
             }
             if (current) {
+                rbr_->entry(rbr_id, rbr_fields, state_.swap_count);
                 list->xfer_entry = rbr_entry;
                 list->xfer_seen = true;
             }
