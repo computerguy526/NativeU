@@ -188,6 +188,28 @@ FP_OPS = PS_NATIVE | {"fadd", "fsub", "fmul", "fdiv", "fadds", "fsubs", "fmuls",
 COLD_HELPER_OPS = ("frsqrte",)
 
 
+# nxa64imp: the runtime does not patch R_PPC_REL24 / REL14 branches into guest memory; it keeps
+# image.branch_overrides[source] = target (execution_image.cpp) and branches there. Calls to imports are the
+# common case: the word encodes a link-time stub address that is not mapped at run time, the real target is the
+# import's symbol value (0xC0xxxxxx). tools/wiiu_rpx_branch_overrides.py writes the rows (--branch-overrides).
+BRANCH_OVERRIDES = {}
+
+
+def set_branch_overrides(rows):
+    BRANCH_OVERRIDES.clear()
+    BRANCH_OVERRIDES.update(rows)
+
+
+def load_branch_overrides(path):
+    rows = {}
+    if path:
+        for l in open(path):
+            p = l.split()
+            if len(p) >= 2:
+                rows[int(p[0], 16)] = int(p[1], 16)
+    return rows
+
+
 def decode(pc, w):
     i = Ins(pc, w)
     op = w >> 26
@@ -261,7 +283,7 @@ def decode(pc, w):
         i.mem = "load" if op == 46 else "store"
     elif op == 18:
         aa, lk = (w >> 1) & 1, w & 1
-        t = (sx(w & 0x03FFFFFC, 26) + (0 if aa else pc)) & 0xFFFFFFFF
+        t = BRANCH_OVERRIDES.get(pc, (sx(w & 0x03FFFFFC, 26) + (0 if aa else pc)) & 0xFFFFFFFF)
         i.op, i.target = "b", t
         f.update(lk=lk)
         i.kind = "call" if lk else "jump"
@@ -270,7 +292,7 @@ def decode(pc, w):
     elif op == 16:
         bo, bi = rD, rA
         aa, lk = (w >> 1) & 1, w & 1
-        t = (sx16(w & 0xFFFC) + (0 if aa else pc)) & 0xFFFFFFFF
+        t = BRANCH_OVERRIDES.get(pc, (sx16(w & 0xFFFC) + (0 if aa else pc)) & 0xFFFFFFFF)
         i.op, i.target = "bc", t
         f.update(bo=bo, bi=bi, lk=lk)
         i.kind = "call" if lk else "cond"
@@ -2650,12 +2672,23 @@ def runtime_nx(gmap, fmap):
     return s + frsqrte_tab_asm()
 
 
+def fn_crc(text, entry, end):
+    """crc32 of the guest words [entry, end), then of every branch override in the range (sorted, source + target
+    big-endian): the runtime folds in its image.branch_overrides the same way (fn_tier.cpp activate), so a tier
+    built without (or with other) override rows is rejected instead of calling raw link-time targets."""
+    import zlib
+    crc = zlib.crc32(text[entry - T0:end - T0])
+    for src in sorted(a for a in BRANCH_OVERRIDES if entry <= a < end):
+        crc = zlib.crc32(struct.pack(">II", src, BRANCH_OVERRIDES[src]), crc)
+    return crc & 0xFFFFFFFF
+
+
 def nx_tables(fns, text, emitters):
     """nufn_table (entry pc, end, crc32 of the guest words [pc, end), flags, symbol) + the fault-site entries."""
     import zlib
     out = ["    .data", "    .p2align 3", "    .global %s" % csym("nufn_table"), csym("nufn_table") + ":"]
     for fn in fns:
-        crc = zlib.crc32(text[fn.entry - T0:fn.end - T0]) & 0xFFFFFFFF
+        crc = fn_crc(text, fn.entry, fn.end)
         out.append("    .long 0x%08X, 0x%08X, 0x%08X, %d" % (fn.entry, fn.end, crc, len(fn.ins)))
         out.append("    .quad %s" % fsym(fn.entry))
     out += ["    .global %s" % csym("nufn_table_count"), csym("nufn_table_count") + ":", "    .quad %d" % len(fns)]
@@ -2721,6 +2754,16 @@ def allocate(fns, bweight):
 def build(text, funcs_path, entries, imports, bweight, harness=True):
     bounds = fn_bounds(funcs_path, entries)
     fns = [Fn(e, bounds[e], text) for e in entries]
+    if NX() and MUTATE != "noovr":
+        # nxa64imp: a direct branch out of the text image that is no (run-time) import is a link-time target the
+        # runtime overrides (an import stub): emitting it would leave the tier at an unmapped pc
+        stray = sorted({(i.pc, i.target) for fn in fns for i in fn.ins.values()
+                        if i.kind in ("call", "jump", "cond") and i.target is not None and i.target not in imports
+                        and not T0 <= i.target < T0 + len(text)})
+        if stray:
+            raise SystemExit("nx flavour: %d direct branch(es) leave the text image to a non-import, e.g. %s: pass "
+                             "--branch-overrides (tools/wiiu_rpx_branch_overrides.py) and run-time --imports"
+                             % (len(stray), ", ".join("%08X->%08X" % r for r in stray[:4])))
     gmap, fmap = allocate(fns, bweight)
     set_entries = set(entries)
     uses_fp = bool(fmap)
@@ -2787,7 +2830,10 @@ def main(argv=None):
     ap.add_argument("--text", required=True)
     ap.add_argument("--funcs", required=True)
     ap.add_argument("--functions", required=True)
-    ap.add_argument("--imports", default="")
+    ap.add_argument("--imports", default="", help='"pc name": the RUN-TIME import addresses (image.imports)')
+    ap.add_argument("--branch-overrides", default="",
+                    help='"source target" rows (tools/wiiu_rpx_branch_overrides.py); nx flavour: required for a '
+                         'real game (a call out of the text image that is neither an import nor overridden fails)')
     ap.add_argument("--fweights", default="", help="tsv: function hex, HW samples")
     ap.add_argument("--bweights", default="", help="hot_pcs file: block hex, entries")
     ap.add_argument("--out", required=True)
@@ -2800,6 +2846,8 @@ def main(argv=None):
     text = load_text(a.text)
     flist = open(a.functions[1:]).read() if a.functions.startswith("@") else a.functions
     entries = [int(x, 16) for x in flist.replace("\n", ",").split(",") if x.strip()]
+    # NXA_MUTATE=noovr (control): translate the raw words, as the 16c55fc4 emitter did
+    set_branch_overrides({} if MUTATE == "noovr" else load_branch_overrides(a.branch_overrides))
     imports = {}
     if a.imports:
         for l in open(a.imports):

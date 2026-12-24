@@ -72,6 +72,8 @@ uint32_t verify_every();
 void set_mode_for_test(Mode mode, uint32_t verify_every = 1);
 // Forget the activation (tests that build a new memory image).
 void reset_for_test();
+// The host stack bound of the tier (NWIIU_FN_STACK_KB; tests; 0 = back to the default 32 KiB).
+void set_stack_kb_for_test(uint32_t kb);
 
 // Fast test for the executor loops: a table is registered and the mode is on.
 extern bool g_enabled;

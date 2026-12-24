@@ -8,10 +8,18 @@ The set = the P2b zoo (random native forms incl. helper forms, diamonds and coun
 a non-leaf calling the leaf twice and an import, an indirect call (bctrl) into the set, an indirect call to a
 function outside the set, a recursion, a direct call out of the set (leave), a callee that returns to another
 address (return check -> discard), an import that reschedules, a tail branch into another set function.
+
+nxa64imp: imports live at run-time addresses (0xC0xxxxxx, like a real title's import symbols). A call to one is
+encoded, as in a real RPX, with a link-time stub address that is not mapped; the run-time target comes from a branch
+override row (overrides.txt, "source target"; the test puts them into image.branch_overrides, the emitter reads
+them with --branch-overrides). More shapes: a lock import that reschedules with pc left on the import and returns
+on the retry (OSLockMutex under contention), an indirect call (bctrl) to an import, a direct call to an outside
+function carrying an installed patch (HLE hook), and a tier function calling the lock import between two set calls.
 """
 import argparse
 import os
 import random
+import re
 import struct
 import sys
 
@@ -47,7 +55,7 @@ EPILOGUE = [d(14, 1, 1, 16), d(32, 0, 1, 4), MTLR0, BLR]
 def build(seed, zoo_n):
     rng = random.Random(seed)
     words = []
-    entries, outside, imports = [], [], {}
+    entries, outside, imports, overrides = [], [], {}, {}
     pc = BASE
 
     def place(ws, tier=True):
@@ -68,11 +76,17 @@ def build(seed, zoo_n):
         # reference runs (fnmsub(s) instead)
         ws = [(w & ~(31 << 1)) | (30 << 1) if w >> 26 in (59, 63) and (w >> 1) & 31 == 31 else w for w in ws]
         place(ws)
-    # import pseudo-addresses: reserved first so the shapes can call them
-    imp_add = 0x02F00000
-    imp_yield = 0x02F00010
+    # run-time import addresses (outside the text image, never mapped) and their link-time stubs (mapped nowhere
+    # either: the raw word is wrong at run time, exactly as for a real RPX import call)
+    imp_add, imp_yield, imp_lock = 0xC0000100, 0xC0000110, 0xC0000120
+    stub = {imp_add: 0x02F00000, imp_yield: 0x02F00010, imp_lock: 0x02F00020}
     imports[imp_add] = "fnt_add100"
     imports[imp_yield] = "fnt_yield"
+    imports[imp_lock] = "fnt_lock"
+
+    def call_import(frm, imp):
+        overrides[frm] = imp
+        return b_(frm, stub[imp], 1)
 
     leaf = place([d(14, 3, 3, 1), BLR])
     out_fn = place([d(14, 4, 4, 7), BLR], tier=False)
@@ -81,7 +95,7 @@ def build(seed, zoo_n):
     ws = PROLOGUE[:]
     ws.append(b_(p + 4 * len(ws), leaf, 1))
     ws.append(b_(p + 4 * len(ws), leaf, 1))
-    ws.append(b_(p + 4 * len(ws), imp_add, 1))
+    ws.append(call_import(p + 4 * len(ws), imp_add))
     ws += EPILOGUE
     nonleaf = place(ws)
     # indirect call into the set (bctrl -> leaf), and to the outside function
@@ -92,6 +106,7 @@ def build(seed, zoo_n):
         place(ws)
     # recursion: r3 = depth
     p = at_next()
+    recursion = p
     ws = [d(11, 0, 3, 0), BEQLR] + PROLOGUE + [d(14, 3, 3, -1)]
     ws.append(b_(p + 4 * len(ws), p, 1))
     ws += [d(14, 6, 6, 1)] + EPILOGUE
@@ -116,8 +131,30 @@ def build(seed, zoo_n):
     # an import that reschedules in the middle
     p = at_next()
     ws = PROLOGUE[:]
-    ws.append(b_(p + 4 * len(ws), imp_yield, 1))
+    ws.append(call_import(p + 4 * len(ws), imp_yield))
     ws += [d(14, 9, 9, 1)] + EPILOGUE
+    place(ws)
+    # OSLockMutex-style: leaf call, lock (reschedules with pc on the import, returns on the retry), leaf call,
+    # r28 live across the import (a nonvolatile guest register the ABI bridge keeps in a host register)
+    p = at_next()
+    ws = PROLOGUE + [d(14, 28, 3, 5)]
+    ws.append(b_(p + 4 * len(ws), leaf, 1))
+    ws.append(call_import(p + 4 * len(ws), imp_lock))
+    ws.append(b_(p + 4 * len(ws), leaf, 1))
+    ws += [x(266, 3, 3, 28)] + EPILOGUE   # add r3, r3, r28
+    place(ws)
+    # indirect call (bctrl) to an import
+    p = at_next()
+    ws = PROLOGUE + [d(15, 12, 0, imp_add >> 16), d(24, 12, 12, imp_add & 0xFFFF), MTCTR12, BCTRL,
+                     d(14, 5, 5, 1)] + EPILOGUE
+    place(ws)
+    # direct call to an outside function holding an installed patch at its entry (an HLE hook): the tier leaves,
+    # the executor runs the patch
+    hooked = place([d(14, 4, 4, 9), BLR], tier=False)
+    p = at_next()
+    ws = PROLOGUE[:]
+    ws.append(b_(p + 4 * len(ws), hooked, 1))
+    ws += [d(14, 4, 4, 1)] + EPILOGUE
     place(ws)
     # tail branch into another set function
     p = at_next()
@@ -127,11 +164,15 @@ def build(seed, zoo_n):
     pc += 4
     img = bytearray(BASE - T0) + b"".join(struct.pack(">I", w) for w in words)
     end = BASE + 4 * len(words)
-    return bytes(img), entries, outside, imports, sentinel, end
+    return bytes(img), entries, outside, imports, sentinel, end, overrides, hooked, recursion
 
 
-def write_header(path, synthetic, sentinel, entries, imports):
-    """imports: {pc: kind} (0 = generic handler, 1 = r3 += 100, 2 = reschedule)."""
+def write_overrides(path, overrides):
+    open(path, "w").write("".join("%08X %08X\n" % kv for kv in sorted(overrides.items())))
+
+
+def write_header(path, synthetic, sentinel, entries, imports, overrides=None, hooks=(), recursion=0):
+    """imports: {pc: kind} (0 = generic, 1 = r3 += 100, 2 = reschedule, 3 = lock: reschedule on the import, return on the retry)."""
     with open(path, "w") as h:
         h.write("// generated by tools/wiiu_fn_tier_fixture.py (%s)\n#pragma once\n#include <cstdint>\n" %
                 ("synthetic, no game content" if synthetic else "from a local game text: keep local"))
@@ -142,6 +183,11 @@ def write_header(path, synthetic, sentinel, entries, imports):
         h.write("constexpr FixtureImport kFixtureImports[] = {%s};\n" %
                 ",".join("{0x%08Xu, %du}" % kv for kv in sorted(imports.items())))
         h.write("constexpr uint32_t kFixtureEntries[] = {%s};\n" % ",".join("0x%08Xu" % e for e in entries))
+        h.write("struct FixtureOverride {\n    uint32_t source;\n    uint32_t target;\n};\n")
+        h.write("constexpr FixtureOverride kFixtureOverrides[] = {%s};\n" %
+                (",".join("{0x%08Xu, 0x%08Xu}" % kv for kv in sorted((overrides or {}).items())) or "{0u, 0u}"))
+        h.write("constexpr uint32_t kFixtureHooks[] = {%s};\n" % (",".join("0x%08Xu" % e for e in hooks) or "0u"))
+        h.write("constexpr uint32_t kFixtureRecursion = 0x%08Xu;\n" % recursion)
 
 
 def main(argv=None):
@@ -152,7 +198,8 @@ def main(argv=None):
     ap.add_argument("--real-text", help="real mode: a guest text image from T0 (local game data)")
     ap.add_argument("--real-funcs")
     ap.add_argument("--real-list", help="the tier list (one PC per line or comma separated)")
-    ap.add_argument("--real-imports", help='"PC name" lines')
+    ap.add_argument("--real-imports", help='"PC name" lines (run-time import addresses)')
+    ap.add_argument("--real-overrides", default="", help='"source target" lines (tools/wiiu_rpx_branch_overrides.py)')
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     if a.real_text:
@@ -163,22 +210,37 @@ def main(argv=None):
         sentinel = T0 + len(img)
         img += struct.pack(">I", 0x48000000)
         entries = sorted(int(x, 16) for x in open(a.real_list).read().replace(",", "\n").split() if x.strip())
-        imports = {int(l.split()[0], 16): 0 for l in open(a.real_imports) if l.strip()}
+        # blocking imports (lock / wait / yield / sleep) take the lock handler: reschedule with pc on the import,
+        # return on the retry after a savestate round trip; every other import is the generic handler
+        blocking = re.compile(r"Lock|Wait|Yield|Sleep|Join")
+        imports = {}
+        for l in open(a.real_imports):
+            q = l.split()
+            if q:
+                imports[int(q[0], 16)] = 3 if len(q) > 1 and blocking.search(q[1]) else 0
         open(os.path.join(a.out, "text.bin"), "wb").write(img)
         open(os.path.join(a.out, "funcs.txt"), "w").write(open(a.real_funcs).read() + "%08X 1 0\n" % sentinel)
         open(os.path.join(a.out, "list.txt"), "w").write(",".join("%08X" % e for e in entries))
         open(os.path.join(a.out, "imports.txt"), "w").write(open(a.real_imports).read())
-        write_header(os.path.join(a.out, "fixture.h"), False, sentinel, entries, imports)
+        overrides = {}
+        if a.real_overrides:
+            for l in open(a.real_overrides):
+                q = l.split()
+                if len(q) >= 2:
+                    overrides[int(q[0], 16)] = int(q[1], 16)
+        write_overrides(os.path.join(a.out, "overrides.txt"), overrides)
+        write_header(os.path.join(a.out, "fixture.h"), False, sentinel, entries, imports, overrides)
         return 0
-    img, entries, outside, imports, sentinel, end = build(a.seed, a.zoo)
+    img, entries, outside, imports, sentinel, end, overrides, hooked, recursion = build(a.seed, a.zoo)
     open(os.path.join(a.out, "text.bin"), "wb").write(img)
     starts = sorted(entries + outside + [sentinel])
     open(os.path.join(a.out, "funcs.txt"), "w").write("".join("%08X 1 0\n" % s for s in starts) +
                                                        "%08X 1 0\n" % end)
     open(os.path.join(a.out, "list.txt"), "w").write(",".join("%08X" % e for e in entries))
     open(os.path.join(a.out, "imports.txt"), "w").write("".join("%08X %s\n" % kv for kv in sorted(imports.items())))
-    kinds = {pc: (1 if name == "fnt_add100" else 2) for pc, name in imports.items()}
-    write_header(os.path.join(a.out, "fixture.h"), True, sentinel, entries, kinds)
+    write_overrides(os.path.join(a.out, "overrides.txt"), overrides)
+    kinds = {pc: {"fnt_add100": 1, "fnt_yield": 2, "fnt_lock": 3}[name] for pc, name in imports.items()}
+    write_header(os.path.join(a.out, "fixture.h"), True, sentinel, entries, kinds, overrides, [hooked], recursion)
     return 0
 
 

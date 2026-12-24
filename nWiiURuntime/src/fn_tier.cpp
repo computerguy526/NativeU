@@ -166,6 +166,15 @@ Directory* activate(Executor& executor) {
             } catch (...) {
                 ok = false;
             }
+            // nxa64imp: the emitter translated each REL24 / REL14 branch to its run-time target (an import call's
+            // word encodes an unmapped link-time stub): fold the image's overrides in the range into the crc the
+            // same way (tools/wiiu_a64_emit.py fn_crc), so a tier built without them is rejected
+            const auto& overrides = executor.branch_overrides();
+            for (auto it = overrides.lower_bound(e.pc); ok && it != overrides.end() && it->first < e.end; ++it) {
+                const uint32_t words[2] = {it->first, it->second};
+                for (const uint32_t w : words)
+                    for (int sh = 24; sh >= 0; sh -= 8) crc = crc32_update(crc, static_cast<uint8_t>(w >> sh));
+            }
             bool patched = false;
             for (uint32_t a = e.pc; a < e.end && !patched; a += 4) patched = executor.is_patched(a);
             patched_fns += patched ? 1 : 0;
@@ -178,6 +187,13 @@ Directory* activate(Executor& executor) {
             (*page)[(e.pc & 0xFFFF) >> 2] = &e;
             ++accepted;
         }
+    }
+    if (made->usable && rejected != 0) {
+        // nxa64imp: a crc-rejected function is still called directly (bl nufn_*) by the other tier functions, so
+        // one rejection (stale list, other overrides, a relocated word) means no tier at all
+        made->usable = false;
+        std::fprintf(stderr, "nwiiu: fn-tier: %llu listed functions do not match guest memory + branch overrides: "
+                             "tier off\n", static_cast<unsigned long long>(rejected));
     }
     if (patched_fns != 0) {
         // The emitter leaves out every function holding a profile hook address ([hle_hooks]); a patch inside a
@@ -437,6 +453,12 @@ void set_mode_for_test(Mode mode, uint32_t every) {
     g_config.mode = mode;
     g_config.every = every < 1 ? 1 : every;
     g_enabled = mode != Mode::off && g_count != 0 && g_enter != nullptr;
+}
+
+void set_stack_kb_for_test(uint32_t kb) {
+    std::lock_guard lock(g_config_mutex);
+    parse_config();
+    g_config.stack_bytes = (kb == 0 ? 32u : kb) * 1024u;
 }
 
 void reset_for_test() {

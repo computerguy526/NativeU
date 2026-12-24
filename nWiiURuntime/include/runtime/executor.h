@@ -193,6 +193,8 @@ public:
     static uint8_t fn_take_pending();
     static uint8_t fn_peek_pending();
     GuestMemory& memory() const { return image_.memory; }
+    // nxa64imp: REL24 / REL14 targets the runtime keeps out of guest memory (the fn tier folds them into its crc)
+    const std::map<uint32_t, uint32_t>& branch_overrides() const { return image_.branch_overrides; }
     bool fn_tier_blocked() const;
     bool is_import(uint32_t address) const { return image_.imports.contains(address); }  // runtime patches, trace or per-dispatch diagnostics
 

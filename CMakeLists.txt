@@ -53,6 +53,8 @@ if(Python3_Interpreter_FOUND)
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_wiiu_fn_lint.py")
         add_test(NAME wiiu_a64_weights_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_wiiu_a64_weights.py")
+        add_test(NAME wiiu_rpx_branch_overrides_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_wiiu_rpx_branch_overrides.py")
         add_test(NAME wii_disc_tools_test
                  COMMAND "${Python3_EXECUTABLE}" -B -m unittest test_recomp_extract_disc test_recomp_decode
                  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/backends/wii/test")

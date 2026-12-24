@@ -336,12 +336,13 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND Python3_EXECUTAB
         ${CMAKE_CURRENT_SOURCE_DIR}/../nWiiURuntime/include/runtime/fn_tier_layout.h)
     add_custom_command(
         OUTPUT ${NWIIU_FNT_DIR}/fixture.h ${NWIIU_FNT_DIR}/text.bin ${NWIIU_FNT_DIR}/funcs.txt
-               ${NWIIU_FNT_DIR}/list.txt ${NWIIU_FNT_DIR}/imports.txt
+               ${NWIIU_FNT_DIR}/list.txt ${NWIIU_FNT_DIR}/imports.txt ${NWIIU_FNT_DIR}/overrides.txt
         COMMAND ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_fn_tier_fixture.py --out ${NWIIU_FNT_DIR}
         DEPENDS ${NWIIU_FNT_EMIT_DEPS} VERBATIM)
     set(NWIIU_FNT_EMIT ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_a64_emit.py --flavour nx --macho
         --text ${NWIIU_FNT_DIR}/text.bin --funcs ${NWIIU_FNT_DIR}/funcs.txt
-        --functions @${NWIIU_FNT_DIR}/list.txt --imports ${NWIIU_FNT_DIR}/imports.txt)
+        --functions @${NWIIU_FNT_DIR}/list.txt --imports ${NWIIU_FNT_DIR}/imports.txt
+        --branch-overrides ${NWIIU_FNT_DIR}/overrides.txt)
     add_custom_command(
         OUTPUT ${NWIIU_FNT_DIR}/fn.S
         COMMAND ${NWIIU_FNT_EMIT} --out ${NWIIU_FNT_DIR}/fn.S > ${NWIIU_FNT_DIR}/emit.log
@@ -351,13 +352,23 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND Python3_EXECUTAB
         COMMAND ${CMAKE_COMMAND} -E env NXA_MUTATE=norev ${NWIIU_FNT_EMIT} --out ${NWIIU_FNT_DIR}/fn_mutant.S
                 > ${NWIIU_FNT_DIR}/emit_mutant.log
         DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${NWIIU_FNT_DIR}/text.bin VERBATIM)
-    foreach(flavour IN ITEMS ok mutant)
+    # nxa64imp control: a tier translated WITHOUT the branch overrides (raw link-time import stubs, the
+    # 16c55fc4 emitter) must be rejected at activation (crc over words + overrides), never entered
+    add_custom_command(
+        OUTPUT ${NWIIU_FNT_DIR}/fn_noovr.S
+        COMMAND ${CMAKE_COMMAND} -E env NXA_MUTATE=noovr ${NWIIU_FNT_EMIT} --out ${NWIIU_FNT_DIR}/fn_noovr.S
+                > ${NWIIU_FNT_DIR}/emit_noovr.log
+        DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${NWIIU_FNT_DIR}/text.bin VERBATIM)
+    foreach(flavour IN ITEMS ok mutant noovr)
         if(flavour STREQUAL "ok")
             set(target fn_tier_test)
             set(asm ${NWIIU_FNT_DIR}/fn.S)
-        else()
+        elseif(flavour STREQUAL "mutant")
             set(target fn_tier_mutant_test)
             set(asm ${NWIIU_FNT_DIR}/fn_mutant.S)
+        else()
+            set(target fn_tier_noovr_test)
+            set(asm ${NWIIU_FNT_DIR}/fn_noovr.S)
         endif()
         add_executable(${target} tests/fn_tier_test.cpp ${asm} ${NWIIU_FNT_DIR}/fixture.h)
         target_link_libraries(${target} PRIVATE nwiiu_recomp)
@@ -365,6 +376,8 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND Python3_EXECUTAB
         target_compile_definitions(${target} PRIVATE NWIIU_FN_FIXTURE_TEXT="${NWIIU_FNT_DIR}/text.bin")
         if(flavour STREQUAL "mutant")
             target_compile_definitions(${target} PRIVATE NWIIU_FN_EXPECT_MISMATCH=1)
+        elseif(flavour STREQUAL "noovr")
+            target_compile_definitions(${target} PRIVATE NWIIU_FN_EXPECT_REJECTED=1)
         endif()
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>)
@@ -373,24 +386,27 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND Python3_EXECUTAB
 endif()
 
 # nxa64s1: the same differential over a real hot list (local game data, never in the repo):
-# -DNWIIU_FN_TIER_REAL="<text.bin>;<funcs.txt>;<list.txt>;<imports.txt>" adds fn_tier_real_test (not a ctest).
-set(NWIIU_FN_TIER_REAL "" CACHE STRING "text;funcs;list;imports for fn_tier_real_test (local game data)")
+# -DNWIIU_FN_TIER_REAL="<text.bin>;<funcs.txt>;<list.txt>;<imports.txt>;<overrides.txt>" adds fn_tier_real_test
+# (not a ctest). imports = run-time addresses, overrides = tools/wiiu_rpx_branch_overrides.py rows (nxa64imp).
+set(NWIIU_FN_TIER_REAL "" CACHE STRING "text;funcs;list;imports;overrides for fn_tier_real_test (local game data)")
 if(NWIIU_FN_TIER_REAL AND TARGET fn_tier_test)
     list(GET NWIIU_FN_TIER_REAL 0 nwiiu_fnr_text)
     list(GET NWIIU_FN_TIER_REAL 1 nwiiu_fnr_funcs)
     list(GET NWIIU_FN_TIER_REAL 2 nwiiu_fnr_list)
     list(GET NWIIU_FN_TIER_REAL 3 nwiiu_fnr_imports)
+    list(GET NWIIU_FN_TIER_REAL 4 nwiiu_fnr_overrides)
     set(NWIIU_FNR_DIR ${CMAKE_CURRENT_BINARY_DIR}/fn_tier_real)
     add_custom_command(
         OUTPUT ${NWIIU_FNR_DIR}/fixture.h ${NWIIU_FNR_DIR}/text.bin ${NWIIU_FNR_DIR}/fn.S
         COMMAND ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_fn_tier_fixture.py --out ${NWIIU_FNR_DIR}
                 --real-text ${nwiiu_fnr_text} --real-funcs ${nwiiu_fnr_funcs} --real-list ${nwiiu_fnr_list}
-                --real-imports ${nwiiu_fnr_imports}
+                --real-imports ${nwiiu_fnr_imports} --real-overrides ${nwiiu_fnr_overrides}
         COMMAND ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_a64_emit.py --flavour nx --macho
                 --text ${NWIIU_FNR_DIR}/text.bin --funcs ${NWIIU_FNR_DIR}/funcs.txt
                 --functions @${NWIIU_FNR_DIR}/list.txt --imports ${NWIIU_FNR_DIR}/imports.txt
-                --out ${NWIIU_FNR_DIR}/fn.S > ${NWIIU_FNR_DIR}/emit.log
+                --branch-overrides ${NWIIU_FNR_DIR}/overrides.txt --out ${NWIIU_FNR_DIR}/fn.S > ${NWIIU_FNR_DIR}/emit.log
         DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${nwiiu_fnr_text} ${nwiiu_fnr_funcs} ${nwiiu_fnr_list} ${nwiiu_fnr_imports}
+                ${nwiiu_fnr_overrides}
         VERBATIM)
     add_executable(fn_tier_real_test tests/fn_tier_test.cpp ${NWIIU_FNR_DIR}/fn.S ${NWIIU_FNR_DIR}/fixture.h)
     target_link_libraries(fn_tier_real_test PRIVATE nwiiu_recomp)

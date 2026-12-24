@@ -10,6 +10,13 @@
 // at several slice endpoints (the tier must stop exactly where blocks would), and compares the whole context,
 // the stop, and two data windows. Then verify:1 must check entries with 0 mismatches. A build with a seeded
 // emitter bug (NXA_MUTATE=norev) must differ (fn_tier_mutant_test).
+//
+// nxa64imp: imports sit at run-time addresses and every call to one is a branch override (image.branch_overrides,
+// as the loader leaves R_PPC_REL24 import calls: the word encodes an unmapped link-time stub). Shapes: a lock import
+// that reschedules with pc on the import and returns on the retry, an indirect call to an import, a direct call to
+// an outside function with an installed patch (HLE hook). Each slice after a reschedule continues from a
+// "savestate": only the architectural context, on a fresh Executor. A coverage table of exit kinds is printed and
+// checked; a tier translated without the overrides (NXA_MUTATE=noovr) must be rejected at activation.
 
 #include "fixture.h"
 
@@ -101,6 +108,8 @@ ExecutionImage& image() {
         // accesses there succeed where the interpreter faults), so make it guest memory for both
         image.memory.map(0x1000, 0xF000, {true, true, false});  // 0x10000+ and page 0 are the loader's
         for (const auto& imp : kFixtureImports) image.imports[imp.pc] = {"fnt", "import"};
+        for (const auto& o : kFixtureOverrides)
+            if (o.source != 0) image.branch_overrides[o.source] = o.target;
         return image;
     }();
     return made;
@@ -170,11 +179,29 @@ void put_windows(const Windows& w) {
 }
 
 int g_yields = 0;
-Result run(const CPUContext& start, uint64_t endpoint, ft::Mode mode) {
-    ft::set_mode_for_test(mode, 1);
-    Executor executor(image());
+int g_lock_calls = 0;      // per run: the first call reschedules (pc stays on the import), the retry returns
+int g_lock_blocks = 0;
+int g_hook_hits = 0;
+int g_restores = 0;
+void hook_thunk(CPUContext& c, GuestMemory&) {
+    ++g_hook_hits;
+    c.gpr[4] += 1000;
+    c.pc = c.lr;
+}
+void setup(Executor& executor) {
+    for (const uint32_t h : kFixtureHooks)
+        if (h != 0) executor.register_patch(h, &hook_thunk);
     for (const auto& imp : kFixtureImports) {
-        if (imp.kind == 2) {
+        if (imp.kind == 3) {
+            executor.register_hle(imp.pc, [](CPUContext& c, GuestMemory&) {
+                if (g_lock_calls++ == 0) {   // contended: block, the retry after the reschedule gets it
+                    ++g_lock_blocks;
+                    return HleAction::reschedule;
+                }
+                c.gpr[3] ^= 0x55u;
+                return HleAction::return_to_lr;
+            });
+        } else if (imp.kind == 2) {
             executor.register_hle(imp.pc, [](CPUContext& c, GuestMemory&) {
                 ++g_yields;
                 c.pc = c.lr;
@@ -194,10 +221,38 @@ Result run(const CPUContext& start, uint64_t endpoint, ft::Mode mode) {
             });
         }
     }
+}
+
+// a savestate keeps the architectural context only: nothing of the tier (fn block, host frames) survives
+CPUContext restore(const CPUContext& c) {
+    CPUContext out{};
+    out.gpr = c.gpr;
+    out.fpr = c.fpr;
+    out.cr = c.cr;
+    out.xer = c.xer;
+    out.lr = c.lr;
+    out.ctr = c.ctr;
+    out.pc = c.pc;
+    out.instruction_count = c.instruction_count;
+    out.fpscr = c.fpscr;
+    out.gqr = c.gqr;
+    return out;
+}
+
+Result run(const CPUContext& start, uint64_t endpoint, ft::Mode mode) {
+    ft::set_mode_for_test(mode, 1);
+    g_lock_calls = 0;
     Result r;
     r.cpu = start;
-    // up to three slices (a rescheduling import ends one; the next goes on from cpu.pc)
+    // up to three slices (a rescheduling import ends one; the next goes on from cpu.pc after a savestate
+    // round trip on a fresh executor)
     for (int slice = 0; slice < 3; ++slice) {
+        Executor executor(image());
+        setup(executor);
+        if (slice > 0) {
+            r.cpu = restore(r.cpu);
+            ++g_restores;
+        }
         const auto s = executor.run_slice(r.cpu, endpoint);
         r.category = static_cast<int>(s.category);
         if (s.terminal) {
@@ -290,6 +345,20 @@ void test_store_extent() {
     test::require(ft::store_extent((32u << 26) | (5u << 21) | (3u << 16), c).bytes == 0, "lwz stores nothing");
 }
 
+void print_coverage(const ft::Stats& s) {
+    static const char* const kNames[ft::kReasonCount] = {"returned", "budget",  "discard", "leave", "fault",
+                                                          "raw",      "stack",   "helperx", "ext"};
+    std::printf("fn_tier exit coverage:\n  %-10s %10s\n", "exit", "count");
+    for (size_t k = 0; k < ft::kReasonCount; ++k)
+        std::printf("  %-10s %10llu\n", kNames[k], static_cast<unsigned long long>(s.reasons[k]));
+    std::printf("  %-10s %10llu\n  %-10s %10llu\n  %-10s %10llu\n  %-10s %10llu\n", "imports",
+                static_cast<unsigned long long>(s.imports), "indirect", static_cast<unsigned long long>(s.indirect),
+                "nested", static_cast<unsigned long long>(s.nested), "helpers",
+                static_cast<unsigned long long>(s.helpers));
+    std::printf("  %-10s %10d\n  %-10s %10d\n  %-10s %10d\n  %-10s %10d\n", "yields", g_yields, "lockblock",
+                g_lock_blocks, "hookhits", g_hook_hits, "restores", g_restores);
+}
+
 void test_differential(bool expect_mismatch) {
     size_t runs = 0, mismatches = 0, first_shown = 0, skipped = 0;
     const std::array<uint64_t, 5> quanta{1u << 20, 1, 3, 17, 60};
@@ -349,23 +418,48 @@ void test_differential(bool expect_mismatch) {
         return;
     }
     test::require(mismatches == 0, "tier == interpreter on every entry, variant and quantum");
+#ifdef NWIIU_FN_EXPECT_REJECTED
+    test::require(s.entries == 0, "a tier built without the branch overrides is rejected (never entered)");
+    test::require(s.accepted < s.functions, "activation rejects the functions holding an overridden branch");
+    return;
+#endif
     test::require(s.entries > runs / 2, "the tier was entered");
-    if (!kFixtureSynthetic) return;   // a real list: equality is the test; its exit mix is reported above
+    print_coverage(s);
+    if (!kFixtureSynthetic) {   // a real list: equality is the test; the calls into imports must be reached too
+        test::require(s.imports > 0, "real list: import calls (branch overrides) ran inside the tier");
+        return;
+    }
     test::require(s.reasons[ft::kReturned] > 0 && s.reasons[ft::kBudget] > 0 && s.reasons[ft::kLeave] > 0 &&
                       s.reasons[ft::kDiscard] > 0 && s.reasons[ft::kFault] > 0 && s.reasons[ft::kExt] > 0,
                   "every way out was taken (returned, budget, leave, discard, fault, ext)");
     test::require(s.imports > 0 && s.indirect > 0 && s.nested > 0 && s.helpers > 0,
                   "imports, indirect tier calls and helpers ran");
     test::require(g_yields > 0, "the rescheduling import ran");
+    test::require(g_lock_blocks > 0 && g_lock_calls >= 0, "the lock import blocked with pc on the import");
+    test::require(g_hook_hits > 0, "the patched (HLE-hooked) outside function ran after a tier leave");
+    test::require(g_restores > 0, "slices continued from a savestate round trip");
 }
 
-void test_verify(bool expect_mismatch) {
+[[maybe_unused]] void test_verify(bool expect_mismatch) {
     const auto before = ft::stats();
+    // its own seed, all four state variants and random window data (nxa64imp: one variant on leftover windows
+    // saw the seeded bug in 2 entries only, and lost it when the fixture grew)
+    const uint64_t saved_seed = g_seed;
+    g_seed = 0x9E3779B97F4A7C15ull;
+    const Windows initial = windows();
     for (size_t e = 0; e < std::size(kFixtureEntries); ++e) {
-        CPUContext start;
-        make_state(start, kFixtureEntries[e], 0);
-        run(start, start.instruction_count + (1u << 20), ft::Mode::verify);
+        for (int variant = 0; variant < 4; ++variant) {
+            CPUContext start;
+            make_state(start, kFixtureEntries[e], variant);
+            Windows w = initial;
+            for (size_t k = 0; k < 2; ++k)
+                for (auto& v : w[k]) v = static_cast<uint8_t>(rnd());
+            put_windows(w);
+            run(start, start.instruction_count + (1u << 20), ft::Mode::verify);
+        }
     }
+    put_windows(initial);
+    g_seed = saved_seed;
     const auto after = ft::stats();
     std::printf("fn_tier verify: checked=%llu partial=%llu mismatches=%llu\n",
                 static_cast<unsigned long long>(after.verify_checked - before.verify_checked),
@@ -379,9 +473,33 @@ void test_verify(bool expect_mismatch) {
     }
     test::require(after.verify_mismatch == before.verify_mismatch, "verify: 0 mismatches");
 }
+// Deep recursion through direct tier calls leaves at the host stack bound (kStack) and still matches.
+[[maybe_unused]] void test_stack_exit() {
+    if (!kFixtureSynthetic || kFixtureRecursion == 0) return;
+    ft::set_stack_kb_for_test(4);
+    const auto before = ft::stats();
+    CPUContext start;
+    make_state(start, kFixtureRecursion, 0);
+    start.gpr[3] = 1500;   // 16 guest bytes a level (window A holds it); far past 4 KiB of host tier frames
+    const Windows initial = windows();
+    const Result ref = run(start, start.instruction_count + (1u << 20), ft::Mode::off);
+    put_windows(initial);
+    const Result got = run(start, start.instruction_count + (1u << 20), ft::Mode::hot);
+    put_windows(initial);
+    const std::string d = diff(ref, got);
+    if (!d.empty()) std::fprintf(stderr, "MISMATCH stack exit: %s\n", d.c_str());
+    const auto after = ft::stats();
+    std::printf("fn_tier stack exit: stack=%llu\n",
+                static_cast<unsigned long long>(after.reasons[ft::kStack] - before.reasons[ft::kStack]));
+    test::require(d.empty(), "stack exit: tier == interpreter");
+    test::require(after.reasons[ft::kStack] > before.reasons[ft::kStack], "the host stack bound was hit");
+    ft::set_stack_kb_for_test(0);
+}
+
 // An installed patch inside a listed function turns the whole tier off (its callers would call it directly).
 [[maybe_unused]] void test_patched_function_turns_tier_off() {
     ft::set_mode_for_test(ft::Mode::hot, 1);
+    ft::reset_for_test();   // the directory is cached by patch count: the hook executors also hold one patch
     Executor executor(image());
     executor.register_patch(kFixtureEntries[3] + 4, [](CPUContext& c, GuestMemory&) { c.pc += 4; });
     const auto before = ft::stats();
@@ -414,9 +532,14 @@ int main() {
     test_differential(true);
     test_verify(true);
 #else
+#ifdef NWIIU_FN_EXPECT_REJECTED
+    test_differential(false);
+#else
     test_differential(false);
     test_verify(false);
+    test_stack_exit();
     test_patched_function_turns_tier_off();
+#endif
 #endif
     std::puts("fn_tier_test ok");
     return 0;
