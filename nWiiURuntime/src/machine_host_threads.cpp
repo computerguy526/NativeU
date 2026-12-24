@@ -917,6 +917,7 @@ ExecutionStop Machine::run_coop_async(uint64_t global_instruction_budget,
 }
 
 Machine::~Machine() {
+    exit_fast_disarm();  // nxmpexit
     if (coop_async_ != nullptr) {
         {
             std::lock_guard lock(coop_async_->m);
@@ -1079,6 +1080,7 @@ bool Machine::sync_direct_ok() {
     }
     counters.direct.fetch_add(1, std::memory_order_relaxed);
     sliceprobe::t_exit_noted = false;  // the slice does not end here: no stale OSExitThread cause for a later end
+    if (exitfast::on()) note_direct_verdict();  // nxmpexit: cache (core gen, core) for the ungated MP task end
     return true;
 }
 

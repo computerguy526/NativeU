@@ -13,6 +13,7 @@
 #include "runtime/suspend_wait.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -197,8 +198,12 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     uint64_t lenient_event_uses() const { return lenient_event_uses_; }
 
     uint32_t main_thread_address() const { return abi::kMainThread; }
-    uint64_t ticks() const { return ticks_; }
-    void advance_ticks(uint64_t delta) { ticks_ += delta; }
+    // nxmpexit: relaxed atomic access (same code on arm64 / x86-64): the MP task completion reads the clock without
+    // the gate (exit_fast.h); writers still advance it under the gate only.
+    uint64_t ticks() const { return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(ticks_)).load(std::memory_order_relaxed); }
+    void advance_ticks(uint64_t delta) {
+        std::atomic_ref<uint64_t>(ticks_).store(ticks() + delta, std::memory_order_relaxed);
+    }
     bool home_button_menu_enabled() const {
         return home_button_menu_enabled_;
     }
@@ -513,7 +518,7 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     ExceptionCallbacks global_exception_callbacks_{};
     std::unordered_map<uint32_t, ExceptionCallbacks> thread_exception_callbacks_;
     uint16_t next_thread_id_{2};
-    uint64_t ticks_{};
+    alignas(8) uint64_t ticks_{};
     std::map<uint32_t, EventState> events_;
     bool event_lenient_{};
     bool pair_abi_{true};

@@ -3,6 +3,7 @@
 #include "runtime/native_lookup.h"
 #include "runtime/import_cache.h"
 #include "runtime/gx2_gate.h"
+#include "runtime/exit_fast.h"
 #include "runtime/exec_profile.h"
 #include "runtime/exec_counters.h"
 #include "runtime/block_chain.h"
@@ -1572,7 +1573,10 @@ bool Executor::lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_unga
     ++tls.lean_calls;
     const uint32_t import_pc = cpu.pc;  // nxprobes: handlers may move cpu.pc
     HleAction action;
-    if (thin_kind != mutexthin::kNone && mutexthin::try_fast(thin_kind, cpu)) {
+    if (exitfast::try_fast(cpu, import_pc)) {
+        // nxmpexit NWIIU_NX_EXIT_FAST: an MP task end (sync return) without the gate; the caller goes on at cpu.pc.
+        action = HleAction::resume;
+    } else if (thin_kind != mutexthin::kNone && mutexthin::try_fast(thin_kind, cpu)) {
         // nxmutex: handled on the thin word (no waiters, no hand-off, no park wait on it).
         ++tls.mutex_thin_calls;
         action = HleAction::return_to_lr;
@@ -2250,6 +2254,20 @@ ExecutionSlice Executor::run_slice(
                 return terminal(std::move(stop));
             }
             cpu.current_instruction.reset();
+            // nxmpexit NWIIU_NX_EXIT_FAST: an MP task end (sync return) without the gate (exit_fast.h).
+            if (exitfast::return_pc().load(std::memory_order_relaxed) == cpu.pc) {
+                bool taken = false;
+                try {
+                    taken = exitfast::try_fast(cpu, cpu.pc);
+                } catch (const GuestFault& fault) {
+                    return terminal(with_faulting_word(make_guest_fault_stop(fault, cpu)));
+                }
+                if (taken) {
+                    ++counts.hle_calls;
+                    ++execcount::local().exits[execcount::kImport];
+                    continue;
+                }
+            }
             struct GateScope {
                 HleGate* gate;
                 uint32_t pc, thread;

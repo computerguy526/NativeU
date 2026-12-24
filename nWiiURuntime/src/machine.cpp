@@ -237,6 +237,7 @@ uint32_t Machine::add_thread(CPUContext context, int32_t priority) {
     threads_.push_back({std::move(context), address, priority,
                         ThreadState::ready, 7, 0, enqueue_sequence_++});
     live_threads_.emplace(threads_.back().address, &threads_.back());
+    sched_enqueued(threads_.back());  // nxmpexit: ready without enqueue()
     coreinit_.initialize_thread(address, 2, priority,
                                 threads_.back().cpu.gpr[1], 0);
     return address;
@@ -263,6 +264,7 @@ bool Machine::has_thread(uint32_t address) const {
 }
 void Machine::set_thread_affinity(uint32_t thread_address, uint8_t affinity) {
     thread(thread_address).affinity = affinity & 7;
+    sched_changed();  // nxmpexit
 }
 void Machine::resume_thread(uint32_t thread_address) {
     auto& resumed = thread(thread_address);
@@ -302,11 +304,13 @@ bool Machine::suspend_thread(uint32_t thread_address) {
         return false;
     }
     target.state = ThreadState::suspended;
+    sched_pinned_changed(target);  // nxmpexit
     return true;
 }
 
 void Machine::set_thread_priority(uint32_t thread_address, int32_t priority) {
     thread(thread_address).priority = priority;
+    sched_changed();  // nxmpexit
 }
 
 void Machine::terminate_thread(uint32_t thread_address) {
@@ -325,6 +329,7 @@ void Machine::finish_thread(Thread& target) {
     target.state = ThreadState::moribund;
     target.sleeping = false;
     target.wait_object = 0;
+    sched_pinned_changed(target);  // nxmpexit
     coreinit_.set_thread_state(target.address, abi::kThreadMoribund);
     wake_waiters(target.address + abi::kOsThreadExitValueOffset);
     coreinit_.park_event(target.address);  // nxpark: a thread exit ends parked polls on it
@@ -673,6 +678,7 @@ void Machine::enqueue(Thread& candidate) {
     candidate.wait_object = 0;
     candidate.sleeping = false;
     candidate.enqueue_sequence = enqueue_sequence_++;
+    sched_enqueued(candidate);  // nxmpexit
     if (starve_guard_ticks_ != 0) {
         candidate.ready_tick = current_time_ticks();
     }
@@ -801,6 +807,7 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
     pending_callbacks_.push_back(
         {function, argument,
          external || current_ == nullptr ? 0 : current_->address, now});
+    sched_changed();  // nxmpexit: a queued callback turns every SYNC_DIRECT verdict
     if (callback_trace_enabled(function)) {
         std::fprintf(stderr,
                      "CALLBACK-TRACE queued function=%08X argument=%08X "
@@ -934,9 +941,9 @@ bool Machine::call_guest_callbacks(
     }
     SynchronousCallbacks batch{cpu, {calls.begin(), calls.end()}, {}, {}};
     batch.saved.pc = cpu.lr;
-    synchronous_callbacks_[current_->address].push_back(std::move(batch));
-    begin_synchronous_callback(
-        cpu, synchronous_callbacks_.at(current_->address).back());
+    auto& batches = current_sync_batches();  // nxmpexit (word off: synchronous_callbacks_[address])
+    batches.push_back(std::move(batch));
+    begin_synchronous_callback(cpu, batches.back());
     return true;
 }
 
@@ -950,7 +957,7 @@ void Machine::call_module_entry(
     image_.memory.validate(function, 4, cpu.pc, MemoryAccess::execute);
     SynchronousCallbacks batch{cpu, {{function, handle}}, reason, std::move(complete)};
     batch.saved.pc = cpu.lr;
-    auto& callbacks = synchronous_callbacks_[current_->address];
+    auto& callbacks = current_sync_batches();  // nxmpexit (word off: synchronous_callbacks_[address])
     callbacks.push_back(std::move(batch));
     begin_synchronous_callback(cpu, callbacks.back());
 }
@@ -1053,6 +1060,7 @@ void Machine::begin_callback(Thread& candidate) {
             std::chrono::steady_clock::now().time_since_epoch()).count());
     }
     callback_thread_address_ = candidate.address;
+    borrowed_thread_.store(candidate.address, std::memory_order_release);  // nxmpexit
     // a callback borrows a guest thread at an arbitrary instruction,
     // possibly inside a function prologue (LR already stored in the caller
     // frame slot 4(r1), stwu not yet run). The callback prologue would
@@ -1092,6 +1100,7 @@ bool Machine::return_from_callback() {
         (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
         t_last_return_sync_ = true;  // nxslice
         auto& batch = synchronous->second.back();
+        if (batch.fast != 0) exitfast::counters().gated.fetch_add(1, std::memory_order_relaxed);  // nxmpexit
         if (sliceprobe::on() && !batch.calls.empty())
             sliceprobe::note_exit_callback(sliceprobe::Cause::sync, batch.calls.front().first);
         batch.calls.pop_front();
@@ -1104,7 +1113,7 @@ bool Machine::return_from_callback() {
             current_->cpu = std::move(batch.saved);
             current_->cpu.instruction_count = instructions;
             synchronous->second.pop_back();
-            if (synchronous->second.empty() && !nxmalloc::on()) {
+            if (synchronous->second.empty() && !nxmalloc::on() && !exitfast::on()) {
                 // nxmalloc keeps the entry: no map node + vector allocation per default-heap hook / MP task.
                 synchronous_callbacks_.erase(synchronous);
             }
@@ -1180,6 +1189,7 @@ bool Machine::return_from_callback() {
     callback_saved_context_.reset();
     active_callback_.reset();
     callback_thread_address_ = 0;
+    borrowed_thread_.store(0, std::memory_order_release);  // nxmpexit
     enqueue(*current_);
     if (fs_completion) coreinit_.park_event(0);
     return true;
@@ -1667,6 +1677,7 @@ void Machine::pin_current_core() {
     }
     current_->pinned_core = static_cast<uint8_t>(current_core_);
     pinned_threads_[current_core_] = current_->address;
+    sched_changed();  // nxmpexit
 }
 
 void Machine::unpin_current_core() {
@@ -1676,6 +1687,7 @@ void Machine::unpin_current_core() {
     }
     pinned_threads_[current_core_] = 0;
     current_->pinned_core = 0xFF;
+    sched_changed();  // nxmpexit
 }
 
 int32_t Machine::current_thread_priority() const {
@@ -1803,6 +1815,7 @@ void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
     current_->state = ThreadState::waiting;
     current_->wait_object = wait_object;
     current_->sleeping = true;
+    sched_pinned_changed(*current_);  // nxmpexit
     const uint64_t now = current_time_ticks();
     current_->wake_tick =
         delta_ticks > std::numeric_limits<uint64_t>::max() - now
@@ -1844,6 +1857,7 @@ void Machine::block_thread(uint32_t thread_address, uint32_t wait_object) {
     }
     blocked.state = ThreadState::waiting;
     blocked.wait_object = wait_object;
+    sched_pinned_changed(blocked);  // nxmpexit
     coreinit_.set_thread_state(blocked.address, abi::kThreadWaiting);
     trace_movie_thread(blocked, "block");
 }
@@ -1906,6 +1920,7 @@ void Machine::sleep_current_until(uint64_t wake_tick) {
     current_->wait_object = 0;
     current_->sleeping = true;
     current_->wake_tick = wake_tick;
+    sched_pinned_changed(*current_);  // nxmpexit
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
     trace_movie_thread(*current_, "sleep");
 }

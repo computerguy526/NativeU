@@ -29,7 +29,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
-                                  src/machine.cpp src/machine_host_threads.cpp src/savestate.cpp
+                                  src/machine.cpp src/machine_host_threads.cpp src/machine_exit_fast.cpp src/savestate.cpp
                                   src/native_hooks.cpp src/cheats.cpp src/leaf_hooks.cpp src/bpe_hook.cpp src/task_wait.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/pinned_args.cpp src/fault_access.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/zcache.cpp src/nxpak.cpp src/content_pack.cpp src/pipeline_list.cpp src/lz.cpp
@@ -1545,4 +1545,41 @@ if(TARGET SDL3::SDL3)
     target_link_libraries(renderer_fake_gpu_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(renderer_fake_gpu_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME renderer_fake_gpu_test COMMAND renderer_fake_gpu_test)
+endif()
+
+# nxmpexit NWIIU_NX_EXIT_FAST: MP task ends without the big gate (runtime/exit_fast.h).
+add_executable(exit_fast_test tests/exit_fast_test.cpp)
+target_link_libraries(exit_fast_test PRIVATE nwiiu_runtime)
+target_include_directories(exit_fast_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME exit_fast_unit_test COMMAND exit_fast_test unit)
+add_test(NAME exit_fast_order_test COMMAND exit_fast_test order)
+add_test(NAME exit_fast_stress_test COMMAND exit_fast_test stress)
+add_test(NAME exit_fast_join_test COMMAND exit_fast_test join)
+add_test(NAME exit_fast_save_test COMMAND exit_fast_test save)
+set_tests_properties(exit_fast_order_test exit_fast_stress_test exit_fast_join_test exit_fast_save_test
+                     PROPERTIES RUN_SERIAL TRUE TIMEOUT 240)
+# The scheduler / MP / slice suites again with the word on (SYNC_DIRECT on; MUTEX_THIN off and on).
+set(NXMPEXIT_ENV "NWIIU_NX_EXIT_FAST=1;NWIIU_NX_SYNC_DIRECT=1;NWIIU_NX_MALLOC=1;NWIIU_LEAN_IMPORT=1;NWIIU_GX2_LEAN=import")
+add_test(NAME guest_cores_3_exitfast_test COMMAND guest_cores_test 3)
+add_test(NAME guest_cores_2_exitfast_test COMMAND guest_cores_test 2)
+add_test(NAME cafe_mp_taskq_exitfast_test COMMAND cafe_mp_taskq_test)
+add_test(NAME slice_inline_direct_exitfast_test COMMAND slice_inline_test direct)
+add_test(NAME slice_inline_stress_exitfast_test COMMAND slice_inline_test stress)
+add_test(NAME cafe_coreinit_exitfast_test COMMAND cafe_coreinit_test)
+add_test(NAME guest_cores_3_exitfast_thin_test COMMAND guest_cores_test 3)
+add_test(NAME exit_fast_order_thin_test COMMAND exit_fast_test order)
+add_test(NAME exit_fast_stress_thin_test COMMAND exit_fast_test stress)
+set_tests_properties(guest_cores_3_exitfast_test guest_cores_2_exitfast_test cafe_mp_taskq_exitfast_test
+                     slice_inline_direct_exitfast_test slice_inline_stress_exitfast_test cafe_coreinit_exitfast_test
+                     PROPERTIES ENVIRONMENT "${NXMPEXIT_ENV}" TIMEOUT 240)
+set_tests_properties(guest_cores_3_exitfast_thin_test exit_fast_order_thin_test exit_fast_stress_thin_test
+                     PROPERTIES ENVIRONMENT "${NXMPEXIT_ENV};NWIIU_NX_MUTEX_THIN=1" TIMEOUT 240 RUN_SERIAL TRUE)
+if(NWIIU_TSAN)
+    add_test(NAME exit_fast_stress_nolock_tsan_test COMMAND exit_fast_test stress_nolock)
+    set_tests_properties(exit_fast_stress_nolock_tsan_test PROPERTIES WILL_FAIL TRUE
+                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1" TIMEOUT 240)
+    # (guest_cores_test itself reports 2 guest-level races with every word off: reservation stress, flag polls.)
+    set_tests_properties(exit_fast_order_test exit_fast_stress_test exit_fast_join_test exit_fast_save_test
+                         slice_inline_stress_exitfast_test
+                         PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1;${NXMPEXIT_ENV}")
 endif()

@@ -15,6 +15,7 @@
 //     gated (waiters / hand-off / park wait), park pins. Only with the word on.
 // Word off: every probe is one bool test on an import path. No state is read or written by the guest.
 
+#include "runtime/exit_fast.h"
 #include "runtime/mutex_thin.h"
 #include "runtime/sched_phase.h"
 
@@ -212,6 +213,7 @@ inline std::string take_line(uint64_t frames, const char* (*name)(void*, uint32_
                       declined / f, claims / f, gated / f, pins / f);
         out += buf;
     }
+    if (exitfast::on()) out += exitfast::take_line(frames);  // nxmpexit
     s.ends.clear();
     s.created.clear();
     s.exited.clear();

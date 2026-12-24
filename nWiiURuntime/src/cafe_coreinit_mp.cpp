@@ -10,11 +10,13 @@
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/machine.h"
+#include "runtime/exit_fast.h"
 
 #include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 
 namespace nwii::runtime {
 namespace {
@@ -84,8 +86,28 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
     auto core = [this]() -> uint32_t {
         return machine_ != nullptr ? machine_->current_core_id() : 1;
     };
+    // nxmpexit NWIIU_NX_EXIT_FAST (exit_fast.h): MP task ends may complete without the big gate, so every MP handler
+    // and the task completion also hold this queue lock (lock order: gate -> mp). Word off: never taken.
+    auto mp = std::make_shared<std::mutex>();
+    auto mp_guard = [mp](bool completion) {
+        std::unique_lock<std::mutex> lock(*mp, std::defer_lock);
+        if (exitfast::on() && !(completion && exitfast::no_mp_lock_for_test().load(std::memory_order_relaxed)))
+            lock.lock();
+        return lock;
+    };
+    auto reg = [&runtime, mp_guard](const char* module, const char* symbol, HleHandler handler) {
+        if (!exitfast::on()) {  // word off: the handler as registered before
+            runtime.register_handler(module, symbol, std::move(handler));
+            return;
+        }
+        runtime.register_handler(module, symbol,
+                                 [mp_guard, handler = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+                                     const auto lock = mp_guard(false);
+                                     return handler(cpu, memory);
+                                 });
+    };
 
-    runtime.register_handler(
+    reg(
         "coreinit", "MPInitTask",
         [this, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t task = cpu.gpr[3];
@@ -103,12 +125,12 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             w32(task, kTaskRuntime + 4, 0, cpu.pc);
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPTermTask", [](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPGetTaskInfo",
         [this, r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t task = cpu.gpr[3];
@@ -122,20 +144,20 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPGetTaskUserData",
         [r32](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = r32(cpu.gpr[3], kTaskUserData, cpu.pc);
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPSetTaskUserData",
         [w32](CPUContext& cpu, GuestMemory&) {
             w32(cpu.gpr[3], kTaskUserData, cpu.gpr[4], cpu.pc);
             return HleAction::return_to_lr;
         });
 
-    runtime.register_handler(
+    reg(
         "coreinit", "MPInitTaskQ",
         [this, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -157,7 +179,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             w32(q, kQCapacity, cpu.gpr[5], cpu.pc);
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPEnqueTask",
         [r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -188,7 +210,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPStartTaskQ",
         [r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -200,7 +222,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = start ? 1 : 0;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPStopTaskQ",
         [r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -212,7 +234,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             }
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPTermTaskQ",
         [this, r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -228,7 +250,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPGetTaskQInfo",
         [this, r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -242,7 +264,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPResetTaskQ",
         [r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -272,7 +294,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPDequeTask",
         [r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -285,7 +307,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             }
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
+    reg(
         "coreinit", "MPDequeTasks",
         [r32, w32](CPUContext& cpu, GuestMemory&) {
             const uint32_t q = cpu.gpr[3];
@@ -311,7 +333,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
     // MPWaitTaskQ(q, states) / MPWaitTaskQWithTimeout(q, states, ns64):
     // poll; while unsatisfied the thread sleeps 0.05 ms and re-enters the
     // import (the PC stays on it), as Cemu does to avoid soft locks.
-    runtime.register_handler(
+    reg(
         "coreinit", "MPWaitTaskQ",
         [this, r32](CPUContext& cpu, GuestMemory&) {
             if (wait_satisfied(r32(cpu.gpr[3], kQState, cpu.pc), cpu.gpr[4]) ||
@@ -323,7 +345,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             return HleAction::reschedule;
         });
     auto deadlines = std::make_shared<std::map<uint32_t, uint64_t>>();
-    runtime.register_handler(
+    reg(
         "coreinit", "MPWaitTaskQWithTimeout",
         [this, r32, now, deadlines](CPUContext& cpu, GuestMemory&) {
             const uint32_t thread =
@@ -398,7 +420,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
         return true;
     };
     auto step = std::make_shared<std::function<void(CPUContext&, std::shared_ptr<RunJob>)>>();
-    *step = [this, r32, w32, now, core, claim, finish_batch,
+    *step = [this, r32, w32, now, core, claim, finish_batch, mp_guard,
              weak = std::weak_ptr(step)](CPUContext& cpu, std::shared_ptr<RunJob> job) {
         auto self = weak.lock();
         for (;;) {
@@ -412,7 +434,8 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
                 machine_->call_module_entry(
                     cpu, r32(task, kTaskFunc, cpu.pc), r32(task, kTaskData, cpu.pc),
                     r32(task, kTaskSize, cpu.pc),
-                    [this, w32, now, job, task, self](CPUContext& caller, uint32_t result) {
+                    [this, w32, now, job, task, self, mp_guard](CPUContext& caller, uint32_t result) {
+                        const auto lock = mp_guard(true);  // nxmpexit: also runs without the gate
                         w32(task, kTaskResult, result, caller.pc);
                         w32(task, kTaskState, kTaskDone, caller.pc);
                         const uint64_t elapsed = now() - job->start;
@@ -421,6 +444,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
                         ++job->index;
                         (*self)(caller, job);
                     });
+                machine_->mark_sync_fast();  // nxmpexit: this task's end may complete without the gate
                 return;
             }
             if (job->count != 0) {
@@ -432,7 +456,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             }
         }
     };
-    runtime.register_handler(
+    reg(
         "coreinit", "MPRunTasksFromTaskQ",
         [this, claim, step](CPUContext& cpu, GuestMemory&) {
             auto job = std::make_shared<RunJob>();

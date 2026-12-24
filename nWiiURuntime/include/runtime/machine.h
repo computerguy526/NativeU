@@ -9,10 +9,12 @@
 #include "runtime/cafe_filesystem.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
+#include "runtime/exit_fast.h"
 #include "runtime/native_hooks.h"
 #include "runtime/state_archive.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include "runtime/swap_pacer.h"
 #include <deque>
@@ -147,6 +149,11 @@ public:
     void call_module_entry(CPUContext& cpu, uint32_t function,
                            uint32_t handle, uint32_t reason,
                            std::function<void(CPUContext&, uint32_t)> complete);
+    // nxmpexit NWIIU_NX_EXIT_FAST (exit_fast.h): flag the current thread's newest sync batch (just started by the MP
+    // step) as completable without the big gate. No-op with the word off.
+    void mark_sync_fast();
+    // nxmpexit: the OSExitThread sync return without the gate (exit_fast.h). False = nothing changed.
+    bool exit_fast(CPUContext& cpu);
     void watch_movie_thread();
     bool return_from_callback();
     void clear_active_callback() {
@@ -156,7 +163,10 @@ public:
         callback_saved_context_.reset();
         active_callback_.reset();
         callback_thread_address_ = 0;
+        borrowed_thread_.store(0, std::memory_order_relaxed);  // nxmpexit
         synchronous_callbacks_.clear();
+        for (auto& t : threads_) t.sync_batches = nullptr;  // nxmpexit: cached map entries are gone
+        sched_changed();
     }
     void block_current(uint32_t wait_object);
     void sleep_current_on(uint32_t wait_object, uint64_t delta_ticks);
@@ -207,6 +217,7 @@ public:
 
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };
+    struct SynchronousCallbacks;
 
     struct Thread {
         CPUContext cpu;
@@ -226,6 +237,11 @@ private:
         // nxmutex: host-only (not saved), see note_thin_lock.
         std::array<uint32_t, kThinLockLog> thin_locks{};
         uint8_t thin_lock_n{};
+        // nxmpexit: host-only (not saved). The thread's synchronous_callbacks_ entry (set by the thread itself once it
+        // exists; never erased with the word on), and SYNC_DIRECT's last positive gated verdict: core_gen_ + core.
+        std::vector<SynchronousCallbacks>* sync_batches{};
+        uint64_t xf_gen{~uint64_t{0}};
+        uint32_t xf_core{0xFFFFFFFFu};
         NWII_STATE_FIELDS(cpu, address, priority, state, affinity, wait_object,
                           enqueue_sequence, wake_tick, sleeping, pinned_core,
                           ready_tick, detached_at_exit)
@@ -257,6 +273,7 @@ private:
         CallQueue calls;  // nxmalloc: inline for 1-2 calls (was a std::deque)
         std::optional<uint32_t> second_argument;
         std::function<void(CPUContext&, uint32_t)> complete;
+        uint8_t fast{};  // nxmpexit: started by the MP step, completion safe without the gate (mark_sync_fast)
     };
 
 
@@ -344,6 +361,26 @@ private:
     uint32_t callback_return_address_{};
     std::map<uint32_t, std::vector<SynchronousCallbacks>> synchronous_callbacks_;
     size_t borrowed_sync_depth_{};
+    // nxmpexit (exit_fast.h): bumped under the gate by every change that can turn a SYNC_DIRECT verdict; the borrowed
+    // thread's address mirrored for the ungated check; the current thread's batch vector (cached in Thread).
+    // Per Cafe core: core_gen_ bumped by an enqueue of a thread eligible there with a priority that outranks the
+    // watched one (the last thread whose positive verdict was cached on that core), by queued callbacks and by rare
+    // global changes (priority / affinity / pin, a pinned thread blocking / suspended / ended). Watch fields: gate.
+    std::array<std::atomic<uint64_t>, 3> core_gen_{};
+    std::array<uint32_t, 3> watch_thread_{};
+    std::array<int32_t, 3> watch_prio_{};
+    std::atomic<uint32_t> borrowed_thread_{0};
+    void sched_changed() {
+        if (!exitfast::on()) return;
+        for (auto& g : core_gen_) g.fetch_add(1, std::memory_order_release);
+    }
+    void sched_enqueued(const Thread& t);
+    void sched_pinned_changed(const Thread& t) {
+        if (t.pinned_core < 3) sched_changed();
+    }
+    std::vector<SynchronousCallbacks>& current_sync_batches();
+    void note_direct_verdict();  // under the gate, after a positive sync_direct_ok
+    void exit_fast_disarm();
     std::set<uint32_t> watched_movie_threads_;
     uint32_t movie_thread_trace_count_{};
     uint32_t host_thread_count_{};

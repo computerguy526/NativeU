@@ -324,6 +324,8 @@ void Machine::state_io(state::Archive& ar) {
         for (auto& t : threads_) live_threads_[t.address] = &t;
         current_ = nullptr;
         synchronous_callbacks_.clear();
+        borrowed_thread_.store(callback_thread_address_, std::memory_order_relaxed);  // nxmpexit
+        sched_changed();  // nxmpexit: new Thread objects (no cached verdicts / batch pointers)
     }
     ar.section("coreinit");
     coreinit_.state_io(ar);
