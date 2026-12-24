@@ -39,6 +39,11 @@
 //                          generation moved is compared with the live bytes; equal = the
 //                          block and its index scan are kept (index ranges were never
 //                          reused: every one was bumped each frame).
+//   NWIIU_NX_GEN_SHIFT=1   nximport (fablemain item 8, default off): the store's hash table
+//                          deletes in place (backward-shift, linear probing) instead of
+//                          rebuilding all 32 Ki slots after every erase and after each
+//                          swap's idle sweep (Store::rebuild, ~1 ms/f on the Switch). Same
+//                          set of mapped keys; only slot positions / retire order differ.
 //   NWIIU_NX_GEN_WHO=1     nxL1 diag: per kind, which bump source moved the ranges that
 //                          could not be reused ("who(fresh/f by source)" on the nxgen line).
 //   NWIIU_NX_GEN_INVAL     which GX2Invalidate calls bump (nxgen2, see inval_action):
@@ -146,6 +151,7 @@ struct Config {
     uint32_t store_mb{16};
     uint32_t min_bytes{256};
     uint32_t compare_max{};  // nxL1 NWIIU_NX_GEN_COMPARE (bytes; 0 = off)
+    bool shift_erase{};      // nximport NWIIU_NX_GEN_SHIFT
     InvalPolicy inval{InvalPolicy::all};
     bool on() const { return fast || verify; }
     bool has(Kind k) const { return on() && (kinds & bit(k)) != 0; }
@@ -195,6 +201,7 @@ inline Config config_from_env() {
                      std::getenv("NWIIU_NX_GEN_MIN"));
     c.inval = parse_inval(std::getenv("NWIIU_NX_GEN_INVAL"));
     c.compare_max = parse_u32(std::getenv("NWIIU_NX_GEN_COMPARE"), 0, 0, 1u << 20);
+    c.shift_erase = parse_flag(std::getenv("NWIIU_NX_GEN_SHIFT"));
     return c;
 }
 
@@ -564,13 +571,29 @@ public:
     // Swap boundary (guest thread): unmap idle keys; finish a drain.
     void end_frame(uint64_t completed) {
         bool removed = false;
-        for (auto& e : table_) {
-            if (e.key == 0) continue;
-            const bool idle = e.block == kNone || frame_ - e.frame >= kIdleFrames;
-            if (draining_ || idle) {
-                if (e.block != kNone) retire(e.block, e.last_ticket);
-                e = Entry{};
-                removed = true;
+        if (shift_erase_) {
+            // nximport NWIIU_NX_GEN_SHIFT: delete in place. A backward shift can
+            // move a later entry into slot i (look at i again) or, at the end of
+            // the table, a wrapped entry from the front into a visited slot (it
+            // is looked at again, the same test).
+            for (size_t i = 0; i < table_.size();) {
+                Entry& e = table_[i];
+                if (e.key != 0 && (draining_ || e.block == kNone || frame_ - e.frame >= kIdleFrames)) {
+                    if (e.block != kNone) retire(e.block, e.last_ticket);
+                    erase_slot(i);
+                    continue;
+                }
+                ++i;
+            }
+        } else {
+            for (auto& e : table_) {
+                if (e.key == 0) continue;
+                const bool idle = e.block == kNone || frame_ - e.frame >= kIdleFrames;
+                if (draining_ || idle) {
+                    if (e.block != kNone) retire(e.block, e.last_ticket);
+                    e = Entry{};
+                    removed = true;
+                }
             }
         }
         if (removed) rebuild();
@@ -599,6 +622,22 @@ public:
     // nxL1: ranges up to `bytes` are compared with their retained block when
     // the generation moved (0 = off, the nxgen behaviour).
     void set_compare(uint32_t bytes) { compare_max_ = bytes; }
+    // nximport NWIIU_NX_GEN_SHIFT: in-place deletion instead of rebuilds.
+    void set_shift_erase(bool on) { shift_erase_ = on; }
+    // Tests: every mapped key is reachable from its home slot (no probe chain broken).
+    bool table_consistent() const {
+        size_t n = 0;
+        for (const auto& e : table_) {
+            if (e.key == 0) continue;
+            ++n;
+            const size_t mask = table_.size() - 1;
+            for (size_t i = mix(e.key) & mask;; i = (i + 1) & mask) {
+                if (table_[i].key == e.key) break;
+                if (table_[i].key == 0) return false;
+            }
+        }
+        return n == used_;
+    }
     Stats take_stats() {
         const Stats out = stats_;
         stats_ = {};
@@ -717,8 +756,30 @@ private:
     // Linear probing has no tombstones: an erased slot breaks the chains
     // behind it, so the table is rebuilt (cheap: <= 32 Ki slots, rare).
     void erase(Entry* e) {
+        if (shift_erase_) {
+            erase_slot(static_cast<size_t>(e - table_.data()));
+            return;
+        }
         *e = Entry{};
         rebuild();
+    }
+    // nximport NWIIU_NX_GEN_SHIFT: backward-shift deletion. Every entry after
+    // the hole in its cluster whose home slot is not cyclically in (hole, j]
+    // moves into the hole, which then moves to j; the cluster stays reachable.
+    void erase_slot(size_t i) {
+        const size_t mask = table_.size() - 1;
+        size_t j = i;
+        for (;;) {
+            j = (j + 1) & mask;
+            if (table_[j].key == 0) break;
+            const size_t home = mix(table_[j].key) & mask;
+            const bool stays = i <= j ? (i < home && home <= j) : (i < home || home <= j);
+            if (stays) continue;
+            table_[i] = table_[j];
+            i = j;
+        }
+        table_[i] = Entry{};
+        --used_;
     }
     void rebuild() {
         keep_.clear();
@@ -745,6 +806,7 @@ private:
     uint64_t frame_{};
     bool draining_{};
     uint32_t compare_max_{};  // nxL1
+    bool shift_erase_{};      // nximport NWIIU_NX_GEN_SHIFT
     Stats stats_;
 };
 
