@@ -9981,6 +9981,11 @@ private:
                      const DirectScan& scan) {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
         if (!scan.eligible() || !source.handle) return false;
+#if !defined(__SWITCH__)
+        // A downscaled source needs a stretch blit; only the Switch shim's scan
+        // textures are known to take one. Elsewhere use the readback path.
+        if (source.down > 1) return false;
+#endif
         if (!scan.reuse_gpu(destination.direct != nullptr, destination.width, destination.height) ||
             (scan.encode_rgb10 && SDL_GetNumberProperty(
                 SDL_GetTextureProperties(destination.texture), SDL_PROP_TEXTURE_ACCESS_NUMBER,
@@ -10019,6 +10024,7 @@ private:
             CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
             WiiUGpu::Texture output{destination.direct, scan.width, scan.height, HostFormat::rgba8};
             if (scan.encode_rgb10) encode_direct_scan(source, output);
+            else if (source.down > 1) gpu_->blit_stretch(source, output);
             else gpu_->copy(source, output);
             gpu_->flush();
         }
@@ -10064,8 +10070,9 @@ private:
             // size of the target (2x), the guest-size scan buffer is separate.
             // hitches review: one pure sizing function (gx2_scan_convert.h)
             const ScanSyncSize scan_size = scan_sync_size(
-                value.width, value.height, gpu_source->second.scale,
-                present_up(scan_target, gpu_source->second.scale));
+                value.width, value.height, gpu_source->second.supersample(),
+                present_up(scan_target, gpu_source->second.supersample()));
+            const bool source_downscaled = gpu_source->second.down > 1;
             const uint32_t scan_up = scan_size.up;
             const uint32_t scan_w = scan_size.present_w;
             const uint32_t scan_h = scan_size.present_h;
@@ -10088,7 +10095,7 @@ private:
             }
             if (scan_direct_) {
                 const auto& t = gpu_source->second;
-                const DirectScan scan{scan_target, scan_w, scan_h, t.scale, scan_up,
+                const DirectScan scan{scan_target, scan_w, scan_h, t.supersample(), scan_up,
                     t.format == HostFormat::rgba8 && value.format == 0x1Au &&
                         t.width == scan_w && t.height == scan_h,
                     scan_xfer != ScanTransfer::none,
@@ -10099,7 +10106,7 @@ private:
                     value.format == 0x19 && t.format == HostFormat::rgb10a2 &&
                         t.width == scan_w && t.height == scan_h &&
                         scan_xfer == ScanTransfer::encode && !shader_async::enabled() &&
-                        prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
+                        !source_downscaled && prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
                 if (direct_scan(destination, t, scan)) return;
             }
             if (destination.direct || destination.texture == nullptr ||
@@ -10160,15 +10167,15 @@ private:
                 if (scan_timing_) scan_cost_.acquire_ns += framecost::now_ns() - start;
                 {
                     CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
-                    slot.read = gpu_->begin_download_raw_async(t, true);
+                    slot.read = gpu_->begin_download_raw_async(t, !source_downscaled);
                 }
                 slot.source_swap = swap_count_ + 1;
                 slot.format = t.format;
                 slot.bytes_per_texel = WiiUGpu::texel_bytes(t.format);
                 slot.scan_target = scan_target;
                 slot.plain = async_plain;
-                slot.width = t.width * t.scale;
-                slot.height = t.height * t.scale;
+                slot.width = t.width * t.supersample();
+                slot.height = t.height * t.supersample();
                 slot.up = scan_up;
                 scan_ring_.submitted();
                 if (scan_async_level_on() == 4) scan_pair_.submitted(scan_target);
@@ -10182,13 +10189,13 @@ private:
             if (scan_xfer == ScanTransfer::encode &&
                 !WiiUGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
-                const auto raw = gpu_->download_raw(t, true);
+                const auto raw = gpu_->download_raw(t, !source_downscaled);
                 // hitches: the readback holds the target's texels (in_w x
                 // in_h); scan_w x scan_h also carries the present factor.
                 pixels = scan_sync_encode(t.format, WiiUGpu::texel_bytes(t.format), raw,
                                           scan_size);
             } else {
-                pixels = gpu_->download(gpu_source->second, true);
+                pixels = gpu_->download(gpu_source->second, !source_downscaled);
                 scan_convert_rgba8(scan_xfer, pixels.data(), pixels.size() / 4);
             }
             destination.present =
@@ -14487,8 +14494,11 @@ private:
         [](const char* name) { return std::getenv(name); })};
     // NWIIU_RT_SCALE (rt_scale.h): per-target redefine rules (size + guest
     // format + usage); a hit wins over the NWIIU_RES_SCALE size allowlist.
-    std::vector<rtscale::Rule> rt_rules_{
-        rtscale::parse_rules(std::getenv("NWIIU_RT_SCALE"))};
+    std::vector<rtscale::Rule> rt_rules_{[] {
+        auto rules = rtscale::parse_rules(std::getenv("NWIIU_RT_SCALE"));
+        rtscale::add_render_scale(rules, std::getenv("NWIIU_NX_RENDER_SCALE"));
+        return rules;
+    }()};
     rtscale::Result rts(uint32_t w, uint32_t h, int64_t fmt, rtscale::Usage usage) const {
         if (!rt_rules_.empty()) {
             const auto r = rtscale::match(rt_rules_, w, h, fmt, usage);
@@ -14731,7 +14741,7 @@ private:
     // metalfx::gpu_input_eligible). nullptr = not taken (caller reads back).
     SDL_Texture* present_upscale_gpu(const WiiUGpu::Texture& source, uint32_t in_w,
                                      uint32_t in_h, uint32_t up, ScanTransfer xfer) {
-        if (!mfx_gpu_in_gate_ || up <= 1 || mfx_failed_ ||
+        if (!mfx_gpu_in_gate_ || up <= 1 || mfx_failed_ || source.down > 1 ||
             (xfer != ScanTransfer::none && xfer != ScanTransfer::encode)) {
             return nullptr;
         }
