@@ -818,8 +818,14 @@ ProjectSummary generate_native_project(
     }
     block_options.pinned_args = options.pinned_args;
     block_options.fault_access = options.fault_access;
+    block_options.leaf_blocks = options.leaf_blocks;
+    block_options.lean_chain = options.lean_chain;
     if (options.fault_access && !options.pinned_args)
         throw std::invalid_argument("--fault-access needs --pinned-args");
+    if (options.leaf_blocks && !options.fault_access)
+        throw std::invalid_argument("--leaf-blocks needs --fault-access");
+    if (options.lean_chain && !options.pinned_args)
+        throw std::invalid_argument("--lean-chain needs --pinned-args");
     if (options.pinned_args &&
         (!options.chain_blocks || !options.batch_accounting ||
          !options.lean_guard || options.bail_miss || train || fuse || emit_leaf_chains()))
@@ -1067,6 +1073,8 @@ ProjectSummary generate_native_project(
         // emitted when such an option is on: off = unchanged output.
         std::string words;
         if (options.psq_gqr0) words += " psq_gqr0";
+        if (options.leaf_blocks) words += " leaf_blocks";
+        if (options.lean_chain) words += " lean_chain";
         if (!words.empty())
             registry += "\nextern \"C\" const char nwiiu_codegen_words[] = \"" +
                         words.substr(1) + "\";\n";

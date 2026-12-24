@@ -56,6 +56,19 @@ struct NativeBlockOptions {
     // load/store, an extable entry, a data abort resumes at the slow path).
     // Needs pinned_args. Off = unchanged output.
     bool fault_access{false};
+    // --leaf-blocks (nxleafblk, fableF3 lever 1): pinned fault-form bodies run
+    // over pin::leaf::GuestMemoryView (runtime/fault_access.h): a faulting
+    // access does not call a slow path and merge back into the block; it
+    // leaves the block (register-only asm branch to nwii_leaf_bail, which
+    // hands that instruction to the interpreter). Needs fault_access. Blocks
+    // whose restart is not idempotent keep the fault form. Off = unchanged.
+    bool leaf_blocks{false};
+    // --lean-chain (nxleafblk, fableF3 lever 2): pinned-form tails use the
+    // one-test edge (pin::chain_lean: budget fit, patch bit only on the cold
+    // side) and the lean indirect exit (pin::indirect_lean: one published
+    // pointer table, no gate / null / patch tests). Needs pinned_args. Off =
+    // unchanged.
+    bool lean_chain{false};
     // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
     // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
     // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part

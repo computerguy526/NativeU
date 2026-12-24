@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -342,6 +342,30 @@ int main() {
             temp.path() / "fault-bad");
         test::require(fa_bad_code != 0,
                       "--fault-access without --pinned-args is refused: " + fa_bad_out);
+        // nxleafblk --leaf-blocks (needs --fault-access) / --lean-chain (needs --pinned-args): reported only when on.
+        const auto [lb_code, lb_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access", "--leaf-blocks", "--lean-chain"},
+            temp.path() / "leaf");
+        test::require(lb_code == 0 &&
+                          lb_out.find("fault-access=on leaf-blocks=on lean-chain=on\n") != std::string::npos &&
+                          fa_out.find("leaf-blocks") == std::string::npos &&
+                          fa_out.find("lean-chain") == std::string::npos,
+                      "--leaf-blocks / --lean-chain reported: " + lb_out);
+        const auto [lb_bad_code, lb_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--leaf-blocks"},
+            temp.path() / "leaf-bad");
+        test::require(lb_bad_code != 0,
+                      "--leaf-blocks without --fault-access is refused: " + lb_bad_out);
+        const auto [lc_bad_code, lc_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--lean-chain"},
+            temp.path() / "lean-bad");
+        test::require(lc_bad_code != 0,
+                      "--lean-chain without --pinned-args is refused: " + lc_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =

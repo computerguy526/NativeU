@@ -180,6 +180,24 @@ foreach(pc2 chain_fast_pc2 chain_fast_pinned_pc2)
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
     add_test(NAME ${pc2}_test COMMAND ${pc2}_test)
 endforeach()
+# nxleafblk --lean-chain: the fast pinned pc2 suite with the lean pinned tails (pin::chain_lean / indirect_lean).
+add_executable(chain_fast_pinned_pc2_lean_test tests/chain_test.cpp
+    tests/generated/chain_fast_pinned_pc2_lean_fixture.cpp
+    tests/generated/pinned_fast_pc2_lean_fault_fixture.cpp)
+target_link_libraries(chain_fast_pinned_pc2_lean_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_fast_pinned_pc2_lean_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_fast_pinned_pc2_lean_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_FAST=1
+    NWIIU_CHAIN_PINNED=1
+    NWIIU_CHAIN_PC2=1
+    NWIIU_CHAIN_LEANCHAIN=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_fast_pinned_pc2_lean_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/pinned_fast_pc2_lean_fault_fixture.cpp")
+target_compile_options(chain_fast_pinned_pc2_lean_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_fast_pinned_pc2_lean_test COMMAND chain_fast_pinned_pc2_lean_test)
 # nxpc2: every converted helper form, plain batched vs --lean-pc2 vs the
 # interpreter (no fault, fault at the form, fault after it), plain and pinned.
 add_executable(lean_pc2_test tests/lean_pc2_test.cpp tests/generated/lean_pc2_fixture.cpp)

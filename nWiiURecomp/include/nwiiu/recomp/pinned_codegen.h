@@ -50,6 +50,18 @@ inline bool pin_safe(std::span<const uint32_t> words, bool psq_gqr0 = false) {
     return true;
 }
 
+// nxleafblk --leaf-blocks: a leaf access restarts its whole instruction in
+// the interpreter. lmw writes rT..r31 one word at a time; when rA is one of
+// them a restart after a partial load would use the overwritten base. Such a
+// block keeps the fault (merge) form.
+inline bool leaf_safe(std::span<const uint32_t> words) {
+    for (const uint32_t word : words) {
+        const uint32_t ra = (word >> 16) & 31;
+        if ((word >> 26) == 46 && ra != 0 && ra >= ((word >> 21) & 31)) return false;
+    }
+    return true;
+}
+
 inline bool is_multiword(uint32_t word) {
     return (word >> 26) == 46 || (word >> 26) == 47;
 }
@@ -81,9 +93,11 @@ inline std::string multiword(uint32_t word) {
 // The plain body text, retargeted at the helpers built over the views.
 // `fault` (nxfault --fault-access): the helpers over the unchecked fault
 // memory view of runtime/fault_access.h instead.
-inline std::string retarget(std::string body, bool fault = false) {
+// `leaf` (nxleafblk --leaf-blocks): the leaf view of runtime/leaf_access.h.
+inline std::string retarget(std::string body, bool fault = false, bool leaf = false) {
     constexpr std::string_view from = "nwii::runtime::ppc::";
-    const std::string_view to = fault ? "nwii::runtime::pin::fault::ppc::" : "nwii::runtime::pin::ppc::";
+    const std::string_view to = leaf ? "nwii::runtime::pin::leaf::ppc::"
+                                : fault ? "nwii::runtime::pin::fault::ppc::" : "nwii::runtime::pin::ppc::";
     for (size_t at = 0; (at = body.find(from, at)) != std::string::npos;
          at += to.size())
         body.replace(at, from.size(), to);
@@ -104,17 +118,22 @@ inline std::string declaration(std::string_view plain) {
 // (nwii_t<tier>_<symbol>_p; symbol(plain) is then an alias); empty = symbol(plain).
 // `fault` (nxfault --fault-access): the pinned form's memory is the
 // unchecked view of runtime/fault_access.h.
+// `leaf_start` (nxleafblk --leaf-blocks): the block's first pc as a literal;
+// non-empty = the memory view is the leaf view (it bails, see leaf_access.h).
 inline std::string head(std::string_view plain, bool pinned_form,
                         std::string_view mark = {}, const std::string& body = {},
-                        bool fault = false) {
+                        bool fault = false, const std::string& leaf_start = {}) {
     std::string text = "\nextern \"C\" " + std::string(mark) + "NWII_PIN_CC void " +
                        (body.empty() ? symbol(plain) : body) +
                        "(NWII_PIN_PARAMS) {\n";
     if (pinned_form) {
         text += "    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,\n"
                 "        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};\n"
-                + std::string(fault ? "    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n"
-                                    : "    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n");
+                + (!leaf_start.empty()
+                       ? "    nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, " +
+                             leaf_start + "};\n"
+                       : std::string(fault ? "    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n"
+                                           : "    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n"));
     } else {
         text += "    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;\n"
                 "    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();\n"

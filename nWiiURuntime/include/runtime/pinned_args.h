@@ -212,6 +212,44 @@ NWII_PIN_ALWAYS_INLINE BlockPointer indirect_target(const runtime::CPUContext& r
 #endif
 }
 
+// nxleafblk --lean-chain: the indirect exit with fewer tests. The executor
+// publishes cpu.chain_pinned (= chain_pages exactly when the table holds
+// pinned bodies), so there is no g_table_pinned test; every directory entry
+// points at a page (absent pages at one shared empty page, executor.cpp), so
+// there is no null-page test; and the patch bracket does not stop the tail:
+// inside it (budget bit 0 and the target range overlapping [lo, hi]) the
+// block returns and the executor makes the exact patch test, as everywhere.
+// Same decision as indirect_target otherwise.
+NWII_PIN_ALWAYS_INLINE BlockPointer indirect_lean(const runtime::CPUContext& real, int64_t budget) {
+#if NWII_CAN_CHAIN
+    const auto* const* directory = static_cast<const ChainSlot* const*>(real.chain_pinned);
+    const uint32_t pc = real.pc;
+    if (directory == nullptr || (pc & 3) != 0) return nullptr;
+    const ChainSlot& slot = directory[pc >> 16][(pc & 0xFFFFu) >> 2];
+    const int64_t need = static_cast<int64_t>(slot.instruction_count) * 2;
+    if (slot.block == nullptr || budget < need) return nullptr;
+    if ((budget & 1) != 0 && !(static_cast<uint64_t>(pc) + slot.instruction_count * 4 <= g_chain_gate.lo ||
+                               pc > g_chain_gate.hi)) [[unlikely]]
+        return nullptr;
+    return reinterpret_cast<BlockPointer>(slot.block);
+#else
+    (void)real;
+    (void)budget;
+    return nullptr;
+#endif
+}
+
+// nxleafblk --lean-chain: chain_ok without the out-of-line patch search. A
+// target range inside the patch bracket is not chained at all (the block
+// returns, the executor dispatches it with its exact patch test), so the edge
+// has no call and a block needs no frame for it.
+NWII_PIN_ALWAYS_INLINE bool chain_lean(int64_t budget, uint32_t target, uint32_t instructions) {
+    if (budget < static_cast<int64_t>(instructions) * 2) return false;
+    if (!(budget & 1)) [[likely]] return true;
+    return static_cast<uint64_t>(target) + static_cast<uint64_t>(instructions) * 4 <= g_chain_gate.lo ||
+           target > g_chain_gate.hi;
+}
+
 // chain_ok_lean on the pinned budget (already reduced by the finished block).
 NWII_PIN_ALWAYS_INLINE bool chain_ok(int64_t budget, uint32_t target,
                                      uint32_t instructions) {
@@ -265,6 +303,14 @@ void slow_write64(uint32_t address, uint64_t value, uint32_t pc);
 // context and the memory object. The block (or the last block of its chain)
 // has flushed everything when this returns or throws.
 void enter(BlockPointer block, runtime::CPUContext& cpu, GuestMemory& memory);
+
+// nxleafblk --leaf-blocks: true once an image with leaf blocks was activated
+// (fault::activate sees the nwii_leafx section). Every entry into a pinned
+// body (enter, the executor's call_pinned) then goes through leaf_call, which
+// arms cpu.leaf_jmp for nwii_leaf_bail (runtime/leaf_access.h) and returns
+// normally after a bail (pc / count at the bailed instruction, native_bail).
+extern bool g_leaf_entry;
+void leaf_call(BlockPointer block, runtime::CPUContext& cpu, uint8_t* attr);
 
 // View of the guest memory over the pinned table. Same tests as the fast
 // branch of GuestMemory::readN / writeN.
