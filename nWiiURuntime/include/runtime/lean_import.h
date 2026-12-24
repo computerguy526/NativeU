@@ -18,4 +18,6 @@ uint64_t lean_import_calls();
 // nximport NWIIU_LEAF_IMPORT: imports of them called without the HLE gate on
 // the calling thread (leaf_imports.h).
 uint64_t leaf_import_calls();
+// nxmemfree: copy imports this host thread ran without the gate (NWIIU_NX_MEM_UNGATED).
+uint64_t mem_ungated_calls();
 } // namespace nwii::runtime

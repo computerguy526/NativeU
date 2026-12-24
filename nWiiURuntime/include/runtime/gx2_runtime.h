@@ -15,6 +15,7 @@
 #include "runtime/display_list_arena.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_sampler_value.h"
+#include "runtime/mem_ungated.h"
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -958,6 +959,20 @@ private:
     PerCoreLines<std::array<std::vector<RecordedDisplayListCommand>, 4>> recording_display_list_stack_;
     using RecordedLists = std::map<uint32_t, RecordedDisplayList>;
     RecordedLists recorded_display_lists_;
+    // nxmemfree NWIIU_NX_MEM_UNGATED (mem_ungated.h): pages that may hold a recorded list, for ungated copies.
+    // Marked wherever a list enters the table; rebuilt from the table by retire + save-state load.
+    memfree::Publication list_pages_;
+    void mark_list_pages(uint32_t address, uint32_t size) {
+        if (auto* p = list_pages_.pages()) p->mark(address, size);
+    }
+    void rebuild_list_pages() {
+        if (auto* p = list_pages_.pages()) p->rebuild(recorded_display_lists_);
+    }
+public:
+    // tests: the page map (nullptr with the word off)
+    const memfree::ListPages* list_pages_for_test() const { return list_pages_.pages(); }
+    void rebuild_list_pages_for_test() { rebuild_list_pages(); }
+private:
     // Optional, producer-only lookup accelerator. The ordered map still owns
     // each list, including its payload and live barrier. Reassigning an existing
     // mapped value preserves its address. Erasure must go through erase_list.
