@@ -1002,13 +1002,8 @@ ProjectSummary generate_native_project(
                       "#include \"runtime/patch_guard.h\"\n\n");
         // nxleafblk --so-static: before every include, so each re-included helper copy sees it.
         if (options.so_static) source.insert(0, "#define NWII_SO_STATIC 1\n");
-        // nxfpr --fpr-local: no multiply-add contraction in the whole shard (GCC's GNU C++ default is
-        // -ffp-contract=fast). With FPRs in host registers a guest fmul whose result only feeds a guest
-        // fadd would become one fmadd (one rounding instead of two). First line, so every function of the
-        // shard (helpers included) has the same options and inlines as before.
-        if (options.fpr_local)
-            source.insert(0, "#if defined(__GNUC__) && !defined(__clang__)\n"
-                             "#pragma GCC optimize(\"fp-contract=off\")\n#endif\n");
+        // nxfpr --fpr-local relies on -ffp-contract=off for the shards (nxfpc, cmake/NwiiuGenerated.cmake):
+        // with FPRs in host registers GCC would otherwise fuse a guest fmul feeding a guest fadd.
         const std::string dispatcher = dispatch_name(shard);
         source += "\nextern \"C\" void " + dispatcher +
                   "(nwii::runtime::CPUContext& cpu, "

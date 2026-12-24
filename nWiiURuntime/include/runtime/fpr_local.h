@@ -34,9 +34,9 @@
 // 1.0 per float store) cost more than the whole lever saved on copy-heavy
 // blocks. Everything else is the interpreter's expression: fma forms stay
 // double + round, FPSCR is not modelled (fctiw reads only RN, unchanged).
-// Shards generated with the word start with #pragma GCC optimize
-// ("fp-contract=off") (project_generator.cpp): GCC's GNU default would fuse a
-// guest fmul feeding only a guest fadd into one fmadd once both are locals.
+// Shards are compiled with -ffp-contract=off (nxfpc, cmake/NwiiuGenerated.cmake):
+// GCC's GNU default would fuse a guest fmul feeding only a guest fadd into one
+// fmadd once both are locals.
 //
 // Within a block this is exactly the context's state at every point where
 // anything else could look at it, because nothing but the block itself reads
