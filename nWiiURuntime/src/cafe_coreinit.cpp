@@ -456,7 +456,7 @@ HleAction CafeCoreinit::allocate_default_heap(
         machine_->call_module_entry(cpu, hook, size,
                                     static_cast<uint32_t>(alignment),
                                     std::move(done));
-        return HleAction::reschedule;
+        return machine_->resume_or_reschedule();  // nxslice (word off: reschedule)
     }
     done(cpu, allocate_expanded(image_.mem2_heap_base, size, alignment, cpu.pc));
     return HleAction::return_to_lr;
@@ -4838,6 +4838,8 @@ runtime.register_handler(
             }
             if (!machine_->return_from_callback()) {
                 machine_->exit_current(static_cast<int32_t>(cpu.gpr[3]));
+            } else if (machine_->inline_after_return()) {
+                return HleAction::resume;  // nxslice: same thread, same core, context already restored / next step
             }
             return HleAction::reschedule;
         });
@@ -5613,11 +5615,16 @@ runtime.register_handler(
             }
             if (!complete) {
                 machine_->block_current(rendezvous);
+                // nxslice NWIIU_NX_RENDEZVOUS_SPIN: poll briefly off the gate while the missing cores run; the
+                // release commits this (registered) waiter: r3 = 1, pc = lr.
+                if (machine_->rendezvous_spin(core_mask & 7u & ~arrivals)) return HleAction::resume;
                 return HleAction::reschedule;
             }
             cpu.gpr[3] = 1;
             if (released) {
                 cpu.pc = cpu.lr;
+                // nxslice NWIIU_NX_SYNC_CB_INLINE=2: the releaser goes on when the round would pick it again.
+                if (machine_->inline_after_rendezvous_release()) return HleAction::resume;
                 return HleAction::reschedule;
             }
             return HleAction::return_to_lr;
@@ -6033,7 +6040,7 @@ runtime.register_handler(
                     machine_->call_module_entry(
                         cpu, free_hook, address, 0,
                         [](CPUContext&, uint32_t) {});
-                    return HleAction::reschedule;
+                    return machine_->resume_or_reschedule();  // nxslice (word off: reschedule)
                 }
                 return HleAction::return_to_lr;
             }

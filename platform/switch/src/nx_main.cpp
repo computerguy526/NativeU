@@ -7,6 +7,7 @@
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
+#include "runtime/slice_inline.h"
 #include "runtime/yield_park.h"
 #include "runtime/pad_read_stats.h"
 #include "runtime/latte_shader.h"
@@ -714,7 +715,15 @@ void run_title(void*) {
         while (appletMainLoop()) {
             const uint64_t tk0 = armGetSystemTick();
             nx::watchdog_beat("guest-run", executed);
-            stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
+            // nxslice NWIIU_NX_QUANTUM (runtime/slice_inline.h): slice length, default kSchedulerQuantum.
+            static const uint64_t quantum = [] {
+                const uint64_t q = runtime::sliceinline::quantum_from(std::getenv("NWIIU_NX_QUANTUM"),
+                                                                      runtime::kSchedulerQuantum);
+                if (q != runtime::kSchedulerQuantum)
+                    nx::log("nxslice: quantum=%llu", static_cast<unsigned long long>(q));
+                return q;
+            }();
+            stop = machine.run(1'000'000, quantum);
             const uint64_t tk1 = armGetSystemTick();
             nx::watchdog_beat("after-run", executed + stop.instruction_count);
             if (++boot_loops <= 3) nx::boot_markf("loop: guest run %llu returned", static_cast<unsigned long long>(boot_loops));

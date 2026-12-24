@@ -446,7 +446,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             }
             cpu.pc = cpu.lr;
             (*step)(cpu, job);
-            return HleAction::reschedule;
+            return machine_->resume_or_reschedule();  // nxslice (word off: reschedule)
         });
     // The step closure only holds a weak reference to itself; keep it alive.
     mp_step_keepalive_ = step;
