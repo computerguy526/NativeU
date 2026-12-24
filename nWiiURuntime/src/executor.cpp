@@ -1529,6 +1529,21 @@ Executor::ExitCauses Executor::exit_causes() { return g_exit_causes; }
 bool Executor::exit_causes_on() { return g_exit_causes_on; }
 void Executor::note_direct_miss() { ++g_exit_causes.direct_misses; }
 
+namespace {
+// nxsmallcpy: with the copy census on (slice_probe.h) the in-place copies are counted like handler calls.
+bool run_small_copy(uint8_t kind, CPUContext& cpu, GuestMemory& memory) {
+    if (kind != smallcpy::kMemset && sliceprobe::on()) [[unlikely]] {
+        if (cpu.gpr[5] > smallcpy::kMaxBytes) return false;
+        sliceprobe::CopyScope probe(kind == smallcpy::kMemcpy    ? sliceprobe::kMemcpy
+                                    : kind == smallcpy::kMemmove ? sliceprobe::kMemmove
+                                                                 : sliceprobe::kBlockMove,
+                                    cpu.gpr[5], false);
+        return smallcpy::try_run(kind, cpu, memory);
+    }
+    return smallcpy::try_run(kind, cpu, memory);
+}
+}  // namespace
+
 // One import call at cpu.pc, the steps the full run_slice iteration makes for
 // it when every per-dispatch diagnostic is off (lookup, gate, handler, action,
 // return through lr), in the same order. True = handled and returned through
@@ -1542,6 +1557,7 @@ bool Executor::lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_unga
     bool gate_free = false;
     bool copy_free = false;
     uint8_t thin_kind = mutexthin::kNone;
+    uint8_t small_kind = smallcpy::kNone;
     uint8_t import_kind = gx2gate::kNone;
     if (gx2lean::on(gx2lean::kImport)) {
         const auto* binding = tls.cache.lookup(
@@ -1556,6 +1572,10 @@ bool Executor::lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_unga
                         binding->handler != nullptr &&
                         !memfree::copy_needs_gate(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
             if (mutex_thin && binding->handler != nullptr) thin_kind = binding->mutexthin;
+            // nxsmallcpy: a copy needs the MEM_UNGATED verdict (no list page); memset touches no table.
+            if (binding->small != smallcpy::kNone && binding->handler != nullptr && smallcpy::enabled() &&
+                (binding->small == smallcpy::kMemset ? !startup_trace::enabled() : copy_free))
+                small_kind = binding->small;
         }
     } else if (const auto import = image_.imports.find(cpu.pc);
                import != image_.imports.end()) {
@@ -1575,6 +1595,10 @@ bool Executor::lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_unga
     if (thin_kind != mutexthin::kNone && mutexthin::try_fast(thin_kind, cpu)) {
         // nxmutex: handled on the thin word (no waiters, no hand-off, no park wait on it).
         ++tls.mutex_thin_calls;
+        action = HleAction::return_to_lr;
+    } else if (small_kind != smallcpy::kNone && run_small_copy(small_kind, cpu, image_.memory)) {
+        // nxsmallcpy (small_copy.h): <= 64 B between plain pages, done here.
+        if (small_kind != smallcpy::kMemset) ++tls.mem_ungated_calls;
         action = HleAction::return_to_lr;
     } else if (gate_free) {
         // nximport NWIIU_LEAF_IMPORT (leaf_imports.h): no gate-protected

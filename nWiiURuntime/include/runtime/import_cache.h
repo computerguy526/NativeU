@@ -5,6 +5,7 @@
 #include "runtime/gx2_gate.h"
 #include "runtime/mem_ungated.h"
 #include "runtime/mutex_thin.h"
+#include "runtime/small_copy.h"
 
 #include <array>
 #include <bit>
@@ -29,6 +30,8 @@ struct ImportBinding {
     uint8_t memfree;
     // nxmutex: mutexthin::classify of the import (kLock / kUnlock / kTryLock / kGhsLock / kGhsUnlock).
     uint8_t mutexthin;
+    // nxsmallcpy: smallcpy::classify of the import (memcpy / memmove / OSBlockMove / memset).
+    uint8_t small;
 };
 
 // One cache per executor run or host thread. The import and handler maps
@@ -48,7 +51,7 @@ public:
             imports_ = imports.size();
             handlers_ = handlers.size();
             gap_end_ = 0;
-            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none, gx2gate::kNone, memfree::kNone, mutexthin::kNone});
+            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none, gx2gate::kNone, memfree::kNone, mutexthin::kNone, smallcpy::kNone});
         }
 
         // Mix module pages into the stub index. Compare the complete PC
@@ -70,7 +73,8 @@ public:
                 leafimport::classify(target->second.module, target->second.symbol),
                 gx2gate::cached_kind(target->second.module, target->second.symbol, sampler_value()),
                 memfree::classify(target->second.module, target->second.symbol),
-                mutexthin::classify(target->second.module, target->second.symbol)};
+                mutexthin::classify(target->second.module, target->second.symbol),
+                smallcpy::classify(target->second.module, target->second.symbol)};
         return &slot;
     }
 
