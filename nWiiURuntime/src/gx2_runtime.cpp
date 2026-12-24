@@ -16,6 +16,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_state_regions.h"
 #include "runtime/frame_spike.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/gx2_uniform_words.h"
@@ -2036,7 +2037,26 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
         std::fprintf(stderr, "dlmemo: mode=%s prefetch=%d\n",
                      dl_memo_mode_ == kDlMemoFast ? "fast" : dl_memo_mode_ == kDlMemoVerify ? "verify"
                      : dl_memo_mode_ == kDlMemoCheck ? "check" : "off", dl_prefetch_ ? 1 : 0);
-    // Reuse part of the existing mapping; retain the stack-argument page.
+    // nxrbr0: counters only (runtime/rbr_profile.h); any other value of the two words is not built yet.
+    {
+        const auto profile_word = [](const char* name) {
+            const char* v = std::getenv(name);
+            if (v == nullptr || *v == '\0' || std::string_view(v) == "0") return false;
+            if (std::string_view(v) == "profile") return true;
+            std::fprintf(stderr, "rbr: %s=%s not built (profile): off\n", name, v);
+            return false;
+        };
+        const bool xfer = profile_word("NWIIU_NX_DL_XFER");
+        const bool pkt = profile_word("NWIIU_NX_DRAW_PACKET");
+        if (xfer || pkt) {
+            rbr_ = std::make_unique<RbrProfile>();
+            rbr_->xfer = xfer;
+            rbr_->pkt = pkt;
+            std::fprintf(stderr, "rbr: xfer=%s pkt=%s%s\n", xfer ? "profile" : "off", pkt ? "profile" : "off",
+                         xfer && dl_memo_mode_ == kDlMemoOff
+                             ? " (NWIIU_NX_DL_MEMO off: every list counts as miss block)" : "");
+        }
+    }
     if (transient_indices_) replay_data_cursor_ += 16u << 20;
     try {
         memory_.validate_range(kDisplayListReplayScratch,
@@ -2614,6 +2634,8 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
         copy->replay_capacity = 0;
         copy->live_barrier = 0;
         copy->memo_valid = false;  // nxL3: no block yet
+        copy->rec_id = 0;          // nxrbr0: a new recording
+        copy->xfer_seen = false;
         copy->last_used = state_.swap_count;
     }
 
@@ -3364,6 +3386,11 @@ void Gx2Runtime::seg_hook_after(void* self) {
     }
 }
 
+void Gx2Runtime::rbr_draw() const {
+    if (state_.stream_out.draw_mask != 0) rbr_->so_draw = true;
+    if (rbr_->pkt) rbr_->draw(stateregions::state_key(state_, rbr_scratch_), state_.swap_count);
+}
+
 void Gx2Runtime::dl_memo_report() {
     auto& st = dl_memo_stats_;
     const double f = static_cast<double>(std::max<uint64_t>(1, state_.swap_count - st.last_swap));
@@ -3547,6 +3574,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     const bool seg = gx2gate::seg_active() != 0 && gx2gate::seg_can();
     const gx2gate::SegHook seg_hook{this, &Gx2Runtime::seg_hook_before, &Gx2Runtime::seg_hook_after};
     const gx2gate::SegHook* const seg_hook_ptr = gx2gate::seg_active() == 2 ? &seg_hook : nullptr;
+    const bool rbr_barrier = list->live_barrier != 0;
     if (list->live_barrier != 0) {
         // csrender F4: re-recorded over its own replay block.
         // nxrerec NWIIU_DL_RERECORD_ORPHAN=1: when the renderer has not yet
@@ -3601,6 +3629,32 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             else ++st.why_moved;
         }
         list->memo_valid = false;  // set again below, after a complete replay
+    }
+    // nxrbr0: name the recording, and (xfer) take the bind state this replay starts from.
+    struct RestoreSite {
+        RbrProfile* rbr;
+        RbrProfile::Site saved;
+        ~RestoreSite() { if (rbr) rbr->site = saved; }
+    } restore_site{rbr_.get(), rbr_ ? rbr_->site : RbrProfile::Site{}};
+    uint64_t rbr_id = 0, rbr_draws0 = 0;
+    Gx2StateKey rbr_entry{};
+    bool rbr_eligible = false;
+    if (rbr_) {
+        if (list->rec_id == 0) list->rec_id = rbr_->next_rec_id++;
+        rbr_id = list->rec_id;
+        rbr_draws0 = state_.draw_count;
+        if (rbr_->xfer) {
+            if (list->xfer_static == 0) {
+                bool ok = !list_needs_big_gate(list->commands);
+                for (const auto& c : list->commands)
+                    if (ok && display_list_handler_names_[c.command - 1].starts_with("GX2Clear")) ok = false;
+                list->xfer_static = ok ? 1 : 2;
+            }
+            rbr_eligible = list->xfer_static == 1 && !query_suppress_ && !prepared_replay_diagnostics_ &&
+                           !slow.on;
+            if (rbr_eligible) rbr_entry = stateregions::state_key(state_, rbr_scratch_);
+            rbr_->so_draw = false;
+        }
     }
     const auto& display_list = *list;
     // Opt-in, bounded wall-time attribution. Nested list calls contribute to
@@ -3741,6 +3795,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         const uint64_t child_start = profile ? timings.completed_self_ns : 0;
         const uint32_t command = recorded.command;
         const uint32_t command_size = kDisplayListCommandTokenSize;
+        if (rbr_) rbr_->site = {rbr_id, static_cast<uint32_t>(recorded_it - commands_begin), memo_skip};
         if (size < list_size) {
             if (command_size > size) {
                 throw GuestFault("GX2 display list ends within an HLE command",
@@ -3918,6 +3973,31 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     if (seg) {
         seg_revalidate();
         gx2gate::seg_drop_big();
+    }
+    if (rbr_ && rbr_->xfer) {
+        auto& x = rbr_->x;
+        ++x.lists;
+        if (!rbr_eligible || rbr_->so_draw) {
+            ++x.miss_inelig;
+            if (rbr_eligible) list->xfer_static = 2;  // a stream-out list stays out until re-recorded
+        } else {
+            ++x.elig;
+            const bool current = !seg_detached && list->rec_id == rbr_id;
+            if (rbr_barrier) ++x.miss_barrier;
+            else if (!memo_hit || !current || !list->xfer_seen) ++x.miss_block;
+            else if (!(list->xfer_entry == rbr_entry)) {
+                ++x.miss_hash;
+                x.hit_bind += list->xfer_entry.same_bind(rbr_entry);
+            } else {
+                ++x.hit;
+                x.cmds_in_hit += static_cast<size_t>(commands_end - commands_begin);
+                x.draws_in_hit += state_.draw_count - rbr_draws0;
+            }
+            if (current) {
+                list->xfer_entry = rbr_entry;
+                list->xfer_seen = true;
+            }
+        }
     }
     if (memo_on) {
         auto& st = dl_memo_stats_;
@@ -4197,15 +4277,17 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         });
     runtime.register_handler(
         "gx2", "GX2QueryBeginConditionalRender",
-        [queries](CPUContext& cpu, GuestMemory&) {
+        [this, queries](CPUContext& cpu, GuestMemory&) {
             queries->suppress = (cpu.gpr[3] == 0 || cpu.gpr[3] == 2) &&
                                 cpu.gpr[6] != 0 && queries->empty.contains(cpu.gpr[4]);
+            query_suppress_ = queries->suppress;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2QueryEndConditionalRender",
-        [queries](CPUContext&, GuestMemory&) {
+        [this, queries](CPUContext&, GuestMemory&) {
             queries->suppress = false;
+            query_suppress_ = false;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -4656,6 +4738,12 @@ runtime.register_handler(
             }
             if ((dl_memo_mode_ != kDlMemoOff || gx2gate::word_level() >= 2) && state_.swap_count % 300 == 0)
                 dl_memo_report();
+            if (rbr_ && state_.swap_count % 300 == 0) {
+                const std::string lines = rbr_->report(state_.swap_count,
+                    static_cast<double>(state_.swap_count - rbr_last_swap_));
+                rbr_last_swap_ = state_.swap_count;
+                std::fputs(lines.c_str(), stderr);
+            }
             // nxrerec: re-record barriers per frame, waited vs orphaned.
             if (rerecord_orphan_ && render_live_ && state_.swap_count % 300 == 0) {
                 std::fprintf(stderr,
@@ -7805,6 +7893,14 @@ void Gx2Runtime::state_io(state::Archive& ar) {
                 for (auto& c : v) fix(c);
     }
     if (list_index_) list_index_->entries = {};
+    // nxrbr0: identities and remembered state belong to the replaced lists.
+    for (auto& [address, list] : recorded_display_lists_) {
+        list.rec_id = 0;
+        list.xfer_static = 0;
+        list.xfer_seen = false;
+    }
+    if (rbr_) rbr_->sites.clear();
+    query_suppress_ = false;
     for (auto& l : lazy_scan_) l = LazyScan{};
     // Guest time: Machine::state_io restores it and re-ties a running clock tie ("clock").
 }

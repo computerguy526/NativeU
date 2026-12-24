@@ -36,6 +36,8 @@ inline constexpr Word kWords[] = {
     {"uni_inplace", "NWIIU_NX_UNIFORM_INPLACE"},  // nxL1A
     {"sparse_nohash", "NWIIU_NX_UNIFORM_SPARSE_NOHASH"},  // nxL1A
     {"shader_bulk", "NWIIU_NX_SHADER_BULK"},  // nxF3a
+    {"dl_xfer", "NWIIU_NX_DL_XFER"},  // nxrbr0
+    {"draw_packet", "NWIIU_NX_DRAW_PACKET"},  // nxrbr0
     {"splash", "NWIIU_SPLASH"},
     {"target_fps", "NWIIU_NX_TARGET_FPS"},
     {"audio", "NWIIU_NX_AUDIO"},
