@@ -416,6 +416,10 @@ thread_local uint64_t t_rec_thread_id = 0;
 // fableF2 NWIIU_GX2_SEG: 0 = off, 1 = on, 2 = check (set by run_host_threads; needs the draw tier).
 std::atomic<int> g_gx2_seg{0};
 std::atomic<uint32_t> g_last_gated_thread{0}, g_last_gated_pc{0};
+// nxgx2cap NWIIU_NX_GX2_OFFGATE (gx2_gate.h): set by run_host_threads with g_gx2_active.
+std::atomic<bool> g_gx2_offgate{false};
+std::atomic<uint64_t> g_offgate_takes{0}, g_offgate_trades{0}, g_offgate_pm4{0};
+uint64_t g_offgate_line[3] = {};  // census line: totals at the last line (census writer only)
 void gx2_lock() {
     if (t_gx2_depth++ == 0) gx2_lock_object().lock();
 }
@@ -469,6 +473,12 @@ uint32_t seg_last_gated_thread() { return g_last_gated_thread.load(std::memory_o
 uint32_t seg_last_gated_pc() { return g_last_gated_pc.load(std::memory_order_relaxed); }
 thread_local uint8_t t_rec = 0;
 uint64_t rec_fallbacks() { return g_rec_fallback.load(std::memory_order_relaxed); }
+bool offgate_active() { return g_gx2_offgate.load(std::memory_order_relaxed); }
+uint64_t offgate_takes() { return g_offgate_takes.load(std::memory_order_relaxed); }
+uint64_t offgate_trades() { return g_offgate_trades.load(std::memory_order_relaxed); }
+uint64_t offgate_pm4() { return g_offgate_pm4.load(std::memory_order_relaxed); }
+void note_offgate_trade() { g_offgate_trades.fetch_add(1, std::memory_order_relaxed); }
+void note_offgate_pm4() { g_offgate_pm4.fetch_add(1, std::memory_order_relaxed); }
 uint64_t rec_unwrapped() { return g_rec_unwrapped.load(std::memory_order_relaxed); }
 uint64_t rec_slot_foreign() { return g_rec_slot_foreign.load(std::memory_order_relaxed); }
 bool escalate_rec_to_big() {
@@ -512,6 +522,13 @@ struct Machine::HostThreads final : HleGate {
                 took = 2;
                 gx2_lock();
                 if (gatecost::on()) gatecost::note_gx2_own();
+            } else if (kind == gx2gate::kOffgate && t_depth == 0 &&
+                       g_gx2_offgate.load(std::memory_order_relaxed)) {
+                // nxgx2cap: End / Copy of any thread on the GX2 lock alone; the handler trades up
+                // (escalate) for the parts that need the big gate.
+                took = 2;
+                gx2_lock();
+                g_offgate_takes.fetch_add(1, std::memory_order_relaxed);
             } else {
                 took = 3;
                 big.lock();
@@ -1709,6 +1726,15 @@ void Machine::host_worker(uint32_t worker) {
                                           static_cast<unsigned long long>(g_rec_slot_foreign.load()));
                             line += buf;
                         }
+                        if (g_gx2_offgate.load(std::memory_order_relaxed)) {
+                            const uint64_t now[3] = {g_offgate_takes.load(), g_offgate_trades.load(),
+                                                     g_offgate_pm4.load()};
+                            std::snprintf(buf, sizeof buf, " offgate=take:%.1f,trade:%.1f,pm4:%.1f",
+                                          (now[0] - g_offgate_line[0]) / f, (now[1] - g_offgate_line[1]) / f,
+                                          (now[2] - g_offgate_line[2]) / f);
+                            for (int i = 0; i < 3; ++i) g_offgate_line[i] = now[i];
+                            line += buf;
+                        }
                     }
                     if (auto hook = gatecost::extra_hook()) line += hook(frames);
                     line += schedphase::take_line(frames, sched_ns);
@@ -1818,6 +1844,14 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             g_gx2_rec.store(want_gx2 && cache ? want_rec : 0, std::memory_order_relaxed);
             for (auto& slot : g_rec_slot_thread) slot.store(0, std::memory_order_relaxed);  // new host threads
             // fableF2 SEG: needs the draw tier active (live render thread).
+            // nxgx2cap OFFGATE: needs the GX2 gate (own or draw) with the import cache.
+            const bool want_offgate = gx2gate::offgate_word();
+            g_gx2_offgate.store(want_offgate && want_gx2 && cache, std::memory_order_relaxed);
+            if (want_offgate)
+                std::fprintf(stderr, "nxgx2offgate: offgate=%d%s\n", g_gx2_offgate.load() ? 1 : 0,
+                             g_gx2_offgate.load() ? ""
+                                                  : " (refused: needs NWIIU_GX2_GATE=own|draw and the "
+                                                    "NWIIU_GX2_LEAN import cache)");
             const int want_seg = gx2gate::seg_word();
             g_gx2_seg.store(g_gx2_draw.load() ? want_seg : 0, std::memory_order_relaxed);
             if (want_seg != 0 && !g_gx2_draw.load())

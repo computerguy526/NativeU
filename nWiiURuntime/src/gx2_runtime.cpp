@@ -3345,6 +3345,18 @@ void Gx2Runtime::refresh_prepared_replay() {
     }
 }
 
+int Gx2Runtime::pm4_copy_would_issue(uint32_t list, uint32_t size, uint32_t pc) {
+    static const bool enabled = NWII_CACHED_GETENV("NWIIU_DL_PATCH_SHADERS") != nullptr;
+    if (!enabled) return 1;
+    // the same words apply_patched_shader_list decodes (read_bytes = the plan path's read; read32 per word gives
+    // the same host-endian words), and the same pure decode
+    const uint32_t bytes = size & ~3u;
+    std::vector<uint8_t> raw(bytes);
+    memory_.read_bytes(list, raw, pc);
+    const pm4::DecodedList decoded = pm4::decode_list(pm4::words_from_be_bytes(raw));
+    return decoded.uniform_blocks.empty() && decoded.ctx.empty() ? 0 : 2;
+}
+
 bool Gx2Runtime::list_needs_big_gate(const std::vector<RecordedDisplayListCommand>& commands) {
     // 1 = own / draw tier (GX2 lock is enough), 2 = needs the big gate. A nested list call is 2:
     // its target is only known at replay time, when the gate can no longer be traded.
@@ -5763,10 +5775,6 @@ runtime.register_handler(
         [this, apply_patched_shader_list](CPUContext& cpu, GuestMemory&) {
             memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                    MemoryAccess::read);
-            {
-                CPUContext issue = cpu;
-                apply_patched_shader_list(issue);
-            }
             // NWIIU_DL_COPY_REPLAY=1: GX2CopyDisplayList copies the list's
             // commands into the current command stream (Cemu GX2_Command.cpp),
             // so a list we recorded from GX2 calls runs like GX2CallDisplayList.
@@ -5774,6 +5782,29 @@ runtime.register_handler(
                 const char* v = NWII_CACHED_GETENV("NWIIU_DL_COPY_REPLAY");
                 return v != nullptr && v[0] == '1';
             }();
+            // nxgx2cap NWIIU_NX_GX2_OFFGATE: this call may hold only the GX2 lock (gx2_gate.h). Appending a
+            // recorded list into this core's recording needs nothing else; the PM4 patch needs the big gate
+            // only when the buffer decodes to something (pure decode first), the copy-replay always.
+            bool patch = true;
+            if (gx2gate::offgate_active()) {
+                const bool append = copy_replay && current_display_list().active &&
+                                    find_list(cpu.gpr[3]) != nullptr;
+                bool trade = !append;
+                const int pm4 = append ? pm4_copy_would_issue(cpu.gpr[3], cpu.gpr[4], cpu.pc) : 2;
+                if (append && pm4 == 2) {
+                    trade = true;
+                    gx2gate::note_offgate_pm4();
+                }
+                if (trade && gx2gate::escalate_to_big()) gx2gate::note_offgate_trade();
+                // pm4 0: the decode found nothing to issue, so apply_patched_shader_list would return before any
+                // effect; the append below runs on the GX2 lock alone. 1: only its hint counter (no gate needed).
+                patch = trade || pm4 == 1;
+                if (gx2gate::offgate_skip_pm4_for_test().load(std::memory_order_relaxed)) patch = false;
+            }
+            if (patch) {
+                CPUContext issue = cpu;
+                apply_patched_shader_list(issue);
+            }
             auto* list = copy_replay ? find_list(cpu.gpr[3]) : nullptr;
             if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLCOPY address=%08X size=%u recorded=%u recording=%u\n",
@@ -6025,6 +6056,9 @@ runtime.register_handler(
                 display_list.profiling = false;
                 commands.clear();
                 if (machine_ != nullptr) {
+                    // nxgx2cap OFFGATE: entered on the GX2 lock alone; the table work is done, the unpin
+                    // (scheduler state) takes the big gate (GX2 lock released first; no-op trade otherwise).
+                    if (gx2gate::offgate_active() && gx2gate::escalate_to_big()) gx2gate::note_offgate_trade();
                     machine_->unpin_current_core();
                 }
             }

@@ -1088,6 +1088,10 @@ private:
     // nxL3: gx2gate kind per recordable handler (index = command - 1), for gate_big.
     std::vector<uint8_t> display_list_gate_kind_;
     bool list_needs_big_gate(const std::vector<RecordedDisplayListCommand>& commands);
+    // nxgx2cap OFFGATE: what GX2CopyDisplayList's PM4 shader patch (apply_patched_shader_list) would do with the
+    // guest buffer: 0 = nothing (the decode holds no uniform block and no context register: it returns before any
+    // effect), 1 = only the NWIIU_DL_PATCH_SHADERS-unset hint (no gate needed), 2 = issues commands (big gate).
+    int pm4_copy_would_issue(uint32_t list, uint32_t size, uint32_t pc);
     bool rerecord_orphan_{};
     uint64_t stat_rerecord_orphans_{0};
     uint64_t stat_rerecord_waits_{0};
