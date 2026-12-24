@@ -506,6 +506,9 @@ target_include_directories(frame_log_test PRIVATE include ../nWiiUAnalyzer/tests
 target_link_libraries(frame_log_test PRIVATE Threads::Threads)
 add_test(NAME frame_log_test COMMAND frame_log_test)
 
+add_executable(snap_targets_test tests/snap_targets_test.cpp)
+target_include_directories(snap_targets_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME snap_targets_test COMMAND snap_targets_test)
 add_executable(render_thread_test tests/render_thread_test.cpp)
 target_include_directories(render_thread_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME render_thread_test COMMAND render_thread_test)

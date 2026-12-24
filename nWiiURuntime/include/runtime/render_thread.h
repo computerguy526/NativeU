@@ -766,6 +766,18 @@ public:
     const uint8_t* slot_bytes_at(uint64_t view_offset) const {
         return storage_ + (view_offset - base_offset_);
     }
+    // NWIIU_NX_SNAP_TARGETS: reference the slot at `view_offset` again (from an earlier get()) without a
+    // lookup. True when the slot is not on the free list and its bytes equal `live` now: it is then pinned
+    // to `ticket` like a get() hit (not written before that ticket completes) and stays mapped this frame.
+    bool pin(uint64_t view_offset, const uint8_t* live, uint32_t size, uint64_t ticket) {
+        const uint64_t n = (view_offset - base_offset_) / kStride;
+        if (view_offset < base_offset_ || n >= meta_.size() || size > kStride) return false;
+        Meta& m = meta_[static_cast<size_t>(n)];
+        if (m.free || std::memcmp(slot(static_cast<uint32_t>(n)), live, size) != 0) return false;
+        m.last_ticket = ticket;
+        m.frame = frame_;
+        return true;
+    }
     size_t mapped() const { return used_; }
     size_t free_slots() const { return free_.size(); }
     size_t retired_slots() const { return retired_.size(); }
@@ -784,6 +796,7 @@ private:
     struct Meta {
         uint64_t last_ticket{};
         uint64_t frame{~uint64_t{0}};
+        bool free{true};
     };
     uint8_t* slot(uint32_t i) { return storage_ + size_t{i} * kStride; }
     uint64_t offset(uint32_t i) const { return base_offset_ + uint64_t{i} * kStride; }
@@ -819,6 +832,7 @@ private:
         if (free_.empty()) {
             for (size_t i = 0; i < retired_.size();) {
                 if (meta_[retired_[i]].last_ticket <= completed) {
+                    meta_[retired_[i]].free = true;
                     free_.push_back(retired_[i]);
                     retired_[i] = retired_.back();
                     retired_.pop_back();
@@ -830,6 +844,7 @@ private:
         if (free_.empty()) return kNone;
         const uint32_t n = free_.back();
         free_.pop_back();
+        meta_[n].free = false;
         return n;
     }
 
@@ -858,9 +873,11 @@ public:
     // Use a bit per range for ordinary draws. Reserve the interval sort
     // for draws with more than 64 ranges. Without scratch, keep the
     // linear reference path used by verification and tests.
+    // `extra` (NWIIU_NX_SNAP_TARGETS): a few more ranges over the same base, searched after `ranges` and
+    // kept out of the page bits / interval sort. Any range covering an address holds its queue-time bytes.
     SnapView(const SnapRange* ranges, size_t count, const uint8_t* base,
-             std::vector<Sorted>* scratch = nullptr)
-        : ranges_(ranges), count_(count), base_(base) {
+             std::vector<Sorted>* scratch = nullptr, const SnapRange* extra = nullptr, size_t extra_count = 0)
+        : ranges_(ranges), count_(count), base_(base), extra_(extra), extra_count_(extra_count) {
         if (scratch == nullptr || count <= 4) return;
         // Local to the consumer's pair of views. No per-ring-slot storage.
         if (count <= 64) {
@@ -895,7 +912,7 @@ public:
         }
         sorted_ = scratch->data();
     }
-    bool empty() const { return count_ == 0; }
+    bool empty() const { return count_ == 0 && extra_count_ == 0; }
     // A failed find() only excludes full coverage. Even one captured
     // word in the middle of a program precludes a bulk live shader read.
     bool overlaps(uint32_t address, uint64_t size) const {
@@ -907,17 +924,34 @@ public:
             if (r.size && r.address < end && uint64_t{r.address} + r.size > address)
                 return true;
         }
-        return false;
+        return extra_overlaps(address, end);
     }
     // True when no captured range covers any byte of [address, address + size).
     // nxF3a: a range inside the cached gap is answered without the linear scan.
     bool clear_of(uint32_t address, uint64_t size) const {
-        if (size && address >= gap_begin_ && address + size <= gap_end_) return true;
+        // the cached gap is a gap of `ranges` only
+        if (size && address >= gap_begin_ && address + size <= gap_end_)
+            return !extra_overlaps(address, uint64_t{address} + size);
         return !overlaps(address, size);
     }
     // index of the range that served the last successful find()
     size_t last() const { return last_; }
     const uint8_t* find(uint32_t address, uint64_t size) const {
+        if (const uint8_t* p = find_ranges(address, size)) return p;
+        for (size_t i = 0; i < extra_count_; ++i)
+            if (const uint8_t* p = in(extra_[i], address, size)) return p;
+        return nullptr;
+    }
+
+private:
+    bool extra_overlaps(uint64_t address, uint64_t end) const {
+        for (size_t i = 0; i < extra_count_; ++i) {
+            const auto& r = extra_[i];
+            if (r.size && r.address < end && uint64_t{r.address} + r.size > address) return true;
+        }
+        return false;
+    }
+    const uint8_t* find_ranges(uint32_t address, uint64_t size) const {
         if (count_ == 0) return nullptr;
         // sequential word reads hit the same range: try the last hit first
         if (const uint8_t* p = in(ranges_[last_], address, size)) return p;
@@ -985,6 +1019,8 @@ private:
     const SnapRange* ranges_{};
     size_t count_{};
     const uint8_t* base_{};
+    const SnapRange* extra_{};
+    size_t extra_count_{};
     static constexpr unsigned kPageShift = 10;
     static size_t bucket(uint32_t page) { return (page ^ (page >> 6)) & 63u; }
     std::optional<std::array<uint64_t, 64>> pages_;
