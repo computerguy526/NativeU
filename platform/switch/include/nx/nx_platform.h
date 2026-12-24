@@ -86,6 +86,7 @@ void log_thread_table(const char* when);
 void promote_guest_after_first_swap();
 uint32_t guest_thread_handle();
 uint32_t render_thread_handle();
+uint32_t c0_thread_handle();  // nxc0prof: Cafe core 0 worker (0 = cooperative / not started)
 // nxproxy: Switch SD-card cost model (NWIIU_NX_SD_MODEL=census|1, nx/sd_model.h, nx_sd_model.cpp). install() wraps the
 // sdmc devoptab (from ctor101, right after env.txt); report() logs the per-thread-role census (every 300 swaps, at exit).
 void sd_model_install();

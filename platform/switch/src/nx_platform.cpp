@@ -14,6 +14,7 @@
 #include "nx/usb_log.h"
 #include "nx/thread_plan.h"
 #include "nx/lock_census.h"
+#include "nx/prof_hist.h"
 #include "runtime/thread_role.h"
 #include "runtime/guest_cores.h"
 #include "runtime/guest_cores_policy.h"
@@ -705,6 +706,7 @@ threadplan::Table<48> g_table;
 threadplan::Plan g_plan = threadplan::Plan::standard;  // nxcore3: applied placement plan (NWIIU_NX_PLAN)
 std::atomic<Handle> g_guest_handle{INVALID_HANDLE};
 std::atomic<Handle> g_render_handle{INVALID_HANDLE};
+std::atomic<Handle> g_c0_handle{INVALID_HANDLE};  // nxc0prof: the Cafe core 0 worker (profiler)
 
 threadplan::Kind kind_of(nwii::runtime::threadrole::Role role) {
     using nwii::runtime::threadrole::Role;
@@ -821,6 +823,7 @@ void promote_guest_after_first_swap() {
 
 Handle guest_thread_handle() { return g_guest_handle.load(); }
 Handle render_thread_handle() { return g_render_handle.load(); }
+Handle c0_thread_handle() { return g_c0_handle.load(); }
 // multicore: NWIIU_GUEST_CORES=2|3 runs one host worker per Cafe core; pin it (guest_cores.h host_core_for). The
 // worker keeps the default libnx priority (0x3B, the only time-sliced level).
 namespace {
@@ -845,6 +848,7 @@ void guest_core_hook(uint32_t cafe_core) {
     }
     if (want >= 0) svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(want));
     if (cafe_core == 1) g_guest_handle.store(threadGetCurHandle());
+    if (prof::is_c0_worker(cafe_core)) g_c0_handle.store(threadGetCurHandle());
     s32 prio = -1;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     u64 tid = 0;
