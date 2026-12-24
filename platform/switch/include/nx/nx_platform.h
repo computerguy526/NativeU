@@ -49,6 +49,11 @@ struct WindowStats {
     uint64_t backing_reserved{};
     bool on_touch{};
     uint64_t granule{};  // nxwindow: commit granule bytes
+    // nxfaultheap: commit policy hybrid; host-only ranges (memory_commit.h): their size and the committed granule
+    // bytes that overlap them (granules straddling a range edge count whole).
+    bool hybrid{};
+    uint64_t host_only_bytes{};
+    uint64_t host_only_committed{};
 };
 
 // Policy for the next window reservation (NWIIU_NX_WINDOW=none|lazy|eager, read by mmap()).

@@ -953,13 +953,16 @@ void run_title(void*) {
                 // nxmem: backend (phys/codemem/none), code-memory pieces, heap slab bytes held for the window
                 // (backing = inside heap_arena: window bytes are heap bytes on the codemem backend).
                 nx::log("nxm4: heap arena=%u MiB free_in_arena=%u MiB window_committed=%llu MiB window=%s/%s pieces=%llu "
-                        "backing=%llu MiB granule=%lluK",
+                        "backing=%llu MiB granule=%lluK host_only=%llu/%llu MiB",
                         static_cast<unsigned>(mi.arena) >> 20, static_cast<unsigned>(mi.fordblks) >> 20,
                         static_cast<unsigned long long>(ws.committed_bytes >> 20),
-                        ws.base == 0 ? "none" : (ws.codemem ? "codemem" : "phys"), ws.on_touch ? "touch" : "map",
+                        ws.base == 0 ? "none" : (ws.codemem ? "codemem" : "phys"),
+                        ws.on_touch ? "touch" : ws.hybrid ? "hybrid" : "map",
                         static_cast<unsigned long long>(ws.pieces),
                         static_cast<unsigned long long>(ws.backing_reserved >> 20),
-                        static_cast<unsigned long long>(ws.granule >> 10));
+                        static_cast<unsigned long long>(ws.granule >> 10),
+                        static_cast<unsigned long long>(ws.host_only_committed >> 20),
+                        static_cast<unsigned long long>(ws.host_only_bytes >> 20));
                 nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
                         (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
                         (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,

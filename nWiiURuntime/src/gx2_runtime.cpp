@@ -1,6 +1,7 @@
 #include "runtime/gx2_gate.h"
 #include "runtime/cheats.h"
 #include "runtime/memory_watch.h"
+#include "runtime/memory_commit.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/frame_log.h"
 #include "runtime/gx2_clear_fill.h"
@@ -2043,6 +2044,10 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
                                kDisplayListReplayScratchSize, 0,
                                MemoryAccess::write);
     } catch (const GuestFault&) {
+        // nxfaultheap: only host code (replay, GX2 handlers, the renderer) dereferences the scratch, through
+        // GuestMemory's checked paths. Under NWIIU_NX_WINDOW_COMMIT=hybrid it is backed as the bump cursor reaches
+        // it instead of 256 MiB at map() (memory_commit.h; no effect under map / touch / no hook).
+        declare_host_only_range(kDisplayListReplayScratch, kDisplayListReplayScratchSize);
         memory_.map(kDisplayListReplayScratch, kDisplayListReplayScratchSize,
                     {true, true, false});
     }

@@ -37,8 +37,43 @@ thread_local bool t_fault_marking = false;
 bool fault_on() { return fault::g_fault_mode.load(std::memory_order_relaxed); }
 // nxmem memory_commit.h: platform hook that backs arena ranges (Horizon). Default: none (Mac, Linux, tests).
 ArenaCommitHooks g_commit_hooks{};
-bool commit_on_touch() {
-    return g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::touch;
+// nxfaultheap: host-only ranges (memory_commit.h), sorted, non-overlapping. Written at start-up only; readers load
+// the count with acquire (entries are stored before the count is published).
+GuestRange g_host_only[kMaxHostOnlyRanges]{};
+std::atomic<size_t> g_host_only_n{0};
+bool overlaps_host_only(uint64_t address, uint64_t size) {
+    const size_t n = g_host_only_n.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t lo = g_host_only[i].address, hi = lo + g_host_only[i].size;
+        if (address < hi && lo < address + size) return true;
+    }
+    return false;
+}
+bool hybrid_policy() {
+    return g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::hybrid;
+}
+// Policy touch everywhere, or policy hybrid inside a host-only range: [address, address + size) is backed on use.
+bool commit_on_touch(uint64_t address, uint64_t size) {
+    if (g_commit_hooks.commit == nullptr) return false;
+    if (g_commit_hooks.policy == ArenaCommitPolicy::touch) return true;
+    return g_commit_hooks.policy == ArenaCommitPolicy::hybrid && size != 0 && overlaps_host_only(address, size);
+}
+// Calls fn(lo, size) for the parts of [address, address + size) outside (want_host_only = false) or inside (true)
+// the host-only ranges, in address order.
+template <class Fn>
+void split_host_only(uint64_t address, uint64_t size, bool want_host_only, Fn&& fn) {
+    const uint64_t end = address + size;
+    uint64_t at = address;
+    const size_t n = g_host_only_n.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n && at < end; ++i) {
+        const uint64_t lo = std::max<uint64_t>(g_host_only[i].address, at);
+        const uint64_t hi = std::min<uint64_t>(uint64_t{g_host_only[i].address} + g_host_only[i].size, end);
+        if (lo >= hi) continue;
+        if (!want_host_only && lo > at) fn(at, lo - at);
+        if (want_host_only) fn(lo, hi - lo);
+        at = hi;
+    }
+    if (!want_host_only && at < end) fn(at, end - at);
 }
 // Backs guest bytes [address, address + size) of the arena at `arena` (attribute table first) or throws.
 void commit_guest(uint8_t* arena, uint64_t address, uint64_t size) {
@@ -199,6 +234,44 @@ NWII_FORCE_INLINE bool legacy_fast(const std::atomic<uint8_t>* perms, const std:
 }  // namespace
 
 void set_arena_commit_hooks(const ArenaCommitHooks& hooks) { g_commit_hooks = hooks; }
+
+bool declare_host_only_range(uint32_t address, uint64_t size) {
+    const uint64_t end = uint64_t{address} + size;
+    if (size == 0 || end > (uint64_t{1} << 32)) return false;
+    size_t n = g_host_only_n.load(std::memory_order_acquire);
+    GuestRange next[kMaxHostOnlyRanges + 1];
+    size_t m = 0;
+    uint64_t lo = address, hi = end;
+    bool placed = false;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t a = g_host_only[i].address, b = a + g_host_only[i].size;
+        if (b < lo || a > hi) {  // disjoint and not touching
+            if (!placed && a > hi) {
+                next[m++] = {static_cast<uint32_t>(lo), hi - lo};
+                placed = true;
+            }
+            next[m++] = g_host_only[i];
+        } else {  // overlapping or adjacent: merge into the new range
+            lo = std::min(lo, a);
+            hi = std::max(hi, b);
+        }
+    }
+    if (!placed) next[m++] = {static_cast<uint32_t>(lo), hi - lo};
+    if (m > kMaxHostOnlyRanges) return false;
+    for (size_t i = 0; i < m; ++i) g_host_only[i] = next[i];
+    g_host_only_n.store(m, std::memory_order_release);
+    return true;
+}
+
+bool host_only_overlaps(uint32_t address, uint64_t size) { return size != 0 && overlaps_host_only(address, size); }
+
+size_t host_only_ranges(GuestRange* out, size_t max) {
+    const size_t n = g_host_only_n.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n && i < max; ++i) out[i] = g_host_only[i];
+    return n;
+}
+
+void clear_host_only_ranges() { g_host_only_n.store(0, std::memory_order_release); }
 const ArenaCommitHooks& arena_commit_hooks() { return g_commit_hooks; }
 
 GmemMode GuestMemory::mode_from_env() {
@@ -320,6 +393,9 @@ void GuestMemory::map(uint32_t address, uint32_t size,
     // nxm1/nxmem: policy map backs the whole mapping now (Horizon window); policy touch backs it on first use.
     if (arena_ != nullptr && g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::map) {
         commit_guest(arena_, address, size);
+    } else if (arena_ != nullptr && hybrid_policy()) {
+        // nxfaultheap: policy hybrid backs the mapping except its host-only parts (those follow policy touch).
+        split_host_only(address, size, false, [&](uint64_t lo, uint64_t bytes) { commit_guest(arena_, lo, bytes); });
     }
     // nxfault: the marking needs the permissions below; done after the permission loop (fault_marked).
     const bool fault_mark = fault_on() && arena_ != nullptr;
@@ -383,10 +459,22 @@ bool GuestMemory::visit_bytes<fault::FaultMapped>(uint32_t address, uint64_t siz
     if (g_commit_hooks.policy == ArenaCommitPolicy::map) {
         return visit_bytes(address, size, 0, fault::FaultCommitted{});
     }
-    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
-    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
-        if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) != 0) self->touch_page(static_cast<uint32_t>(pg));
+    const auto touched_only = [&](uint64_t lo, uint64_t bytes) {
+        const uint64_t last = (lo + bytes - 1) >> 12;
+        for (uint64_t pg = lo >> 12; pg <= last; ++pg) {
+            if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) != 0)
+                self->touch_page(static_cast<uint32_t>(pg));
+        }
+    };
+    if (g_commit_hooks.policy == ArenaCommitPolicy::hybrid) {
+        // nxfaultheap: committed parts as policy map, host-only parts as policy touch.
+        split_host_only(address, size, false, [&](uint64_t lo, uint64_t bytes) {
+            visit_bytes(static_cast<uint32_t>(lo), bytes, 0, fault::FaultCommitted{});
+        });
+        split_host_only(address, size, true, touched_only);
+        return true;
     }
+    touched_only(address, size);
     return true;
 }
 
@@ -456,9 +544,20 @@ bool GuestMemory::visit_bytes<fault::FaultActivate>(uint32_t, uint64_t, uint32_t
         for (const Mapping& m : mappings) visit_bytes(m.address, m.size, 0, fault::FaultMapped{});
         return true;
     }
+    uint64_t pg_lo = 0, pg_hi = uint64_t{1} << 20;
+    if (g_commit_hooks.policy == ArenaCommitPolicy::hybrid) {
+        // nxfaultheap: the committed parts of every mapping as policy map; then the host-only ranges as policy
+        // touch below (granules already backed by an earlier first use are marked whole).
+        for (const Mapping& m : mappings) visit_bytes(m.address, m.size, 0, fault::FaultMapped{});
+        GuestRange r[kMaxHostOnlyRanges];
+        const size_t n = std::min(host_only_ranges(r, kMaxHostOnlyRanges), kMaxHostOnlyRanges);
+        if (n == 0) return true;
+        pg_lo = r[0].address >> 12;
+        pg_hi = (uint64_t{r[n - 1].address} + r[n - 1].size + kPageSize - 1) >> 12;
+    }
     // Policy touch: every granule holding a touched page is backed; mark the rest of it.
     uint64_t granule = g_commit_hooks.granule != 0 ? g_commit_hooks.granule : uint64_t{2} << 20;
-    for (uint64_t pg = 0; pg < (uint64_t{1} << 20); ++pg) {
+    for (uint64_t pg = pg_lo; pg < pg_hi; ++pg) {
         if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) == 0) continue;
         visit_bytes(static_cast<uint32_t>(pg << 12), kPageSize, 0, fault::FaultCommitted{});
         const uint64_t next = ((kAttrBytes + (pg << 12)) / granule + 1) * granule;  // first page of the next granule
@@ -553,7 +652,7 @@ void GuestMemory::validate_slow(uint32_t address, uint32_t width, uint32_t pc,
                                 MemoryAccess access) const {
     check(address, width, pc, access);
     // nxmem: the caller dereferences the arena next; back the bytes first (policy touch).
-    if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
+    if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch(address, width)) {
         commit_guest(arena_, address, width);
         if (fault_on()) visit_bytes(address, width, 0, fault::FaultCommitted{});  // nxfault
     }
@@ -603,7 +702,7 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
         current = std::min(end, mapping_end);
         if (current == end) {
             // nxmem: the range is valid and the caller dereferences the arena next (policy touch: back it).
-            if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
+            if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch(address, size)) {
                 commit_guest(arena_, address, size);
                 if (fault_on()) visit_bytes(address, size, 0, fault::FaultCommitted{});  // nxfault
             }
@@ -708,7 +807,8 @@ int GuestMemory::miss_class(uint32_t address, uint32_t width, bool write) const 
 
 void GuestMemory::touch_page(uint32_t page_index) {
     // nxmem: a touched page is dereferenced through the arena from now on (fast bits, page()): back it first.
-    if (commit_on_touch() && !t_fault_marking && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0) {
+    if (!t_fault_marking && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0 &&
+        commit_on_touch(uint64_t{page_index} << 12, kPageSize)) {
         commit_guest(arena_, uint64_t{page_index} << 12, kPageSize);
         if (fault_on()) visit_bytes(page_index << 12, kPageSize, 0, fault::FaultCommitted{});  // nxfault
     }

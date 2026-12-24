@@ -118,10 +118,21 @@ message(STATUS "nx translator stamp ${NX_TRANSLATOR_STAMP}")
 # nxkit2: libnx heap size in MiB (default 1024 in nx_platform.cpp). The NRO kit is built with 2304: an NRO has no
 # system resource, so no guest window; the guest memory falls back to the heap (heap_in_use ~600 MiB at start, ~900+ at
 # swap 2700 with the 1024 MiB heap -> bad_alloc). Under hbmenu the loader's heap override ignores it (all memory).
-set(NWIIU_NX_HEAP_MB "" CACHE STRING "libnx heap MiB (empty = source default 1024)")
-if(NWIIU_NX_HEAP_MB)
+# nxfaultheap: "all" (or 0) = libnx sizes the heap itself from the free process memory (svcGetInfo total - used - 2 MiB,
+# libnx __libnx_initheap with __nx_heap_size 0), i.e. what hbloader's override gives on hardware. A fixed 2304 left
+# ~420 MiB of Ryujinx's 3285 MiB pool unused while the code-memory window (allocated from the heap) ran out of heap.
+set(NWIIU_NX_HEAP_MB "" CACHE STRING "libnx heap MiB (empty = source default 1024; all or 0 = all free memory)")
+if(NOT "${NWIIU_NX_HEAP_MB}" STREQUAL "")
+    set(NX_HEAP_MB_DEF "${NWIIU_NX_HEAP_MB}")
+    if(NX_HEAP_MB_DEF STREQUAL "all")
+        set(NX_HEAP_MB_DEF 0)
+    endif()
+    if(NOT NX_HEAP_MB_DEF MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "NWIIU_NX_HEAP_MB must be a number of MiB or all, not '${NWIIU_NX_HEAP_MB}'")
+    endif()
+    message(STATUS "nx libnx heap MiB ${NX_HEAP_MB_DEF} (0 = all free memory)")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp PROPERTIES COMPILE_DEFINITIONS
-        "NWIIU_NX_HEAP_MB=${NWIIU_NX_HEAP_MB}")
+        "NWIIU_NX_HEAP_MB=${NX_HEAP_MB_DEF}")
 endif()
 # nxperf: nu/yoshi-best compresses shader cache entries with zstd (runtime/zcache.cpp). devkitPro's switch-zstd package
 # could not be installed without root on b1, so: -DNWIIU_NX_ZSTD_ROOT=<dir with include/zstd.h zdict.h and lib/libzstd.a>

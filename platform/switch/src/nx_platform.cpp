@@ -25,6 +25,7 @@ extern "C" char __start__;  // nxgate census offsets
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -40,6 +41,8 @@ extern "C" char __start__;  // nxgate census offsets
 #define NWIIU_NX_HEAP_MB 1024
 #endif
 // libnx sizes its heap from this before main(); the rest of the process pool backs the guest window.
+// nxfaultheap: 0 (cmake NWIIU_NX_HEAP_MB=all) = libnx takes all free process memory but 2 MiB (hbloader's override
+// does the same on hardware); the code-memory window is carved out of the heap, so it gets everything too.
 extern "C" {
 size_t __nx_heap_size = size_t{NWIIU_NX_HEAP_MB} << 20;
 alignas(16) u8 __nx_exception_stack[0x10000];
@@ -71,6 +74,7 @@ struct Window {
     // nxmem: code-memory backend (an NRO without a system resource)
     bool codemem{};
     bool on_touch{};
+    bool hybrid{};  // nxfaultheap: NWIIU_NX_WINDOW_COMMIT=hybrid
     Handle proc{INVALID_HANDLE};
     std::unique_ptr<Slab> slab;
     std::vector<CodeMemPiece> pieces;
@@ -95,8 +99,29 @@ bool map_physical(uintptr_t address, uint64_t size) {
 }
 
 // nxmem: back [address, address + size) (granule multiples) with zeroed heap memory aliased as code memory, RW.
+// nxfaultheap: in as many pieces as the slab hands out (take_some uses a slab's tail before opening a new slab). If a
+// later piece fails, the pieces of this call are unmapped again (their heap bytes stay with the slab), so the caller
+// sees all or nothing and may retry.
+bool map_codemem_piece(uintptr_t address, uint64_t size, uint64_t* got);
 bool map_codemem(uintptr_t address, uint64_t size) {
-    uint8_t* src = g_window.slab->take(size);
+    const size_t first_piece = g_window.pieces.size();
+    for (uint64_t done = 0; done < size;) {
+        uint64_t got = 0;
+        if (!map_codemem_piece(address + done, size - done, &got)) {
+            while (g_window.pieces.size() > first_piece) {
+                const CodeMemPiece p = g_window.pieces.back();
+                svcUnmapProcessCodeMemory(g_window.proc, p.dst, p.src, p.bytes);
+                g_window.pieces.pop_back();
+            }
+            return false;
+        }
+        done += got;
+    }
+    return true;
+}
+bool map_codemem_piece(uintptr_t address, uint64_t size, uint64_t* got) {
+    uint8_t* src = g_window.slab->take_some(size, got);
+    size = *got;
     if (src == nullptr) {
         g_window.last_rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         g_window.commit_failures.fetch_add(1, std::memory_order_relaxed);
@@ -180,7 +205,9 @@ bool arena_commit_hook(void* address, uint64_t bytes);
 void install_commit_hooks() {
     nwii::runtime::ArenaCommitHooks hooks;
     hooks.commit = arena_commit_hook;
-    hooks.policy = g_window.on_touch ? nwii::runtime::ArenaCommitPolicy::touch : nwii::runtime::ArenaCommitPolicy::map;
+    hooks.policy = g_window.on_touch ? nwii::runtime::ArenaCommitPolicy::touch
+                   : g_window.hybrid ? nwii::runtime::ArenaCommitPolicy::hybrid
+                                     : nwii::runtime::ArenaCommitPolicy::map;
     // nxfault: commit_range backs whole granules of the window (= arena base), read by fault mode only.
     hooks.granule = g_window.map ? g_window.map->granule_bytes() : kGranule;
     nwii::runtime::set_arena_commit_hooks(hooks);
@@ -280,12 +307,13 @@ void* reserve_window(uint64_t size, WindowMode mode) {
         g_window.mode = mode;
     }
     g_window.on_touch = cfg.commit_on_touch;
+    g_window.hybrid = cfg.commit_hybrid;
     install_commit_hooks();
+    const char* commit_name = g_window.on_touch ? "touch" : g_window.hybrid ? "hybrid" : "map";
     boot_markf("window: guest window ON (%s, commit %s, granule %lu KiB) %p +%lu MiB",
-               g_window.codemem ? "code memory" : "physical", g_window.on_touch ? "touch" : "map",
-               g_window.granule >> 10, window, bytes >> 20);
+               g_window.codemem ? "code memory" : "physical", commit_name, g_window.granule >> 10, window, bytes >> 20);
     log("nxmem: guest window %p +%lu MiB backend=%s commit=%s granule=%luK", window, bytes >> 20,
-        g_window.codemem ? "codemem" : "physical", g_window.on_touch ? "touch" : "map", g_window.granule >> 10);
+        g_window.codemem ? "codemem" : "physical", commit_name, g_window.granule >> 10);
     return window;
 }
 
@@ -618,7 +646,18 @@ WindowStats window_stats() {
     stats.commit_failures = g_window.commit_failures.load(std::memory_order_relaxed);
     stats.codemem = g_window.codemem;
     stats.on_touch = g_window.on_touch;
+    stats.hybrid = g_window.hybrid;
     stats.granule = g_window.map ? g_window.map->granule_bytes() : 0;
+    // nxfaultheap: how much of the host-only ranges (memory_commit.h) is backed.
+    if (g_window.map) {
+        nwii::runtime::GuestRange r[nwii::runtime::kMaxHostOnlyRanges];
+        const size_t n = std::min(nwii::runtime::host_only_ranges(r, nwii::runtime::kMaxHostOnlyRanges),
+                                  nwii::runtime::kMaxHostOnlyRanges);
+        for (size_t i = 0; i < n; ++i) {
+            stats.host_only_bytes += r[i].size;
+            stats.host_only_committed += g_window.map->committed_in(window_offset_of_guest(r[i].address), r[i].size);
+        }
+    }
     mutexLock(&g_window.lock);
     stats.pieces = g_window.pieces.size();
     stats.backing_reserved = g_window.slab ? g_window.slab->reserved_bytes() : 0;
