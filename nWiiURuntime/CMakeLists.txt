@@ -1384,7 +1384,8 @@ add_executable(gate_handoff_test tests/gate_handoff_test.cpp)
 target_include_directories(gate_handoff_test PRIVATE include)
 target_link_libraries(gate_handoff_test PRIVATE Threads::Threads)
 add_test(NAME gate_handoff_test COMMAND gate_handoff_test)
-set_tests_properties(gate_handoff_test PROPERTIES TIMEOUT 120)
+# starvation bound is wall-clock: not beside other tests
+set_tests_properties(gate_handoff_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 # fable-L4: census v2 tables (hold time per thread + import), header only
 add_executable(gate_census_test tests/gate_census_test.cpp)
 target_include_directories(gate_census_test PRIVATE include)
@@ -1419,6 +1420,8 @@ add_test(NAME slice_inline_unit_test COMMAND slice_inline_test unit)
 add_test(NAME slice_inline_order_test COMMAND slice_inline_test order)
 add_test(NAME slice_inline_rdv_test COMMAND slice_inline_test rdv)
 add_test(NAME slice_inline_stress_test COMMAND slice_inline_test stress)
+# spin catches depend on both host workers running at once
+set_tests_properties(slice_inline_rdv_test PROPERTIES RUN_SERIAL TRUE)
 if(NWIIU_TSAN)
     add_test(NAME slice_inline_stress_racy_tsan_test COMMAND slice_inline_test stress_racy)
     set_tests_properties(slice_inline_stress_racy_tsan_test PROPERTIES WILL_FAIL TRUE

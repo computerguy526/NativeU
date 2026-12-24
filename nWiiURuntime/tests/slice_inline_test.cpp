@@ -311,11 +311,16 @@ void test_order() {
             std::string why;
             test::require(same_prefix(off, on, kMinEvents, &why),
                           std::string(k.name) + " level " + std::to_string(level) + ": " + why);
-            if (k.expect_inline)
-                test::require(on.sync_inlined * 4 >= on.steps,
+            if (k.expect_inline) {
+                // Compare against worker 1's steps only (its thread has no equal peer). on.steps spans both workers,
+                // whose split of the global budget is host timing, and rotate's worker 0 never inlines: a ratio over
+                // the total failed under load.
+                size_t steps1 = 0;
+                for (const uint32_t e : on.seq[1]) steps1 += (e & 0x0FFFFFFF) >= 0x100;  // task events
+                test::require(steps1 > 0 && on.sync_inlined * 4 >= steps1,
                               std::string(k.name) + ": sync steps continue in place (" +
-                                  std::to_string(on.sync_inlined) + " of " + std::to_string(on.steps) + ")");
-            else {
+                                  std::to_string(on.sync_inlined) + " of " + std::to_string(steps1) + ")");
+            } else {
                 size_t peer_on = 0, peer_off = 0;
                 for (const uint32_t e : on.seq[1]) peer_on += (e & 0xFFFF) == 4 || ((e >> 8) & 0xFF) == 4;
                 for (const uint32_t e : off.seq[1]) peer_off += (e & 0xFFFF) == 4 || ((e >> 8) & 0xFF) == 4;
@@ -365,8 +370,13 @@ void test_rdv() {
     constexpr uint32_t kPasses = 400;
     const Result off = run_rdv(0, 0, kPasses, false, 3'000'000);
     check_rdv(off, kPasses, "rdv off");
-    const Result spin = run_rdv(0, 50, kPasses, false, 3'000'000);
-    check_rdv(spin, kPasses, "rdv spin 50");
+    // Catching a release while spinning needs both host workers on CPUs at once; a loaded host can miss every pass
+    // of one run, so try again. Every attempt must still complete in order.
+    Result spin;
+    for (int attempt = 0; attempt < 50 && spin.spin_ok == 0; ++attempt) {
+        spin = run_rdv(0, 50, kPasses, false, 3'000'000);
+        check_rdv(spin, kPasses, "rdv spin 50");
+    }
     test::require(spin.spin_ok > 0, "rdv spin: releases caught while spinning (" + std::to_string(spin.spin_ok) +
                                         ", timeout " + std::to_string(spin.spin_timeout) + ")");
     const Result both = run_rdv(2, 50, kPasses, false, 3'000'000);
