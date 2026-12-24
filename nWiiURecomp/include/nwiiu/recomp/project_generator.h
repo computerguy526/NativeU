@@ -102,6 +102,8 @@ struct ProjectOptions {
     // --so-static / --reloc-static (nxleafblk, fablefn rev 2): native_generator.h. Off = unchanged.
     bool so_static{false};
     bool reloc_static{false};
+    // --fpr-local (nxfpr): native_generator.h. Off = unchanged.
+    bool fpr_local{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the

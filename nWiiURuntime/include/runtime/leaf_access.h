@@ -69,14 +69,18 @@ namespace nwii::runtime::pin::leaf {
 // The access byte nwii_leaf_bail gets: width | 0x80 for a store.
 inline constexpr uint32_t kLeafStore = 0x80;
 
-class GuestMemoryView {
+// nxfpr: a template on the context view, so the bail flushes whatever that
+// view keeps in locals (CPUContextViewF of runtime/fpr_local.h also writes
+// back its FPRs). GuestMemoryView below = the pinned context view, as before.
+template <class Ctx>
+class BasicGuestMemoryView {
 public:
     uint8_t* attr;
     uint8_t* base;
-    CPUContextView& cpu;
+    Ctx& cpu;
     uint32_t start;  // the block's first guest pc: done = (pc - start) / 4
 
-    NWII_PIN_ALWAYS_INLINE GuestMemoryView(uint8_t* attr_, uint8_t* base_, CPUContextView& cpu_, uint32_t start_)
+    NWII_PIN_ALWAYS_INLINE BasicGuestMemoryView(uint8_t* attr_, uint8_t* base_, Ctx& cpu_, uint32_t start_)
         : attr(attr_), base(base_), cpu(cpu_), start(start_) {}
 
 #if NWII_FAULT_UNCHECKED
@@ -180,6 +184,7 @@ private:
     NWII_PIN_ALWAYS_INLINE pin::GuestMemoryView view() const { return pin::GuestMemoryView(attr, base); }
 #endif
 };
+using GuestMemoryView = BasicGuestMemoryView<CPUContextView>;
 
 // The helpers of ppc_semantics_inl.h over (pinned context view, leaf memory
 // view): the generator retargets leaf bodies at this namespace.

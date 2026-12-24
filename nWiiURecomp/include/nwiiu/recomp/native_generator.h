@@ -79,6 +79,11 @@ struct NativeBlockOptions {
     // every relocated word (runtime/reloc_static.h) instead of re-reading
     // their own instruction word per call.
     bool reloc_static{false};
+    // --fpr-local (nxfpr): leaf-form blocks that touch an FPR keep the FPRs
+    // in block locals (runtime/fpr_local.h: lazy load, written back at every
+    // exit and bail), so single-precision chains stay in host registers and
+    // the exact conversions fold away. Needs leaf_blocks. Off = unchanged.
+    bool fpr_local{false};
     // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
     // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
     // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part
@@ -102,6 +107,22 @@ bool can_fuse_trace(uint32_t start, const NativeBlockOptions& options);
 // addo / subfo / mullwo / divwo / nego and their carrying / extended forms).
 // mtxer is unsupported by the runtime (mtspr throws) and mcrxr is not
 // decoded, so these are the only writers of SO in guest code.
+// nxfpr --fpr-local: the instruction reads or writes an FPR (FP loads /
+// stores, psq_*, opcode 4 paired singles, opcodes 59 / 63, the indexed FP
+// loads / stores and stfiwx of opcode 31). Over-inclusive is harmless: a
+// block without FPR use compiles the same over either view.
+inline bool ppc_touches_fpr(uint32_t word) {
+    const uint32_t op = word >> 26;
+    if (op == 4 || op == 59 || op == 63 || (op >= 48 && op <= 57) || (op >= 60 && op <= 61)) return true;
+    if (op != 31) return false;
+    switch ((word >> 1) & 0x3FFu) {
+    case 535: case 567: case 599: case 631: case 663: case 695: case 727: case 759: case 983:
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline bool ppc_sets_so(uint32_t word) {
     if ((word >> 26) != 31 || (word & 0x400u) == 0) return false;
     switch ((word >> 1) & 0x1FFu) {
