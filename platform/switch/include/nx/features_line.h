@@ -38,6 +38,7 @@ inline constexpr Word kWords[] = {
     {"shader_bulk", "NWIIU_NX_SHADER_BULK"},  // nxF3a
     {"dl_xfer", "NWIIU_NX_DL_XFER"},  // nxrbr0
     {"draw_packet", "NWIIU_NX_DRAW_PACKET"},  // nxrbr0
+    {"snap_targets", "NWIIU_NX_SNAP_TARGETS"},  // nxrbr0
     {"splash", "NWIIU_SPLASH"},
     {"target_fps", "NWIIU_NX_TARGET_FPS"},
     {"audio", "NWIIU_NX_AUDIO"},

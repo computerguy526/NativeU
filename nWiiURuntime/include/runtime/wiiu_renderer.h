@@ -93,6 +93,7 @@
 #include "runtime/async_render.h"
 #include "runtime/render_thread.h"
 #include "runtime/snap_plan.h"
+#include "runtime/snap_targets.h"
 
 #include <thread>
 #include <exception>
@@ -428,11 +429,24 @@ public:
                         (gen_cfg_.kinds & (wgen::bit(wgen::kUblock) | wgen::bit(wgen::kIndex) |
                                            wgen::bit(wgen::kVertex))) != 0;
                     const size_t gen_bytes = gen_store_on ? size_t{gen_cfg_.store_mb} << 20 : 0;
+                    // NWIIU_NX_SNAP_TARGETS=1|verify (snap_targets.h): own slots after the retained copies
+                    const char* targets = std::getenv("NWIIU_NX_SNAP_TARGETS");
+                    const int targets_mode = targets == nullptr ? 0 : std::string_view(targets) == "1" ? 1
+                                             : std::string_view(targets) == "verify" ? 2 : 0;
+                    const size_t target_bytes =
+                        targets_mode ? rthread::DescCache::storage_bytes(SnapTargets::kSlots) : 0;
                     size_t arena_mb = mb;
                     if (gen_store_on && gen_cfg_.fast &&
                         NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_MB") == nullptr)
                         arena_mb = std::max<size_t>(16, mb > gen_cfg_.store_mb ? mb - gen_cfg_.store_mb : 16);
-                    live_snap_ = std::make_unique<rthread::SnapArena>(arena_mb << 20, desc_bytes + gen_bytes);
+                    live_snap_ = std::make_unique<rthread::SnapArena>(arena_mb << 20, desc_bytes + gen_bytes + target_bytes);
+                    if (targets_mode) {
+                        snap_targets_ = std::make_unique<SnapTargets>(
+                            live_snap_->extra() + desc_bytes + gen_bytes,
+                            live_snap_->extra_offset() + desc_bytes + gen_bytes);
+                        snap_targets_verify_ = targets_mode == 2;
+                        std::fprintf(stderr, "snap-targets: mode=%s\n", targets_mode == 2 ? "verify" : "1");
+                    }
                     if (desc_on)
                         live_desc_ = std::make_unique<rthread::DescCache>(
                             live_snap_->extra(), live_snap_->extra_offset(), kDescSlots);
@@ -9424,7 +9438,8 @@ private:
             }
             if (!st.color_buffers[0].valid) break;
             if (sobatch::writes_overlap(st.stream_out, so_hoist_reads_)) break;
-            const rthread::SnapView v(c->snaps.data(), c->snaps.size(), base, &so_hoist_sorted_);
+            const rthread::SnapView v(c->snaps.data(), c->snaps.size(), base, &so_hoist_sorted_,
+                                      c->targets.data(), c->target_count);
             const auto* saved_live = current_live_;
             current_live_ = c;
             mem_.overlay(&v);
@@ -12272,6 +12287,9 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
         std::vector<int16_t> audio;
         std::vector<rthread::SnapRange> snaps;  // stage 2c by-value draw inputs
+        // NWIIU_NX_SNAP_TARGETS: the target descriptors, not in `snaps`
+        std::array<rthread::SnapRange, SnapTargets::kMax> targets{};
+        uint32_t target_count{};
         // stage 2d: content key of the DrawUse the copies were planned from
         // (0 = stage 2c set); VERIFY shadow (whole ranges, one kind each)
         uint64_t use_content{};
@@ -12893,6 +12911,7 @@ private:
         command.verified = live_verify_ && event == Gx2Event::draw;
         if (command.verified) command.verify = live_ranges_hash(state);
         command.snaps.clear();
+        command.target_count = 0;
         command.use_content = 0;
         command.shadow.clear();
         command.shadow_kind.clear();
@@ -12928,6 +12947,7 @@ private:
 #endif
             if (live_snap_) command.snapshot_stats = std::exchange(snap_batch_, {});
             if (live_desc_) live_desc_end_frame();
+            if (snap_targets_) snap_targets_end_frame();
             if (gen_map_ != nullptr) gen_end_frame();
             command.invalidates = gx2_.take_texture_invalidates();
             command.recheck = gx2_.take_texture_recheck();
@@ -13111,7 +13131,8 @@ private:
             if (snap_batch_ranges_ && used < command.snaps.size()) command.snaps.resize(used);
             return last;
         };
-        live_snap_descriptors(plan, state, add);
+        if (!snap_targets_ || !live_target_capture(command, state, ticket))
+            live_snap_descriptors(plan, state, add);
         command.cube_valid = false;
         if (event == Gx2Event::draw) {
             const rthread::DrawUse* use = nullptr;
@@ -13161,6 +13182,44 @@ private:
         command.snaps.push_back({address, size, offset});
         return true;
     }
+    // NWIIU_NX_SNAP_TARGETS (snap_targets.h): the command's target descriptors as shared slot references.
+    // false = not served: the caller captures them into `snaps` as without the word.
+    bool live_target_capture(LiveCommand& command, const Gx2State& state, uint64_t ticket) {
+        SnapTargets::Wants wants;
+        bool so_live = false;
+        live_snap_descriptors(std::array<LivePlanned, 0>{}, state,
+                              [&](uint32_t, uint32_t address, uint32_t size) {
+            so_live |= so_live_range(address, size);
+            wants.add(address, size);
+        });
+        if (so_live) return false;  // the plan path marks those ranges as read live
+        const auto live = [&](uint32_t address, uint32_t size, uint8_t* scratch) -> const uint8_t* {
+            if (const uint8_t* p = image_.memory.flat_span(address, size)) return p;
+            try {
+                image_.memory.read_bytes(address, std::span<uint8_t>(scratch, size), 0);
+            } catch (...) {
+                return nullptr;
+            }
+            return scratch;
+        };
+        if (!snap_targets_->capture(wants, live, ticket, live_ring_->completed(),
+                                    command.targets.data(), command.target_count))
+            return false;
+        if (snap_targets_verify_)
+            snap_targets_->verify(wants, live, command.targets.data(), command.target_count);
+        return true;
+    }
+    void snap_targets_end_frame() {
+        snap_targets_->end_frame();
+        if (++snap_targets_frames_ < 300) return;
+        const auto s = snap_targets_->take_stats();
+        const double f = snap_targets_frames_;
+        snap_targets_frames_ = 0;
+        std::fprintf(stderr, "snap-targets: reused/f=%.1f built/f=%.1f fallback/f=%.1f KB/f=%.1f checked=%llu bad=%llu\n",
+                     s.reused / f, s.built / f, s.fallback / f, s.bytes / 1024.0 / f,
+                     static_cast<unsigned long long>(s.checked), static_cast<unsigned long long>(s.bad));
+    }
+
     // Guest thread, at each swap: unmap descriptors unused in the frame and
     // fold the cache counters into the RT-STATS atomics.
     void live_desc_end_frame() {
@@ -13551,6 +13610,7 @@ private:
         LiveCommand& command = live_ring_->begin();
         command.gen_epoch = gen_map_ != nullptr ? gen_map_->now() : ~0u;  // nxgen
         command.surface = true;
+        command.target_count = 0;
         command.so_inline = false;  // yarn2
         command.so_check.reset();
         command.surface_async = queue_async;
@@ -13659,7 +13719,8 @@ private:
                     } else {
                         const rthread::SnapView view(
                             command->snaps.data(), command->snaps.size(),
-                            live_snap_ ? live_snap_->base() : nullptr, &live_snap_sorted_);
+                            live_snap_ ? live_snap_->base() : nullptr, &live_snap_sorted_,
+                            command->targets.data(), command->target_count);
                         const rthread::SnapView shadow(
                             command->shadow.data(), command->shadow.size(),
                             live_shadow_ ? live_shadow_->base() : nullptr, &live_shadow_sorted_);
@@ -13669,6 +13730,8 @@ private:
                             if (checked) {
                                 for (const auto& r : command->snaps)
                                     live_audit_.compare_copy(shadow, r, live_snap_->base());
+                                for (uint32_t t = 0; t < command->target_count; ++t)
+                                    live_audit_.compare_copy(shadow, command->targets[t], live_snap_->base());
                             }
                             const auto now_hash = live_ranges_hash(
                                 command->state, view.empty() ? nullptr : &view,
@@ -14024,6 +14087,9 @@ private:
     // stage 2e (NWIIU_RENDER_THREAD_SNAP_DESC=1): guest thread only
     bool unique_textures_{};
     std::unique_ptr<rthread::DescCache> live_desc_;
+    std::unique_ptr<SnapTargets> snap_targets_;  // guest thread (NWIIU_NX_SNAP_TARGETS)
+    bool snap_targets_verify_{};
+    uint32_t snap_targets_frames_{};
     std::array<std::atomic<uint64_t>, 4> live_desc_n_{};  // hit, fill, rewrite, miss
     std::atomic<uint64_t> live_desc_mapped_{};
     // narrowed draws by vertex read: drawn range, whole buffer (range empty /
