@@ -102,6 +102,8 @@ public:
     // thread touches it.
     static constexpr uint32_t kThinLockLog = 5;
     static void note_thin_lock(uint32_t mutex);
+    // Tests: entries in a thread's thin lock log not yet taken.
+    uint8_t thin_lock_count(uint32_t thread_address) const { return thread(thread_address).thin_lock_n; }
     // Calls f(mutex) for each logged entry in order, then clears the log.
     template <class F>
     static void take_thin_locks(F&& f) {

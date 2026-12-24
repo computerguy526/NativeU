@@ -4969,6 +4969,9 @@ runtime.register_handler(
                 park->on_yield(machine_->current_thread_address(), cpu.lr,
                                cpu.instruction_count)) {
                 // nxmutex: an unlock of a mutex in the wake set must take the gated path (yield_park_wake).
+                // Pinning after on_yield is as good as before it: on_yield reads no thin word, so a fast unlock
+                // is only ordered before or after the pin. Before it = an unlock that preceded this yield (no
+                // wake with the word off either, except while this handler holds the gate): the park times out.
                 if (thin_) {
                     if (const auto* wait = park->wait_of(machine_->current_thread_address())) {
                         for (const uint32_t m : *wait)

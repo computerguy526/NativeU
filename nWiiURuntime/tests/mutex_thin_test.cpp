@@ -22,6 +22,7 @@
 #include "runtime/machine.h"
 #include "runtime/mutex_thin.h"
 #include "runtime/native_hooks.h"
+#include "runtime/state_archive.h"
 #include "runtime/task_wait.h"
 #include "runtime/yield_park.h"
 #include "test_support.h"
@@ -88,6 +89,7 @@ struct CafeCoreinitTestAccess {
 namespace {
 using namespace nwii::runtime;
 using Access = CafeCoreinitTestAccess;
+namespace state = nwii::runtime::state;
 namespace mt = mutexthin;
 
 // ---- watchdog ----
@@ -177,6 +179,8 @@ void test_unit() {
     // table
     mt::Table t;
     test::require(t.find(0x1000) == nullptr && t.insert(0) == nullptr, "empty table / address 0");
+    // nxmtxfix: empty slots hold key 0, so address 0 must be rejected, never matched to one.
+    test::require(t.find(0) == nullptr, "find(0) on an empty table");
     auto* a = t.insert(0x10001000);
     test::require(a != nullptr && a->load() == mt::kSlow && t.find(0x10001000) == a && t.insert(0x10001000) == a,
                   "insert / find / reinsert");
@@ -184,6 +188,7 @@ void test_unit() {
     for (uint32_t i = 1; i <= 3000; ++i)
         if (t.insert(0x20000000 + i * 0x40) != nullptr) ++n;
     test::require(n == 3000 && t.size() == 3001, "3000 more inserts fit");
+    test::require(t.find(0) == nullptr, "find(0) on a filled table");
     for (uint32_t i = 1; i <= 3000; ++i)
         test::require(t.find(0x20000000 + i * 0x40) != nullptr, "all found");
     test::require(t.find(0x30000000) == nullptr, "absent");
@@ -617,6 +622,40 @@ void test_savestate() {
     std::printf("savestate ok\n");
 }
 
+// nxmtxfix: the per-thread thin lock log (YieldPark on_lock, host-only) does not outlive its thread's
+// incarnation: a revived thread (same address, OSRunThread on a moribund thread) and a loaded state start empty.
+void test_thread_log() {
+    mt::set_override(1);
+    ExecutionImage image = make_image();
+    auto machine = std::make_unique<Machine>(image);
+    const uint32_t main_thread = machine->main_thread_address(), worker = abi::kDefaultThreadCore0;
+    machine->executor().register_hle(imp(iDone), [&](CPUContext&, GuestMemory&) {
+        Machine::note_thin_lock(mutex_at(1));
+        Machine::note_thin_lock(mutex_at(2));
+        machine->block_current(0x7F000000);
+        return HleAction::reschedule;
+    });
+    machine->context(main_thread).pc = imp(iDone);
+    machine->context(worker).pc = imp(iDone);
+    machine->resume_thread(worker);
+    {
+        Watchdog dog("thread log");
+        (void)machine->run(1000, 64);
+    }
+    test::require(machine->thin_lock_count(worker) == 2 && machine->thin_lock_count(main_thread) == 2,
+                  "both threads logged two thin locks");
+    machine->terminate_thread(worker);
+    test::require(machine->revive_thread(worker), "revive");
+    test::require(machine->thin_lock_count(worker) == 0, "revived thread: empty thin lock log");
+    state::Archive out;
+    machine->state_io(out);
+    state::Archive in(out.buffer());
+    machine->state_io(in);
+    test::require(machine->thin_lock_count(main_thread) == 0, "loaded state: empty thin lock log");
+    mt::set_override(-1);
+    std::printf("thread log ok\n");
+}
+
 // ---------------------------------------------------------------- stress (parallel cores; TSan)
 void test_stress() {
     uint64_t fast = 0, declined = 0;
@@ -757,6 +796,7 @@ int main(int argc, char** argv) {
     unsetenv("NWIIU_HOST_THREADS");
     if (mode == "unit") test_unit();
     if (mode == "unit") test_savestate();
+    if (mode == "unit") test_thread_log();
     if (mode == "diff") test_diff();
     if (mode == "stress") test_stress();
     if (mode == "park") test_park();
