@@ -26,6 +26,7 @@ using namespace nwii::runtime;
 struct Names {
     std::vector<std::string> names;
     bool loading() const { return false; }
+    uint32_t version() const { return 4; }  // nxssflags: state_io asks for the format version
     template <class... T>
     void fields_named(const char* list, T&...) {
         std::string word;
