@@ -1,3 +1,4 @@
+#include "runtime/slice_probe.h"
 #include "runtime/gx2_gate.h"
 #include "runtime/cheats.h"
 #include "runtime/memory_watch.h"
@@ -2604,6 +2605,7 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
     // reads their bind state and edits the list table, so it takes the GX2 lock too (no-op when the word is off).
     const gx2gate::CopyGuard gx2_guard;
     if (recorded_display_lists_.empty()) return;
+    sliceprobe::note_table(sliceprobe::kTableMiss);  // nxprobes
 
     // The host commands live outside guest RAM. Engines often record into
     // a scratch buffer, memcpy the returned byte count into a permanent
@@ -2639,8 +2641,10 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
         }
         release_replay_block(it->second.replay_address, it->second.replay_capacity);
         it = erase_list(it);
+        sliceprobe::note_table(sliceprobe::kTableHit);
     }
     if (copy) {
+        sliceprobe::note_table(sliceprobe::kTableHit);
         recorded_display_lists_.try_emplace(it, destination, std::move(*copy));
         retire_stale_display_lists();
     }
