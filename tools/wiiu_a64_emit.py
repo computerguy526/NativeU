@@ -30,6 +30,7 @@ usage: wiiu_a64_emit.py --text text.bin --funcs funcs.txt --functions ENTRY_HEX,
 import argparse
 import bisect
 import collections
+import copy
 import json
 import os
 import struct
@@ -542,6 +543,7 @@ class Fn:
 
 
 ALL_CR = 0xFF
+CUR = object()   # exit_stub / cold_cr: the pending CR field at this point
 
 
 NO_REG_OPS = ("sync", "eieio", "isync", "dcbt", "dcbst", "dcbf", "icbi", "dcbtst")
@@ -589,6 +591,7 @@ def cr_liveness(fn, set_entries):
             if live != live_in[s]:
                 live_in[s] = live
                 changed = True
+    fn.cr_live_in = live_in
     return after
 
 
@@ -633,6 +636,8 @@ class Emit:
                            or i.op in COLD_HELPER_OPS
                            for i in fn.ins.values())
         self.uid = 0
+        self.clean = None        # nxa64cr: (field, so) whose x17 copy equals the context (cache == field)
+        self.pend = None         # nxa64cr: pending CR field in x17 (field, so byte) or None
         self.native_units = collections.Counter()
         self.units = collections.Counter()
 
@@ -757,13 +762,48 @@ class Emit:
             self.a("add %s, %s, %s" % (dst, src, tmp))
 
     # ---- CR
-    def cr_store(self, i, field, vreg_x):
-        live = self.live_after.get(i.pc, ALL_CR) if MUTATE != "crdead" else 0
-        if live & (1 << field):
-            self.a("str %s, [x29, #%d]" % (vreg_x, CTX["crv"] + 8 * field), "cr")
-            self.a("strb wzr, [x29, #%d]" % (CTX["crso"] + field), "cr")
-            return True
-        return False
+    # nxa64cr: lazy CR. The field a native compare / record form last wrote may live only in x17 ("pending",
+    # self.pend = (field, so byte)); its context copy is then stale. It is stored in line only where x17 is about to
+    # be lost or the context is read (helpers, calls, bridges, returns, a different live field written, an edge
+    # into a block that does not take the same pending field), and out of line in every exit stub.
+    def cr_mat_lines(self, pend, tmp):
+        if pend is None:
+            return []
+        f, so = pend
+        out = ["str x17, [x29, #%d]" % (CTX["crv"] + 8 * f)]
+        if so:
+            out += ["mov %s, #%d" % (tmp, so), "strb %s, [x29, #%d]" % (tmp, CTX["crso"] + f)]
+        else:
+            out.append("strb wzr, [x29, #%d]" % (CTX["crso"] + f))
+        return out
+
+    def cr_mat(self):
+        """store the pending field in line; x17 keeps the value, so the cache stays valid."""
+        if self.pend is None:
+            return
+        if MUTATE != "crdead":
+            for l in self.cr_mat_lines(self.pend, "w16"):
+                self.a(l, "cr")
+        self.pend = None
+
+    def cr_switch(self, i, g):
+        """x17 is about to take field g (written by i): store a different pending field if it is still live."""
+        p = self.pend
+        if p is not None and p[0] != g:
+            if self.live_after.get(i.pc, ALL_CR) & (1 << p[0]):
+                self.cr_mat()
+            self.pend = self.clean = None
+
+    def cr_set(self, i, g, so):
+        """x17 now holds field g as written by i: pending if live (exits included), else only cached."""
+        self.cache = g
+        self.pend = self.clean = (g, so) if self.live_after.get(i.pc, ALL_CR) & (1 << g) else None
+
+    def cr_flags_only(self, g):
+        """i wrote field g to the host flags only (dead after i): x17 no longer holds g."""
+        if self.cache == g:
+            self.cache = self.clean = None
+            self.pend = None
 
     def cr_rc(self, i, wres):
         """Rc=1: CR0 = sign of the 32-bit result."""
@@ -771,11 +811,12 @@ class Emit:
         need_store = self.live_after.get(i.pc, ALL_CR) & 1
         fused = nxt is not None and nxt.op == "bc" and nxt.crr == {0} and self.fusable(nxt)
         if fused and not need_store:
+            self.cr_flags_only(0)
             self.fused = ("rc", wres)
             return
+        self.cr_switch(i, 0)
         self.a("sxtw x17, %s" % wres, "cr")
-        self.cache = 0
-        self.cr_store(i, 0, "x17")
+        self.cr_set(i, 0, 0)
         if fused:
             self.fused = ("rc", wres)
 
@@ -791,6 +832,7 @@ class Emit:
     # ---- helpers / bridges
     def helper(self, i):
         """store inputs, call the interpreter step for this one instruction, reload outputs."""
+        self.cr_mat()
         self.cat = "helper"
         for r in sorted(set(i.gr)):
             h = self.gmap.get(r)
@@ -833,7 +875,7 @@ class Emit:
             ex = self.exit_stub(i.pc + 4, "discard")
             self.a("ldr w0, [x29, #%d]" % CTX["raw"])
             self.a("cbnz w0, %s" % ex)
-        self.cache = None
+        self.cache = self.clean = None
         self.cat = "code"
 
     def flush_all(self, cat=None):
@@ -862,10 +904,20 @@ class Emit:
 
     REASONS = {"returned": 0, "budget": 1, "discard": 2, "leave": 3}
 
-    def exit_stub(self, pc, reason, pcreg=None):
-        """out-of-line: flush the map, ctx.pc = pc (or pcreg), unwind to the bridge."""
+    def cold_cr(self, pend=CUR, reason=None):
+        """out of line: store the pending CR field (x17 is dead after: w17 is the SO temp)."""
+        p = self.pend if pend is CUR else pend
+        if MUTATE == "crbudget" and reason == "budget":
+            return
+        for l in self.cr_mat_lines(p, "w17"):
+            self.c(l)
+
+    def exit_stub(self, pc, reason, pcreg=None, pend=CUR):
+        """out-of-line: flush the map, ctx.pc = pc (or pcreg), unwind to the bridge. A pending CR field (the one at
+        this point, or `pend`) is stored first."""
         lab = self.new("X")
         self.c(lab + ":")
+        self.cold_cr(pend, reason)
         if pcreg:
             self.c("str %s, [x29, #%d]" % (pcreg, CTX["pc"]))
         self.cold_flush()
@@ -883,6 +935,7 @@ class Emit:
         """call into the outside world (C model / import / indirect): flush, call, reload, check ctx.pc.
         abi=True (import thunk to our HLE, which is C code that touches only argument / volatile guest state):
         flush the volatile registers + r1 / r2 / r13, reload the volatile ones. Else everything."""
+        self.cr_mat()
         cat = ("import" if abi else "bridge") if counted else "bridge_model"
         self.cat = cat
         if abi:
@@ -919,7 +972,7 @@ class Emit:
         self.a("b.eq %s" % lab)
         self.a("b nxa_discard_pc")
         self.lab(lab)
-        self.cache = None
+        self.cache = self.clean = None
         self.cat = "code"
 
     # ---- memory
@@ -1273,8 +1326,10 @@ class Emit:
                 self.a("cmp %s, %s" % (ra, rb), "cr")
             else:
                 self.cmp32imm(ra, imm, unsigned)
+            self.cr_flags_only(bf)
             self.fused = ("flags", unsigned)
             return
+        self.cr_switch(i, bf)
         if b is not None:
             if unsigned:
                 self.a("subs x17, x%s, x%s" % (ra[1:], rb[1:]), "cr")
@@ -1290,8 +1345,7 @@ class Emit:
                     self.subimm64("x17", "x17", imm)
                 else:
                     self.a("cmp x17, #0", "cr") if fused else None
-        self.cache = bf
-        self.cr_store(i, bf, "x17")
+        self.cr_set(i, bf, 0)
         if fused:
             self.fused = ("flags64", None)
 
@@ -1617,20 +1671,17 @@ class Emit:
         f = i.f
         bf = f["bf"]
         a, b = self.frd(f["a"], 16), self.frd(f["b"], 17)
+        self.cr_switch(i, bf)   # after it nothing but bf may be pending; the slow path's helper writes bf itself
         self.a("fcmp %s, %s" % (a, b), "cr")
         slow = self.new("F")
         self.a("b.vs %s" % slow, "cr")
         self.a("cset x17, gt", "cr")
         self.a("csinv x17, x17, xzr, pl", "cr")
-        self.cache = bf
-        if self.live_after.get(i.pc, ALL_CR) & (1 << bf):
-            self.a("str x17, [x29, #%d]" % (CTX["crv"] + 8 * bf), "cr")
-            self.a("mov w0, #1", "cr")
-            self.a("strb w0, [x29, #%d]" % (CTX["crso"] + bf), "cr")
+        self.cr_set(i, bf, 1)
         # unordered: not expressible in the compared form -> the helper writes it, raw is set, leave the tier
         self.c(slow + ":")
         self.cold_helper_call(i)
-        self.c("b %s" % self.exit_stub(i.pc + 4, "discard"))
+        self.c("b %s" % self.exit_stub(i.pc + 4, "discard", pend=None))
 
     def cold_helper_call(self, i, reload=False):
         """out-of-line helper call for instruction i (stores its inputs, reloads its outputs if reload)."""
@@ -1643,15 +1694,15 @@ class Emit:
             h = self.fmap.get(r)
             if h is not None:
                 self.c("str q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r))
-        if reload:   # the path comes back: x17 (CR field cache) must survive the C call
-            self.c("str x17, [sp, #-16]!")
+        # x17 (CR cache / pending field) must survive the C call: the path comes back, or an exit stores it
+        self.c("str x17, [sp, #-16]!")
         self.c("movz w1, #%d" % (i.w & 0xFFFF))
         self.c("movk w1, #%d, lsl #16" % (i.w >> 16))
         self.c("movz w2, #%d" % (i.pc & 0xFFFF))
         self.c("movk w2, #%d, lsl #16" % (i.pc >> 16))
         self.c("bl %s" % ("nxa_helper_f" if self.uses_fp else "nxa_helper"))
+        self.c("ldr x17, [sp], #16")
         if reload:
-            self.c("ldr x17, [sp], #16")
             for r in sorted(set(i.gw)):
                 h = self.gmap.get(r)
                 if h is not None:
@@ -1887,9 +1938,12 @@ class Emit:
                 return
         if self.cache == field:
             v = "x17"
+        elif self.pend is not None:   # x17 holds a pending field: read this one into x16
+            self.a("ldr x16, [x29, #%d]" % (CTX["crv"] + 8 * field), "cr")
+            v = "x16"
         else:
             self.a("ldr x17, [x29, #%d]" % (CTX["crv"] + 8 * field), "cr")
-            self.cache = field
+            self.cache, self.clean = field, None
             v = "x17"
         if bit == 2:
             self.a("%s w%s, %s" % ("cbz" if want else "cbnz", v[1:], lab))
@@ -1900,6 +1954,8 @@ class Emit:
             self.a("b.%s %s" % ("gt" if want else "le", lab))
         else:
             # SO: crso byte (0 -> XER.SO)
+            if self.pend is not None and self.pend[0] == field:
+                self.cr_mat()
             self.a("ldrb w0, [x29, #%d]" % (CTX["crso"] + field), "cr")
             self.a("ldr w1, [x29, #%d]" % CTX["xer"], "cr")
             self.a("lsr w1, w1, #31", "cr")
@@ -1913,6 +1969,7 @@ class Emit:
         if t in self.fn.bstart:
             self.a("b %s" % self.target_label(t))
         elif t in self.set_entries:
+            self.cr_mat()
             self.epilogue_x30()
             self.a("b fn_%08X" % t)
         else:
@@ -1930,6 +1987,7 @@ class Emit:
     def e_bc(self, i):
         if i.f["lk"]:
             # conditional call: skip when not taken
+            self.cr_mat()
             skip = self.new("S")
             self.cond_branch(i, skip, invert=True)
             self.call(i, i.target, conditional=True)
@@ -1944,6 +2002,7 @@ class Emit:
             # taken path out of the function: cold
             self.c(lab + ":")
             if t in self.set_entries:
+                self.cold_cr()
                 if self.nonleaf:
                     self.c("ldr x30, [sp], #16")
                 self.c("b fn_%08X" % t)
@@ -1953,6 +2012,7 @@ class Emit:
     def e_bclr(self, i):
         bo = i.f["bo"]
         if i.f["lk"]:
+            self.cr_mat()
             skip = None
             if bo & 0x14 != 0x14:
                 skip = self.new("S")
@@ -1969,16 +2029,20 @@ class Emit:
             return
         skip = self.new("S")
         self.cond_branch(i, skip, invert=True)
+        p = self.pend
         self.ret()
+        self.pend = p        # not taken: x17 still holds it
         self.lab(skip)
 
     def ret(self):
+        self.cr_mat()
         self.epilogue_x30()
         self.a("ret")
 
     def e_bcctr(self, i):
         f = i.f
         if f["lk"]:
+            self.cr_mat()
             skip = None
             if f["bo"] & 0x14 != 0x14:
                 skip = self.new("S")
@@ -2003,13 +2067,14 @@ class Emit:
     def call(self, i, t, conditional=False):
         nxt = i.pc + 4
         if t in self.set_entries:
+            self.cr_mat()      # the callee may leave the tier itself (other paths: ext_bridge / the exit stub)
             self.movimm("w26", nxt)
             self.a("bl fn_%08X" % t)
             lab = self.new("R")
             self.movimm("w0", nxt)
             self.a("cmp w26, w0")
             self.a("b.ne nxa_discard_lr")
-            self.cache = None
+            self.cache = self.clean = None
             return
         imp = t in self.imports
         self.movimm("w26", nxt)
@@ -2024,8 +2089,68 @@ class Emit:
 
     # ---- function
     def emit(self):
+        """nxa64cr: the pending CR field at each block entry is a forward fixpoint over the emission itself
+        (pend_in[b] = the pending field every in-function predecessor hands over, else None; an edge whose source
+        holds another pending field stores it before the branch). Emission is re-run until pend_in is stable."""
         fn = self.fn
         self.live_after = cr_liveness(fn, self.set_entries)
+        preds = collections.defaultdict(set)
+        for k, (s, _) in enumerate(fn.blocks):
+            for t in fn.succs(k):
+                preds[t].add(s)
+        top = object()
+        SHARED = ("fn", "gmap", "fmap", "set_entries", "imports", "live_after")
+        pin = {s: (None if s == fn.entry else top) for s, _ in fn.blocks}
+        state0 = dict(self.__dict__)
+        for it in range(40):
+            self.__dict__.clear()
+            self.__dict__.update({k: (copy.copy(v) if isinstance(v, (list, dict, set)) and k not in SHARED else v)
+                                  for k, v in state0.items()})
+            self.out, self.cold = [], []
+            self.count = collections.defaultdict(collections.Counter)
+            self.native_units, self.units = collections.Counter(), collections.Counter()
+            self.pend_in = {s: (None if v is top else v) for s, v in pin.items()}
+            self.pend_accept = {s: v is top for s, v in pin.items()}
+            self.edges = {}
+            body = self.emit_body()
+            new = {}
+            for s, _ in fn.blocks:
+                # a predecessor whose x17 holds the same field equal to the context (clean) is compatible:
+                # storing it again at an exit is harmless
+                vals = [self.edges.get((q, s)) for q in preds[s]]
+                pends = {v for v in vals if v is not None and v[0] != "c"}
+                v0 = next(iter(pends)) if len(pends) == 1 else None
+                if s == fn.entry or v0 is None or any(v != v0 and v != ("c",) + v0 for v in vals):
+                    new[s] = None
+                else:
+                    new[s] = v0
+            if new == pin:
+                return body
+            pin = new if it < 30 else {s: None for s in pin}
+        raise SystemExit("fn %08X: CR pending fixpoint did not converge" % fn.entry)
+
+    def edge_fix(self, s, targets, branch):
+        """hand the pending field to each in-function target; store it first unless every target takes it (or it is
+        dead there). The value recorded per edge is the state at the transfer itself: None after a store, and a
+        branch may reload x17 (cache miss, no pending field), so a clean x17 counts only on a plain fall-through."""
+        need = False
+        for t in targets:
+            if self.pend is not None and not self.pend_accept[t] and self.pend_in[t] != self.pend and \
+                    self.fn.cr_live_in.get(t, ALL_CR) & (1 << self.pend[0]):
+                need = True
+        if need:
+            self.cr_mat()
+        if self.pend is not None:
+            val = self.pend
+        elif not branch and self.clean is not None and self.cache == self.clean[0]:
+            val = ("c",) + self.clean
+        else:
+            val = None
+        for t in targets:
+            self.edges.setdefault((s, t), val)
+
+    def emit_body(self):
+        fn = self.fn
         self.out.append("    .p2align 4")
         self.out.append("    .global fn_%08X" % fn.entry)
         self.out.append("fn_%08X:" % fn.entry)
@@ -2040,7 +2165,9 @@ class Emit:
         self.cur_fd = 0
         for k, (s, lst) in enumerate(fn.blocks):
             self.block = s
-            self.cache = None
+            self.pend = self.pend_in[s]
+            self.cache = self.pend[0] if self.pend is not None else None
+            self.clean = self.pend
             if s != fn.entry:
                 self.out.append("%s:" % self.target_label(s))
             if s in fn.headers:
@@ -2057,6 +2184,11 @@ class Emit:
                     self.helper(i)
                     continue
                 self.native_units[s] += i.units
+                if pos == len(lst) - 1 and i.kind in ("jump", "cond") and not i.f.get("lk"):
+                    tg = [i.target] if i.target in fn.bstart else []
+                    if i.kind == "cond" and i.pc + 4 in fn.bstart:
+                        tg.append(i.pc + 4)
+                    self.edge_fix(s, tg, True)
                 if i.op in FP_OPS:
                     self.emit_fp(i)
                 elif i.mem and i.op not in ("lmw", "stmw"):
@@ -2074,6 +2206,8 @@ class Emit:
             if last.op == "bcctr" and not last.f["lk"] and last.f["bo"] & 0x14 == 0x14:
                 ends = True
             if not ends:
+                if nxt in fn.bstart:
+                    self.edge_fix(s, [nxt], False)
                 k1 = k + 1
                 if k1 < len(fn.blocks) and fn.blocks[k1][0] == nxt:
                     pass
