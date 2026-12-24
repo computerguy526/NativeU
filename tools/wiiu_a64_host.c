@@ -160,11 +160,74 @@ void ext_call(Ctx* c, uint32_t target) {
 
 // ---------------------------------------------------------------- interpreter step (also the native helper)
 static int g_unknown;
-static double approx_recip(double x) { return 1.0 / x; }
+// fres / frsqrte: the Espresso estimate tables and algorithm of nWiiURuntime ppc_semantics_inl.h
+// (approximate_reciprocal / approximate_rsqrt, source-verified there against Dolphin FloatUtils), copied 1:1
+typedef struct { int base, dec; } EstEntry;
+static const EstEntry kFrsqrteTable[32] = {
+    {0x1a7e800, -0x568}, {0x17cb800, -0x4f3}, {0x1552800, -0x48d}, {0x130c000, -0x435}, {0x10f2000, -0x3e7},
+    {0x0eff000, -0x3a2}, {0x0d2e000, -0x365}, {0x0b7c000, -0x32e}, {0x09e5000, -0x2fc}, {0x0867000, -0x2d0},
+    {0x06ff000, -0x2a8}, {0x05ab800, -0x283}, {0x046a000, -0x261}, {0x0339800, -0x243}, {0x0218800, -0x226},
+    {0x0105800, -0x20b}, {0x3ffa000, -0x7a4}, {0x3c29000, -0x700}, {0x38aa000, -0x670}, {0x3572000, -0x5f2},
+    {0x3279000, -0x584}, {0x2fb7000, -0x524}, {0x2d26000, -0x4cc}, {0x2ac0000, -0x47e}, {0x2881000, -0x43a},
+    {0x2665000, -0x3fa}, {0x2468000, -0x3c2}, {0x2287000, -0x38e}, {0x20c1000, -0x35e}, {0x1f12000, -0x332},
+    {0x1d79000, -0x30a}, {0x1bf4000, -0x2e6}};
+static const EstEntry kFresTable[32] = {
+    {0x7ff800, 0x3e1}, {0x783800, 0x3a7}, {0x70ea00, 0x371}, {0x6a0800, 0x340}, {0x638800, 0x313},
+    {0x5d6200, 0x2ea}, {0x579000, 0x2c4}, {0x520800, 0x2a0}, {0x4cc800, 0x27f}, {0x47ca00, 0x261},
+    {0x430800, 0x245}, {0x3e8000, 0x22a}, {0x3a2c00, 0x212}, {0x360800, 0x1fb}, {0x321400, 0x1e5},
+    {0x2e4a00, 0x1d1}, {0x2aa800, 0x1be}, {0x272c00, 0x1ac}, {0x23d600, 0x19b}, {0x209e00, 0x18b},
+    {0x1d8800, 0x17c}, {0x1a9000, 0x16e}, {0x17ae00, 0x15b}, {0x14f800, 0x15b}, {0x124400, 0x143},
+    {0x0fbe00, 0x143}, {0x0d3800, 0x12d}, {0x0ade00, 0x12d}, {0x088400, 0x11a}, {0x065000, 0x11a},
+    {0x041c00, 0x108}, {0x020c00, 0x106}};
+static double approx_recip(double val) {
+    int64_t integral = (int64_t)B(val);
+    const int64_t mantissa = integral & (((int64_t)1 << 52) - 1);
+    const int64_t sign = integral & (int64_t)(1ull << 63);
+    int64_t exponent = integral & ((int64_t)0x7FF << 52);
+    if (mantissa == 0 && exponent == 0) return copysign(INFINITY, val);
+    if (exponent == ((int64_t)0x7FF << 52)) {
+        if (mantissa == 0) return copysign(0.0, val);
+        return D((uint64_t)(integral | ((int64_t)1 << 51)));
+    }
+    if (exponent < ((int64_t)895 << 52)) return copysign((double)3.40282346638528859812e+38F, val);
+    if (exponent >= ((int64_t)1149 << 52)) return copysign(0.0, val);
+    exponent = ((int64_t)0x7FD << 52) - exponent;
+    const int index = (int)(mantissa >> 37);
+    const EstEntry* entry = &kFresTable[index / 1024];
+    integral = sign | exponent;
+    integral |= (int64_t)(entry->base - (entry->dec * (index % 1024) + 1) / 2) << 29;
+    return D((uint64_t)integral);
+}
 // IEEE negate after the fused op, kept apart so the compiler cannot fold it into fnmadd / fnmsub (whose default-NaN
 // and zero signs differ); the emitter emits the same two steps
 static inline double nfma(double a, double b, double c) { double r = fma(a, b, c); __asm__("" : "+w"(r)); return -r; }
-static double approx_rsqrt(double x) { return 1.0 / sqrt(x); }
+static double approx_rsqrt(double val) {
+    int64_t integral = (int64_t)B(val);
+    int64_t mantissa = integral & (((int64_t)1 << 52) - 1);
+    const int64_t sign = integral & (int64_t)(1ull << 63);
+    int64_t exponent = integral & ((int64_t)0x7FF << 52);
+    if (mantissa == 0 && exponent == 0) return sign ? -INFINITY : INFINITY;
+    if (exponent == ((int64_t)0x7FF << 52)) {
+        if (mantissa == 0) return sign ? (double)NAN : 0.0;
+        return D((uint64_t)(integral | ((int64_t)1 << 51)));
+    }
+    if (sign) return (double)NAN;
+    if (!exponent) {
+        do {
+            exponent -= (int64_t)1 << 52;
+            mantissa <<= 1;
+        } while (!(mantissa & ((int64_t)1 << 52)));
+        mantissa &= ((int64_t)1 << 52) - 1;
+        exponent += (int64_t)1 << 52;
+    }
+    const int64_t exponent_lsb = exponent & ((int64_t)1 << 52);
+    exponent = (((int64_t)0x3FF << 52) - ((exponent - ((int64_t)0x3FE << 52)) / 2)) & ((int64_t)0x7FF << 52);
+    integral = sign | exponent;
+    const int index = (int)((exponent_lsb | mantissa) >> 37);
+    const EstEntry* entry = &kFrsqrteTable[index / 2048];
+    integral |= (int64_t)(entry->base + entry->dec * (index % 2048)) << 26;
+    return D((uint64_t)integral);
+}
 
 static double psq_read(Ctx* c, uint32_t a, unsigned q) {
     uint32_t v = c->gqr[q & 7];
@@ -393,6 +456,25 @@ void step(Ctx* c, uint32_t w, uint32_t pc) {
             break;
         }
         case 12: set_single(c, rD, (double)(float)b2); break;
+        case 14: {   // fctiw: FPSCR[RN] rounding, as ppc_semantics_inl.h fctiw
+            uint32_t r = 0x80000000u;
+            if (isfinite(b2)) {
+                double rd;
+                switch (c->fpscr & 3) {
+                case 0: {
+                    double lower = floor(b2), fr = b2 - lower;
+                    rd = fr < 0.5 ? lower : (fr > 0.5 || fmod(lower, 2.0) != 0) ? lower + 1 : lower;
+                    break;
+                }
+                case 1: rd = trunc(b2); break;
+                case 2: rd = ceil(b2); break;
+                default: rd = floor(b2); break;
+                }
+                if (rd >= -2147483648.0 && rd < 2147483648.0) r = (uint32_t)(int32_t)rd;
+            }
+            c->fpr[rD][0] = r;
+            break;
+        }
         case 15: {
             uint32_t r = 0x80000000u;
             if (isfinite(b2) && b2 >= -2147483648.0 && b2 < 2147483648.0) r = (uint32_t)(int32_t)trunc(b2);
@@ -568,7 +650,15 @@ static uint32_t rnd_word(void) {
     }
 }
 static double rnd_double(void) {
-    switch (rnd() % 12) {
+    static const double edge[] = {2147483647.0, 2147483647.5, 2147483648.0, 2147483648.5, -2147483648.0, -2147483648.5,
+                                  -2147483649.0, -2147483647.5, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 4294967296.0, 1e300,
+                                  -1e300, 4.9e-324, -4.9e-324, 2.2250738585072009e-308, 1.1754943508222875e-38,
+                                  9.223372036854775807e18, -9.3e18, 0.25, 0.9999999999999999};
+    switch (rnd() % 16) {
+    case 12: return edge[rnd() % (sizeof edge / sizeof edge[0])];
+    case 13: { uint64_t b = ((uint64_t)rnd() << 32) | rnd(); if (rnd() & 1) b &= 0x800FFFFFFFFFFFFFull; return D(b); }   // any / denormal
+    case 14: return D(((uint64_t)rnd() << 32) | rnd());
+    case 15: return (double)((int32_t)rnd() >> (rnd() % 24)) + (double)(rnd() % 4) * 0.25;
     case 0: return 0.0;
     case 1: return -0.0;
     case 2: return (double)(float)((int32_t)rnd() % 100000) / 3.0;
@@ -598,7 +688,7 @@ static void gen_state(Ctx* c, uint8_t* mem, uint32_t entry) {
     static const uint32_t gq[8] = {0, 0, 0x40004, 0x50005, 0x60006, 0x70007, 0, 0};
     for (int q = 0; q < 8; ++q) c->gqr[q] = gq[q];
     if (rnd() % 8 == 0) c->gqr[rnd() % 8] = (rnd() & 0x3F073F07u);
-    c->fpscr = 0;
+    c->fpscr = rnd() & 3;   // RN: fctiw
     c->pc = entry;
     for (uint32_t a = 0; a < WIN_A_SIZE; a += 4) { uint32_t v = __builtin_bswap32(rnd_word()); memcpy(mem + WIN_A + a, &v, 4); }
     for (uint32_t a = 0; a < WIN_S_SIZE; a += 4) { uint32_t v = __builtin_bswap32(rnd_word()); memcpy(mem + WIN_S + a, &v, 4); }
@@ -717,6 +807,9 @@ int main(int argc, char** argv) {
             int sr = interp_run(&ref, 2000000);
             steps0 += g_interp_steps - st;
             stops[sr]++;
+            // the reference hit its step cap (e.g. a zoo mtlr / blr loop): the native side cannot stop at the same
+            // instruction, so the seed is not comparable; counted under "steps" and skipped
+            if (sr == STOP_STEPS) { munmap(ma, ARENA); munmap(mb, ARENA); continue; }
             if (sr == STOP_UNKNOWN) { fprintf(stderr, "unknown form at %08x (%08x)\n", ref.pc, rd32(ref.pc)); bad++; munmap(ma, ARENA); munmap(mb, ARENA); continue; }
             // native, then the interpreter from wherever it left the tier
             g_mem = mb; g_unknown = 0;

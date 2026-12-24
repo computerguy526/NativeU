@@ -209,19 +209,139 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("ENTRIES[] = {0x00000100u,0x00000200u}", t)
 
     def test_helper_stores_destination_fpr(self):
-        # fctiwz f13, f12 writes one lane: the old f13 must be in ctx before the two-lane reload
-        fctiwz = (63 << 26) | (13 << 21) | (12 << 11) | (15 << 1)
-        src = E.build(image([fctiwz, 0x4E800020]), funcs_file([BASE], BASE + 8), [BASE], {}, {})[4]
+        # mffs f13 writes one lane (helper form): the old f13 must be in ctx before the two-lane reload
+        mffs = (63 << 26) | (13 << 21) | (583 << 1)
+        fadd = H._af(63, 13, 13, 13, 0, 21)   # keeps f13 in the map
+        src = E.build(image([fadd, mffs, 0x4E800020]), funcs_file([BASE], BASE + 12), [BASE], {}, {})[4]
         head = src.split("bl nxa_helper_f")[0]
-        for r in (12, 13):
-            self.assertRegex(head, r"str q\d+, \[x29, #%d\]" % (E.CTX["fpr"] + 16 * r))
+        self.assertRegex(head, r"str q\d+, \[x29, #%d\]" % (E.CTX["fpr"] + 16 * 13))
 
     def test_zoo_kinds_decode_native(self):
         rng = random.Random(3)
-        for kind in range(36):
+        for kind in range(H.ZOO_CLASSES):
             for w in H.zoo_function(rng, n=8, kind=kind)[:-1]:
                 i = E.decode(0x02000100, w)
                 self.assertNotEqual(i.op[:2], "op", "kind %d word %08x" % (kind, w))
+
+
+
+# ---- nxa64fp: native fsel / fctiw(z) / frsqrte / stfiwx
+def ref_rsqrt_bits(b):
+    """Python port of approximate_rsqrt (nWiiURuntime ppc_semantics_inl.h) on raw bits, positive normals only."""
+    m, e = b & ((1 << 52) - 1), b & (0x7FF << 52)
+    lsb = e & (1 << 52)
+    e = ((0x3FF << 52) - ((e - (0x3FE << 52)) // 2)) & (0x7FF << 52)   # even multiple: // == C division
+    idx = (lsb | m) >> 37
+    base, dec = E.FRSQRTE_TAB[idx // 2048]
+    return e | ((base + dec * (idx % 2048)) << 26)
+
+
+def a64_rsqrt_bits(b):
+    """the integer steps e_frsqrte emits, in Python."""
+    x1 = b >> 52
+    ent = ((b >> 48) & 15) | ((x1 & 1) << 4)
+    base, dec = E.FRSQRTE_TAB[ent]
+    x2 = base + dec * ((b >> 37) & 0x7FF)
+    return ((((0xBFC - x1) >> 1) << 52) | ((x2 << 26) & ((1 << 64) - 1))) & ((1 << 64) - 1)
+
+
+def ref_fctiw(v, rn):
+    import math
+    if math.isnan(v) or math.isinf(v):
+        return 0x80000000
+    if rn == 0:
+        lo = math.floor(v)
+        fr = v - lo
+        r = lo if fr < 0.5 else lo + 1 if (fr > 0.5 or math.fmod(lo, 2.0) != 0) else lo
+    else:
+        r = (math.trunc, math.ceil, math.floor)[rn - 1](v)
+    return (int(r) & 0xFFFFFFFF) if -2147483648.0 <= r < 2147483648.0 else 0x80000000
+
+
+def a64_fctiw(v, rn):
+    import math
+    if math.isnan(v):
+        return 0x80000000                       # fcmp vs -> w1
+    if math.isinf(v):
+        x = (1 << 63) - 1 if v > 0 else -(1 << 63)
+    else:
+        r = {0: round(v), 1: math.trunc(v), 2: math.ceil(v), 3: math.floor(v)}[rn]   # round() = half-even = frintn
+        x = max(-(1 << 63), min((1 << 63) - 1, int(r)))                             # fcvtzs x saturates
+    return (x & 0xFFFFFFFF) if -(1 << 31) <= x < (1 << 31) else 0x80000000
+
+
+class FpFormsTest(unittest.TestCase):
+    def test_forms_native(self):
+        for w, op in ((H._af(63, 1, 2, 3, 4, 23), "fsel"), (H._x(15, 1, 0, 2, 0, op=63), "fctiwz"),
+                      (H._x(15, 1, 0, 2, 1, op=63), "fctiwz"), (H._x(14, 1, 0, 2, 0, op=63), "fctiw"),
+                      (H._x(26, 1, 0, 2, 0, op=63), "frsqrte"), (H._x(983, 1, 3, 4), "stfiwx")):
+            i = E.decode(BASE, w)
+            self.assertEqual(i.op, op)
+            self.assertTrue(i.native, "%s %08x" % (op, w))
+        st = E.decode(BASE, H._x(983, 1, 0, 4))
+        self.assertEqual((st.mem, st.gr, st.fr, st.f["size"]), ("store", [4], [1], 4))
+
+    def test_table_matches_runtime_and_host(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "nWiiURuntime", "include", "runtime", "ppc_semantics_inl.h")) as fh:
+            hdr = fh.read()
+        body = hdr.split("kFrsqrteTable{{")[1].split("}};")[0]
+        rt = [(int(a, 16), -int(b, 16)) for a, b in re.findall(r"\{(0x[0-9a-f]+), -(0x[0-9a-f]+)\}", body)]
+        self.assertEqual(rt, list(E.FRSQRTE_TAB))
+        with open(os.path.join(here, "wiiu_a64_host.c")) as fh:
+            host = fh.read().split("kFrsqrteTable[32] = {")[1].split("};")[0]
+        hs = [(int(a, 16), -int(b, 16)) for a, b in re.findall(r"\{(0x[0-9a-f]+), -(0x[0-9a-f]+)\}", host)]
+        self.assertEqual(hs, list(E.FRSQRTE_TAB))
+
+    def test_rsqrt_integer_path_equals_reference(self):
+        rng = random.Random(7)
+        vals = [struct.unpack(">Q", struct.pack(">d", v))[0] for v in (1.0, 2.0, 0.25, 3.0, 1e300, 1e-300, 1.17549435e-38)]
+        vals += [(rng.randrange(1, 0x7FF) << 52) | rng.getrandbits(52) for _ in range(20000)]
+        vals += [(e << 52) | m for e in (1, 2, 0x3FE, 0x3FF, 0x7FD, 0x7FE) for m in (0, (1 << 52) - 1, 1 << 37, 0x7FF << 37)]
+        for b in vals:
+            self.assertEqual(a64_rsqrt_bits(b), ref_rsqrt_bits(b), hex(b))
+
+    def test_fctiw_saturation_model(self):
+        inf, nan = float("inf"), float("nan")
+        edge = [0.0, -0.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 2147483647.0, 2147483647.5, 2147483648.0, -2147483648.0,
+                -2147483648.5, -2147483649.0, 4294967296.0, 1e300, -1e300, 5e-324, inf, -inf, nan, 9.3e18, -9.3e18]
+        rng = random.Random(3)
+        edge += [rng.uniform(-3e9, 3e9) for _ in range(5000)]
+        for v in edge:
+            for rn in range(4):
+                self.assertEqual(a64_fctiw(v, rn), ref_fctiw(v, rn), (v, rn))
+
+    def _emit(self, words):
+        n = len(words) * 4 + 4
+        return E.build(image(words + [0x4E800020]), funcs_file([BASE], BASE + n), [BASE], {}, {})[4]
+
+    def test_fsel_and_fctiwz_inline(self):
+        src = self._emit([H._af(63, 1, 2, 3, 4, 23), H._x(15, 5, 0, 1, 1, op=63)])
+        body = src.split("nxa_enter:")[0]
+        self.assertIn("fcsel d16,", body)
+        self.assertIn(", ge", body)
+        self.assertIn("fcvtzs x0,", body)
+        self.assertNotIn("bl nxa_helper", body)
+        self.assertNotIn("str x30", body)       # leaf: no helper path
+
+    def test_frsqrte_cold_path(self):
+        cmpw = H._d(11, 0, 3, 0)                  # cmpwi r3,0 (CR0 cached in x17 across frsqrte)
+        beq = (16 << 26) | (12 << 21) | (2 << 16) | 8
+        src = self._emit([cmpw, H._x(26, 1, 0, 2, 0, op=63), beq, H._d(14, 3, 0, 1)])
+        body = src.split("nxa_enter:")[0]
+        self.assertIn("str x30, [sp, #-16]!", body)
+        self.assertIn("adrp x16, nxa_frsqrte_tab", body)
+        cold = body.split("b.hs ")[1]
+        self.assertIn("str x17, [sp, #-16]!", cold)
+        self.assertIn("ldr x17, [sp], #16", cold)
+        self.assertRegex(cold, r"str q\d+, \[x29, #%d\]" % (E.CTX["fpr"] + 16 * 1))   # fD stored before reload
+        self.assertIn("nxa_frsqrte_tab:", src)
+
+    def test_stfiwx_store(self):
+        body = self._emit([H._x(983, 1, 3, 4)]).split("nxa_enter:")[0]
+        self.assertRegex(body, r"fmov w2, s\d+")
+        self.assertIn("rev w2, w2", body)
+        self.assertRegex(body, r"str w2, \[x28, w\d+, uxtw\]")
 
 
 if __name__ == "__main__":
