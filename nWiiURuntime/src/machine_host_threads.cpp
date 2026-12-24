@@ -983,13 +983,9 @@ bool Machine::yield_would_switch() const {
 // steps in the same order as the round after a reschedule: book the slice (guest clock, run budget), stop for
 // pause / budget / terminal, service a thread-dump request, wake sleepers, fire alarms, pick in this worker's core
 // rotation. The thread goes on only when that pick is itself, on this core, with no callback begun.
-bool Machine::continue_inline(uint32_t kind) {
-    if (host_ == nullptr || current_ == nullptr || t_worker_cores_ == nullptr || t_worker_next_core_ == nullptr)
-        return false;
+bool Machine::round_prelude() {
     Thread& self = *current_;
     auto& host = *host_;
-    auto& counters = sliceinline::counters();
-    if (self.state != ThreadState::ready) return false;
     const uint64_t now_count = self.cpu.instruction_count;
     const uint64_t delta = now_count - slice_start_instruction_count_;
     coreinit_.advance_ticks(delta);
@@ -1001,14 +997,24 @@ bool Machine::continue_inline(uint32_t kind) {
             host.budget_reached = true;
             host.notify_main();
         }
-        if (host.shutdown || host.paused || host.budget_reached || host.terminal.has_value()) {
-            counters.refused.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
+        if (host.shutdown || host.paused || host.budget_reached || host.terminal.has_value()) return false;
     }
     service_thread_dump_request(*this);
     wake_elapsed_sleepers();
     fire_due_alarms();
+    return true;
+}
+
+bool Machine::continue_inline(uint32_t kind) {
+    if (host_ == nullptr || current_ == nullptr || t_worker_cores_ == nullptr || t_worker_next_core_ == nullptr)
+        return false;
+    Thread& self = *current_;
+    auto& counters = sliceinline::counters();
+    if (self.state != ThreadState::ready) return false;
+    if (!round_prelude()) {
+        counters.refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     const auto& cores = *t_worker_cores_;
     size_t& next_core = *t_worker_next_core_;
     Thread* picked = nullptr;
@@ -1173,6 +1179,83 @@ bool Machine::rendezvous_spin(uint32_t missing_cores) {
     return continue_inline(sliceinline::kRendezvous);
 }
 
+// nxrdvdirect (slice_inline.h): the round that would follow this OSWaitRendezvous slice end, done here under the
+// gate, and the worker handed straight to its pick. The current thread is waiting (incomplete rendezvous) or
+// running with pc = lr (it released the rendezvous); it may also be ready already if a spin let the gate go and the
+// release came meanwhile.
+HleAction Machine::rendezvous_direct(HleAction fallback) {
+    auto& counters = sliceinline::counters();
+    if (host_ == nullptr || current_ == nullptr || t_worker_cores_ == nullptr || t_worker_next_core_ == nullptr ||
+        t_worker_index_ >= host_->active.size() || host_->active[t_worker_index_] != current_)
+        return fallback;
+    Thread& self = *current_;
+    if (!t_handoff_ok_) {
+        counters.rdv_refused.fetch_add(1, std::memory_order_relaxed);
+        return fallback;
+    }
+    // The releaser: requeued as the worker would requeue it at the slice end (no wake-up for its own requeue).
+    const bool requeued = self.state == ThreadState::running;
+    if (requeued) {
+        requeue_self_ = true;
+        enqueue(self);
+        requeue_self_ = false;
+    }
+    const auto refuse = [&] {
+        if (requeued) {  // back to running: the worker requeues it at the slice end exactly as without the word
+            self.state = ThreadState::running;
+            coreinit_.set_thread_state(self.address, abi::kThreadRunning);
+        }
+        counters.rdv_refused.fetch_add(1, std::memory_order_relaxed);
+        return fallback;
+    };
+    if (!round_prelude()) return refuse();
+    // The round's pick (dry: begins no callback, counts no grant) with the round's inputs: this worker's rotation,
+    // and `self` available (the round clears active[worker] before it picks).
+    const auto& cores = *t_worker_cores_;
+    size_t& next_core = *t_worker_next_core_;
+    const size_t start = sliceinline::rdv_ignore_rotation_for_test().load(std::memory_order_relaxed) ? 0 : next_core;
+    Thread* picked = nullptr;
+    uint32_t picked_core = 0;
+    bool borrow = false, starved = false;
+    for (size_t tried = 0; tried < cores.size() && picked == nullptr; ++tried) {
+        const uint32_t core = cores[(start + tried) % cores.size()];
+        picked = pick_for_core(core, &self, true, &borrow, &starved);
+        if (picked != nullptr) picked_core = core;
+    }
+    // Nothing ready (the round idles / sleeps / reports a deadlock) or a callback would begin (begin_callback and its
+    // NWIIU_CB_UNGATED job stay with the round): today's path.
+    if (picked == nullptr || borrow) return refuse();
+    // Commit what the round's pick + dispatch would have done.
+    if (starved) ++starve_guard_grants_;
+    next_core = (next_core + 1) % cores.size();
+    if (picked == &self && picked_core == current_core_) {
+        // The releaser itself, on its core: it goes on in this slice (as SYNC_CB_INLINE=2's continue_inline).
+        self.state = ThreadState::running;
+        coreinit_.set_thread_state(self.address, abi::kThreadRunning);
+        timeline::dispatched(this, self.address);
+        last_active_thread_ = self.address;
+        counters.rdv_resume.fetch_add(1, std::memory_order_relaxed);
+        return HleAction::resume;
+    }
+    // Already ready (a spin let the gate go and the release came meanwhile): the worker would wake idle workers for
+    // it after the slice, as for any thread left ready.
+    if (!requeued && self.state == ThreadState::ready) notify_host_threads();
+    // Hand-off: the picked thread becomes this worker's current thread now; the worker runs its slice when this
+    // one unwinds, without the gate and without a round (host_worker). host.busy is unchanged (one thread per
+    // worker before and after).
+    current_ = picked;
+    current_core_ = picked_core;
+    picked->state = ThreadState::running;
+    coreinit_.set_thread_state(picked->address, abi::kThreadRunning);
+    timeline::dispatched(this, picked->address);
+    last_active_thread_ = picked->address;
+    slice_start_instruction_count_ = picked->cpu.instruction_count;
+    host_->active[t_worker_index_] = picked;
+    t_handoff_ = picked;
+    counters.rdv_handoff.fetch_add(1, std::memory_order_relaxed);
+    return HleAction::reschedule;
+}
+
 Machine::Thread* Machine::select_for_core(uint32_t core) {
     return pick_for_core(core, nullptr, false, nullptr, nullptr);
 }
@@ -1304,6 +1387,9 @@ void Machine::host_worker(uint32_t worker) {
     const bool frame_cost = framecost::on();
     const bool trace = NWII_CACHED_GETENV("NWIIU_HOST_THREADS_TRACE") != nullptr;
     const bool profile = NWII_CACHED_GETENV("NWIIU_THREAD_SLICE_PROFILE") != nullptr;
+    // nxrdvdirect: a hand-off skips the round's per-slice timers / traces, so they refuse it.
+    t_handoff_ok_ = !frame_cost && !trace && !profile;
+    t_handoff_ = nullptr;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_profile;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_elapsed;
     auto profile_time = std::chrono::steady_clock::now();
@@ -1433,7 +1519,7 @@ void Machine::host_worker(uint32_t worker) {
         last_active_thread_ = selected->address;
         const uint64_t before = selected->cpu.instruction_count;
         slice_start_instruction_count_ = before;
-        const uint64_t endpoint =
+        uint64_t endpoint =
             before > std::numeric_limits<uint64_t>::max() - host.quantum
                 ? std::numeric_limits<uint64_t>::max()
                 : before + host.quantum;
@@ -1461,6 +1547,8 @@ void Machine::host_worker(uint32_t worker) {
         sliceprobe::t_exit_noted = false;
         sliceprobe::t_end_import = 0;
         lock.unlock();
+        ExecutionSlice slice;
+      slice_again:  // nxrdvdirect: a hand-off armed by the OSWaitRendezvous handler comes back here
         if (cbungated::t_job.kind != 0) {
             // nxcbgate NWIIU_CB_UNGATED: the AX stage work begin_callback left, without the gate (AX lock only),
             // before the borrowed thread runs a single instruction of the callback (runtime/cb_ungated.h).
@@ -1485,8 +1573,22 @@ void Machine::host_worker(uint32_t worker) {
             }
             if (job_t0 != 0) cbungated::add(schedphase::t_slot, cbungated::kJob, schedphase::g_clock() - job_t0);
         }
-        auto slice = executor_.run_slice(selected->cpu, endpoint,
-                                         selected->address);
+        slice = executor_.run_slice(selected->cpu, endpoint, selected->address);
+        if (t_handoff_ != nullptr) {
+            // nxrdvdirect (Machine::rendezvous_direct): under the gate the handler booked this slice, ran the round's
+            // steps and pick, and made the picked thread current (running, active[worker], slice start). Its slice
+            // follows with a fresh quantum, as from the round; the gate is not taken here.
+            selected = t_handoff_;
+            t_handoff_ = nullptr;
+            const uint64_t start = selected->cpu.instruction_count;
+            endpoint = start > std::numeric_limits<uint64_t>::max() - host.quantum ? std::numeric_limits<uint64_t>::max()
+                                                                                   : start + host.quantum;
+            gatecost::t_main = selected->address == main_thread_address();
+            gatecost::t_thread = selected->address;
+            sliceprobe::t_exit_noted = false;
+            sliceprobe::t_end_import = 0;
+            goto slice_again;
+        }
         gatecost::t_main = false;
         gatecost::t_thread = 0;
         const auto slice_end = profile ? std::chrono::steady_clock::now()
@@ -1614,6 +1716,7 @@ void Machine::host_worker(uint32_t worker) {
                     if (sliceinline::level() != 0 || sliceinline::spin_us() != 0)
                         line += sliceinline::take_line(frames);  // nxslice
                     if (sliceinline::direct() != 0) line += sliceinline::take_direct_line(frames);  // nxsyncdirect
+                    if (sliceinline::rdv_direct() != 0) line += sliceinline::take_rdv_line(frames);  // nxrdvdirect
                     line += sliceprobe::take_line(
                         frames,
                         [](void* ctx, uint32_t pc) -> const char* {
@@ -1743,6 +1846,7 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             std::fprintf(stderr, "nxslice: sync_cb_inline=%d rendezvous_spin_us=%u\n", sliceinline::level(),
                          sliceinline::spin_us());
         if (sliceinline::direct() != 0) std::fprintf(stderr, "nxsyncdirect: sync_direct=1\n");
+        if (sliceinline::rdv_direct() != 0) std::fprintf(stderr, "nxrdvdirect: rdv_direct=1\n");
         cafe_runtime_.gx2().set_event_dispatch(
             [host = host_.get()](const std::function<void()>& work) {
                 host->run_on_main(work);

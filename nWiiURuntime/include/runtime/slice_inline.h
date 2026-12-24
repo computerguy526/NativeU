@@ -55,6 +55,32 @@
 //   instruction endpoint (the quantum): equal-priority peers, the other Cafe core of a shared worker, sleepers,
 //   alarms and the starve guard are served at the next round instead of at the task boundary, as for any guest code.
 //   Counters (sliceprobe armed): " sdirect=<n/f>,fallback:<n/f>" on the nxgate: line.
+//
+// nxrdvdirect (2026-12-24): word NWIIU_NX_RDV_DIRECT=1 (default 0 = today's code, any other slice word).
+//   nxcensus20 rig census (best20, Yoshi level): 127 OSWaitRendezvous slice ends per frame (+ 73 spin skips): the three
+//   core-main threads meet ~43x/f and host worker 0 serves Cafe cores 0 + 2, so a waiter that blocks always needs
+//   its worker for the missing core's thread. Each such end = executor unwind, gate drop, gate re-take (contended),
+//   post / requeue / ctl steps and a full round before the next thread runs.
+//   With the word the OSWaitRendezvous handler, already under the gate, does that round itself and hands the worker
+//   straight to the picked thread:
+//     * not complete (the waiter is registered by block_current, after a refused / skipped spin): the round's steps
+//       in place (Machine::round_prelude: slice delta to the guest clock and the run budget, stop for pause / budget
+//       / terminal, thread-dump request, sleepers, alarms) and the dry pick (pick_for_core) in the worker's core
+//       rotation. A thread picked, no callback begun: it becomes this worker's current thread (running, active,
+//       fresh slice start) and the handler returns reschedule; the worker skips the gate and the round and runs
+//       the picked thread's slice (Machine::t_handoff_).
+//     * complete and released: the releaser is requeued as the round would requeue it, then the same pick: itself
+//       on its core = goes on in place (resume, as SYNC_CB_INLINE=2); another thread = the hand-off.
+//     * refused (nothing ready, a callback would begin, pause / budget / terminal, diagnostic slice timers on):
+//       today's path, the worker's round decides.
+//   Same guest-visible order: the pick is the round's own code with the round's inputs (the round would have
+//   cleared active[worker] for this thread and booked the same instruction delta), the rotation advances once as
+//   in the round, starve grants are counted as in the round, and a pick that begins a callback is left to the round
+//   (its CB_UNGATED job must run off the gate before the slice). Deciding inside the handler is one of the
+//   interleavings the round already allows (the gate is free between the handler's leave() and the round's lock()).
+//   Workers still park only at the top of a round: a hand-off is refused once pause / budget / terminal is set, so
+//   a save state never sees a worker mid hand-off. A hand-off slice gets a fresh quantum, exactly as from the round.
+//   Counters (sliceprobe armed): " rdvdirect=handoff:<n/f>,resume:<n/f>,refused:<n/f>" on the nxgate: line.
 
 #include <array>
 #include <atomic>
@@ -89,6 +115,11 @@ inline int& direct() {
     static int v = direct_from(std::getenv("NWIIU_NX_SYNC_DIRECT"));
     return v;
 }
+// nxrdvdirect NWIIU_NX_RDV_DIRECT (read on first use; tests may assign).
+inline int& rdv_direct() {
+    static int v = direct_from(std::getenv("NWIIU_NX_RDV_DIRECT"));
+    return v;
+}
 inline uint32_t& spin_us() {
     static uint32_t v = spin_from(std::getenv("NWIIU_NX_RENDEZVOUS_SPIN"));
     return v;
@@ -110,6 +141,7 @@ struct Counters {
     std::array<std::atomic<uint64_t>, kKinds> inlined{};
     std::atomic<uint64_t> refused{}, spin_ok{}, spin_timeout{}, spin_skip{};
     std::atomic<uint64_t> direct{}, direct_fallback{};  // nxsyncdirect
+    std::atomic<uint64_t> rdv_handoff{}, rdv_resume{}, rdv_refused{};  // nxrdvdirect
 };
 inline Counters& counters() {
     static Counters c;
@@ -155,6 +187,23 @@ inline std::string take_direct_line(uint64_t frames) {
 
 // Test hook (negative control): the direct path ignores ready higher-priority threads.
 inline std::atomic<bool>& direct_ignore_priority_for_test() {
+    static std::atomic<bool> v{false};
+    return v;
+}
+
+// nxrdvdirect: " rdvdirect=handoff:<n/f>,resume:<n/f>,refused:<n/f>" (printed when the word is on).
+inline std::string take_rdv_line(uint64_t frames) {
+    auto& c = counters();
+    const double f = frames == 0 ? 1.0 : static_cast<double>(frames);
+    char buf[100];
+    std::snprintf(buf, sizeof buf, " rdvdirect=handoff:%.1f,resume:%.1f,refused:%.1f", c.rdv_handoff.exchange(0) / f,
+                  c.rdv_resume.exchange(0) / f, c.rdv_refused.exchange(0) / f);
+    return buf;
+}
+
+// Test hook (negative control): the hand-off pick ignores the worker's core rotation (always starts at its first
+// core).
+inline std::atomic<bool>& rdv_ignore_rotation_for_test() {
     static std::atomic<bool> v{false};
     return v;
 }

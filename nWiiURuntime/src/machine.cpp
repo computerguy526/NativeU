@@ -45,6 +45,8 @@ thread_local size_t* Machine::t_worker_next_core_ = nullptr;
 thread_local uint32_t Machine::t_worker_index_ = 0;
 thread_local bool Machine::t_last_return_sync_ = false;
 thread_local bool Machine::t_sync_direct_ = false;
+thread_local Machine::Thread* Machine::t_handoff_ = nullptr;  // nxrdvdirect
+thread_local bool Machine::t_handoff_ok_ = false;
 
 namespace {
 

@@ -1,5 +1,6 @@
 #include "runtime/gate_cost.h"
 #include "runtime/slice_probe.h"
+#include "runtime/slice_inline.h"  // nxrdvdirect
 #include "runtime/memory_watch.h"
 #include "runtime/cafe_capture_policy.h"
 #include "runtime/yield_park.h"
@@ -5623,11 +5624,14 @@ runtime.register_handler(
                 // nxslice NWIIU_NX_RENDEZVOUS_SPIN: poll briefly off the gate while the missing cores run; the
                 // release commits this (registered) waiter: r3 = 1, pc = lr.
                 if (machine_->rendezvous_spin(core_mask & 7u & ~arrivals)) return HleAction::resume;
+                // nxrdvdirect NWIIU_NX_RDV_DIRECT: the round in place, the worker goes straight to the next thread.
+                if (sliceinline::rdv_direct() != 0) return machine_->rendezvous_direct(HleAction::reschedule);
                 return HleAction::reschedule;
             }
             cpu.gpr[3] = 1;
             if (released) {
                 cpu.pc = cpu.lr;
+                if (sliceinline::rdv_direct() != 0) return machine_->rendezvous_direct(HleAction::reschedule);
                 // nxslice NWIIU_NX_SYNC_CB_INLINE=2: the releaser goes on when the round would pick it again.
                 if (machine_->inline_after_rendezvous_release()) return HleAction::resume;
                 return HleAction::reschedule;

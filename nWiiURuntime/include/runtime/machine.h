@@ -191,6 +191,11 @@ public:
     bool take_sync_direct();
     bool inline_after_rendezvous_release();
     bool rendezvous_spin(uint32_t missing_cores);
+    // nxrdvdirect NWIIU_NX_RDV_DIRECT (slice_inline.h): the OSWaitRendezvous handler's action once the current thread
+    // is blocked (incomplete; after a refused spin) or released the rendezvous (pc = lr already set). Does the
+    // round in place and hands this worker to the picked thread: resume (the releaser itself goes on), reschedule
+    // with a hand-off armed (the worker runs the picked thread's slice next, no round), or `fallback` (refused).
+    HleAction rendezvous_direct(HleAction fallback);
 
     // nustate (savestate.h): the whole guest machine (memory, threads,
     // scheduler, every HLE object) at a run boundary. state_refusal() names
@@ -292,6 +297,11 @@ private:
     Thread* pick_for_core(uint32_t core, const Thread* self, bool dry, bool* borrow, bool* starved_out);
     // nxslice: the scheduler round in place for the current thread (state ready); true = it is running again.
     bool continue_inline(uint32_t kind);
+    // nxslice / nxrdvdirect: the round's steps before its pick, in place (slice delta to the guest clock and the run
+    // budget, pause / budget / terminal check, thread-dump request, sleepers, alarms). false = the round must run.
+    bool round_prelude();
+    static thread_local Thread* t_handoff_;      // nxrdvdirect: the thread the worker runs next without a round
+    static thread_local bool t_handoff_ok_;      // nxrdvdirect: this worker allows hand-offs (no slice timers)
     static thread_local const std::vector<uint32_t>* t_worker_cores_;  // this host worker's Cafe cores
     static thread_local size_t* t_worker_next_core_;                    // and its rotation (host_worker locals)
     static thread_local uint32_t t_worker_index_;
