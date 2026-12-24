@@ -9,6 +9,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(cmake/NwiiuPgo.cmake)
 nwiiu_pgo_apply()
 
+# ThreadSanitizer for the whole tree. Must come before every add_subdirectory / add_executable.
+option(NWIIU_TSAN "Build the tree with -fsanitize=thread and add the TSan-only controls" OFF)
+if(NWIIU_TSAN)
+    add_compile_options(-g -fsanitize=thread)
+    add_link_options(-fsanitize=thread)
+endif()
+
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
 
