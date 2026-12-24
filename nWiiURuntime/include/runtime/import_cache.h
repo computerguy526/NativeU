@@ -3,6 +3,7 @@
 #include "runtime/executor.h"
 #include "runtime/leaf_imports.h"
 #include "runtime/gx2_gate.h"
+#include "runtime/mem_ungated.h"
 
 #include <array>
 #include <bit>
@@ -23,6 +24,8 @@ struct ImportBinding {
     // nxgate: gx2gate::classify of the import (kNone / kGx2 / kOwn / kOwnDraw), computed once per slot fill,
     // | gx2gate::kRecordable (fableF2 REC) for the recordable gx2 imports.
     uint8_t gx2;
+    // nxmemfree: memfree::classify of the import (kCopy for memcpy / memmove / OSBlockMove).
+    uint8_t memfree;
 };
 
 // One cache per executor run or host thread. The import and handler maps
@@ -42,7 +45,7 @@ public:
             imports_ = imports.size();
             handlers_ = handlers.size();
             gap_end_ = 0;
-            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none, gx2gate::kNone});
+            slots_.fill({uint64_t{1} << 32, nullptr, nullptr, leafimport::Kind::none, gx2gate::kNone, memfree::kNone});
         }
 
         // Mix module pages into the stub index. Compare the complete PC
@@ -62,7 +65,8 @@ public:
         slot = {pc, &target->second,
                 handler == handlers.end() ? nullptr : &handler->second,
                 leafimport::classify(target->second.module, target->second.symbol),
-                gx2gate::cached_kind(target->second.module, target->second.symbol, sampler_value())};
+                gx2gate::cached_kind(target->second.module, target->second.symbol, sampler_value()),
+                memfree::classify(target->second.module, target->second.symbol)};
         return &slot;
     }
 

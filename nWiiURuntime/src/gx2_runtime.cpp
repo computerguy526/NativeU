@@ -2621,6 +2621,8 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
 void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
                                uint32_t count) {
     if (!count || source == destination) return;
+    // nxmemfree: an ungated copy (mem_ungated.h) whose ranges hold no list page: nothing here would change.
+    if (memfree::t_skip_table) return;
     // nxgate NWIIU_GX2_GATE=own: the owner thread's GX2 setters run under the GX2 lock only (gx2_gate.h); this
     // reads their bind state and edits the list table, so it takes the GX2 lock too (no-op when the word is off).
     const gx2gate::CopyGuard gx2_guard;
@@ -2668,6 +2670,7 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
     if (copy) {
         sliceprobe::note_table(sliceprobe::kTableHit);
         recorded_display_lists_.try_emplace(it, destination, std::move(*copy));
+        mark_list_pages(destination, count);  // nxmemfree
         retire_stale_display_lists();
     }
 }
@@ -2825,6 +2828,11 @@ void Gx2Runtime::retire_stale_display_lists() {
                              self->arena_free_count());
         }
     } retire_report{this, std::chrono::steady_clock::now(), recorded_display_lists_.size()};
+    // nxmemfree: drop the page bits of the lists erased since the last rebuild (every exit of this function).
+    struct RebuildPages {
+        Gx2Runtime* self;
+        ~RebuildPages() { self->rebuild_list_pages(); }
+    } rebuild_pages{this};
     release_unbound_replay_blocks();
     // Idle lists give back their arena block but stay callable; host copies
     // are dropped only over budget (display_list_retire.h).
@@ -5634,6 +5642,7 @@ runtime.register_handler(
             entry = {size, display_list.capacity, entry.replay_address,
                      entry.replay_capacity, std::move(finished)};
             entry.seg_gen = seg_gen;
+            mark_list_pages(display_list.address, size);  // nxmemfree
             entry.payload_size = static_cast<uint32_t>(payload_size);
             entry.indexless_payload_size = static_cast<uint32_t>(indexless_payload_size);
             entry.max_index_size = max_index_size;
@@ -7871,6 +7880,7 @@ void Gx2Runtime::state_io(state::Archive& ar) {
     ar.io(names);
     ar.io(recorded_display_lists_);
     if (!ar.loading()) return;  // saving, or the schema walk (nustate2)
+    rebuild_list_pages();  // nxmemfree: the loaded table
     // nxreview: GX2GetSwapInterval answers guest_swap_interval_ (nx30); a restored state brings its own interval
     // (the frame pin, if on, re-applies its floor at the next swap).
     guest_swap_interval_ = state_.swap_interval;
