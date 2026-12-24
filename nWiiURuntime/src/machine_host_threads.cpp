@@ -213,6 +213,7 @@ std::string take_census_line(uint64_t frames, const char* (*name)(void* ctx, uin
         rec += buf;
     }
     if (!rec.empty()) out += " gx2rec=" + rec;
+    out += recarena::census(f);  // nxrecalloc (empty when off)
     return out;
 }
 void note_gx2_gated(uint32_t kind_index, bool recording) {
@@ -1843,6 +1844,16 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             const int want_rec = gx2gate::rec_word();
             g_gx2_rec.store(want_gx2 && cache ? want_rec : 0, std::memory_order_relaxed);
             for (auto& slot : g_rec_slot_thread) slot.store(0, std::memory_order_relaxed);  // new host threads
+            // nxrecalloc NWIIU_NX_GX2_REC_ARENA: per-core payload arenas, only with the record tier active.
+            if (const int want_arena = recarena::word(); want_arena != 0) {
+                const bool ok = g_gx2_rec.load(std::memory_order_relaxed) != 0;
+                recarena::activate(ok ? want_arena : 0);
+                std::fprintf(stderr, "nxrecarena: rec_arena=%s cap_kb=%zu%s\n",
+                             !ok ? "0" : want_arena == 2 ? "check" : "1", recarena::cap_bytes() / 1024,
+                             ok ? "" : " (refused: needs NWIIU_GX2_REC active)");
+            } else {
+                recarena::activate(0);
+            }
             // fableF2 SEG: needs the draw tier active (live render thread).
             // nxgx2cap OFFGATE: needs the GX2 gate (own or draw) with the import cache.
             const bool want_offgate = gx2gate::offgate_word();

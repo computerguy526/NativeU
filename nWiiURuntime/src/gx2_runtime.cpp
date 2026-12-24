@@ -2531,12 +2531,63 @@ uint32_t Gx2Runtime::display_list_index(std::string_view name) {
     return 0;
 }
 
+// nxrecalloc NWIIU_NX_GX2_REC_ARENA: End moves the recorded commands (same order) into the best-fitting emptied
+// buffer of the pool (smallest capacity >= size), so the table holds fitted buffers and the recording buffer keeps
+// its grown capacity for the next list. No fitting buffer: one heap reserve (counted, warm-up / new list sizes).
+void Gx2Runtime::rec_end_swap(std::vector<RecordedDisplayListCommand>& commands,
+                              std::vector<RecordedDisplayListCommand>& finished) {
+    const size_t n = commands.size();
+    if (n != 0) {
+        auto& pool = rec_vec_pool_;
+        size_t best = pool.size();
+        for (size_t i = 0; i < pool.size(); ++i)
+            if (pool[i].capacity() >= n && (best == pool.size() || pool[i].capacity() < pool[best].capacity()))
+                best = i;
+        if (best != pool.size()) {
+            finished.swap(pool[best]);
+            if (best + 1 != pool.size()) pool[best].swap(pool.back());
+            pool.pop_back();
+        } else {
+            finished.reserve(n);
+            recarena::counters().end_heap.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::move(commands.begin(), commands.end(), std::back_inserter(finished));
+    }
+    commands.clear();
+}
+// A replaced / dropped recording's commands: their payloads go back to their arenas (atomic releases), the buffer
+// to the pool (bounded; beyond it the buffer is freed, counted).
+void Gx2Runtime::rec_recycle(std::vector<RecordedDisplayListCommand>&& old) {
+    std::vector<RecordedDisplayListCommand> buffer = std::move(old);
+    buffer.clear();
+    if (buffer.capacity() == 0) return;
+    auto& pool = rec_vec_pool_;
+    if (pool.capacity() < kRecVecPool) pool.reserve(kRecVecPool);  // once
+    if (pool.size() < kRecVecPool) pool.push_back(std::move(buffer));
+    else recarena::counters().vec_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+// The table entry of `address`; a new address reuses a node of a dropped list (word on) instead of a heap node.
+Gx2Runtime::RecordedDisplayList& Gx2Runtime::rec_list_entry(uint32_t address) {
+    if (recarena::active() == 0 || rec_node_pool_.empty()) return recorded_display_lists_[address];
+    if (const auto it = recorded_display_lists_.find(address); it != recorded_display_lists_.end())
+        return it->second;
+    auto node = std::move(rec_node_pool_.back());
+    rec_node_pool_.pop_back();
+    node.key() = address;
+    return recorded_display_lists_.insert(std::move(node)).position->second;
+}
+
 bool Gx2Runtime::record_display_list_command(uint32_t command,
                                              const CPUContext& cpu) {
     auto& display_list = current_display_list();
     if (!display_list.active) {
         return false;
     }
+    const recarena::Hot hot_probe;  // nxrecalloc test probe
+    const uint32_t core =
+        machine_ == nullptr ? 0 : machine_->current_core_id();
+    // nxrecalloc NWIIU_NX_GX2_REC_ARENA: the payload below comes from this core's arena (no heap lock).
+    const recarena::Scope arena_scope(core);
     const uint32_t stack_words =
         display_list_stack_words_[command - 1];
     const uint32_t payload = display_list_payload_bytes_[command - 1];
@@ -2640,8 +2691,6 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         memory_.read_bytes(data_source, recorded.data, cpu.pc);
     }
 
-    const uint32_t core =
-        machine_ == nullptr ? 0 : machine_->current_core_id();
     recording_display_lists_[core].push_back(std::move(recorded));
     display_list.size += command_size;
     return true;
@@ -5820,6 +5869,9 @@ runtime.register_handler(
                     const uint32_t core =
                         machine_ == nullptr ? 0 : machine_->current_core_id();
                     auto& commands = recording_display_lists_[core];
+                    // nxrecalloc: the copied payloads come from this core's arena (word on).
+                    const recarena::Hot hot_probe;
+                    const recarena::Scope arena_scope(core);
                     commands.insert(commands.end(), list->commands.begin(),
                                     list->commands.end());
                     recording.size += static_cast<uint32_t>(
@@ -5854,8 +5906,13 @@ runtime.register_handler(
                                      cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                      MemoryAccess::write);
                 }
-                recording_display_list_stack_[core][display_list.depth] =
-                    std::move(commands);
+                if (recarena::active() != 0) {
+                    // nxrecalloc: keep both buffers' capacity (the slot holds an emptied one from the last End)
+                    recording_display_list_stack_[core][display_list.depth].swap(commands);
+                } else {
+                    recording_display_list_stack_[core][display_list.depth] =
+                        std::move(commands);
+                }
                 display_list.stack[display_list.depth++] = {
                     display_list.address,
                     display_list.capacity,
@@ -5921,6 +5978,7 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2EndDisplayList",
         [this](CPUContext& cpu, GuestMemory&) {
+            const recarena::Hot hot_probe;  // nxrecalloc test probe
             auto& display_list = current_display_list();
             const uint32_t size = display_list.size;
             flightrec::rec_verbose(flightrec::EvDlRecord, display_list.address, size,
@@ -5974,7 +6032,9 @@ runtime.register_handler(
             // storage only when called: scene preparation records many lists
             // which may never be submitted.
             std::vector<RecordedDisplayListCommand> finished;
-            if (lean_end) {
+            if (recarena::active() != 0) {
+                rec_end_swap(commands, finished);  // nxrecalloc: no heap call
+            } else if (lean_end) {
                 // Keep the recording buffer's capacity for the next list.
                 finished.reserve(commands.size());
                 std::move(commands.begin(), commands.end(),
@@ -5983,7 +6043,7 @@ runtime.register_handler(
             } else {
                 finished = std::move(commands);
             }
-            auto& entry = recorded_display_lists_[display_list.address];
+            auto& entry = rec_list_entry(display_list.address);  // nxrecalloc: pooled node (word on)
             // fableF2 SEG: a replay that walks this entry (a segmented replay in a window) keeps the old
             // commands and run table alive; seg_gen tells it the recording was replaced.
             const uint64_t seg_gen = entry.seg_gen + 1;
@@ -5991,6 +6051,8 @@ runtime.register_handler(
                 std::find(active_replay_lists_.begin(), active_replay_lists_.end(), display_list.address) !=
                     active_replay_lists_.end())
                 dl_seg_graveyard_.push_back({std::move(entry.commands), std::move(entry.seg_run)});
+            else if (recarena::active() != 0)
+                rec_recycle(std::move(entry.commands));  // nxrecalloc: emptied, capacity kept
             entry = {size, display_list.capacity, entry.replay_address,
                      entry.replay_capacity, std::move(finished)};
             entry.seg_gen = seg_gen;
@@ -6042,8 +6104,13 @@ runtime.register_handler(
             }
             if (display_list.depth != 0) {
                 const auto outer = display_list.stack[--display_list.depth];
-                commands = std::move(
-                    recording_display_list_stack_[core][display_list.depth]);
+                if (recarena::active() != 0) {
+                    commands.clear();
+                    commands.swap(recording_display_list_stack_[core][display_list.depth]);
+                } else {
+                    commands = std::move(
+                        recording_display_list_stack_[core][display_list.depth]);
+                }
                 display_list.address = outer.address;
                 display_list.capacity = outer.capacity;
                 display_list.size = outer.size;

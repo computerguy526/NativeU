@@ -230,6 +230,10 @@ struct Scenario {
 };
 
 int child() {
+    // nxrecalloc: NWIIU_RFG_REC_ARENA=1|check forces the REC payload arenas on (no host threads here, so the
+    // runtime word would be refused); recordings then take their payloads from core 0's arena.
+    if (const char* a = std::getenv("NWIIU_RFG_REC_ARENA"))
+        nwii::runtime::recarena::activate(std::string(a) == "check" ? 2 : 1);
     Scenario s;
     std::unique_ptr<WiiURenderer> renderer = std::make_unique<WiiURenderer>(s.image, *s.runtime);
     std::atomic<bool> done{false};
@@ -263,6 +267,10 @@ int child() {
     std::printf("RESULT draws=%zu digest=%016llx pipelines=%llu passes=%llu submits=%llu\n", log.draws.size(),
                 static_cast<unsigned long long>(h), static_cast<unsigned long long>(log.pipelines_created),
                 static_cast<unsigned long long>(log.render_passes), static_cast<unsigned long long>(log.submits));
+    uint64_t arena_allocs = 0;
+    for (size_t c = 0; c < nwii::runtime::recarena::kCores; ++c)
+        arena_allocs += nwii::runtime::recarena::arena(c).stats.allocs.load();
+    std::printf("ARENA allocs=%llu\n", static_cast<unsigned long long>(arena_allocs));
     std::fflush(stdout);
     renderer.reset();
     return 0;
@@ -276,11 +284,14 @@ std::string slurp(const std::string& path) {
 struct Run {
     size_t draws{};
     std::string digest, err;
+    uint64_t arena_allocs{};
 };
-Run run_mode(const std::string& self, const std::string& dir, const char* mode) {
+Run run_mode(const std::string& self, const std::string& dir, const char* mode, const char* arena = nullptr) {
     if (mode) ::setenv("NWIIU_NX_DRAW_PACKET", mode, 1);
     else ::unsetenv("NWIIU_NX_DRAW_PACKET");
-    const std::string tag = mode ? mode : "off";
+    if (arena) ::setenv("NWIIU_RFG_REC_ARENA", arena, 1);
+    else ::unsetenv("NWIIU_RFG_REC_ARENA");
+    const std::string tag = std::string(mode ? mode : "off") + (arena ? std::string("_arena") + arena : "");
     const std::string out = dir + "/rfg_" + tag + ".out", err = dir + "/rfg_" + tag + ".err";
     const std::string cmd = "'" + self + "' child > '" + out + "' 2> '" + err + "'";
     const int rc = std::system(cmd.c_str());
@@ -296,7 +307,9 @@ Run run_mode(const std::string& self, const std::string& dir, const char* mode) 
     test::require(o.find("EDITS visible") != std::string::npos, "every scheduled edit changes the draws it should");
     r.draws = std::stoull(m[1]);
     r.digest = m[2];
-    std::printf("mode=%s draws=%zu digest=%s\n", tag.c_str(), r.draws, r.digest.c_str());
+    if (std::smatch a; std::regex_search(o, a, std::regex("ARENA allocs=(\\d+)"))) r.arena_allocs = std::stoull(a[1]);
+    std::printf("mode=%s draws=%zu digest=%s arena_allocs=%llu\n", tag.c_str(), r.draws, r.digest.c_str(),
+                static_cast<unsigned long long>(r.arena_allocs));
     return r;
 }
 // Last `pkt:` line: per slot hit/f and bad.
@@ -340,6 +353,14 @@ int main(int argc, char** argv) {
     test::require(verify.draws == off.draws && verify.digest == off.digest, "DRAW_PACKET=verify: same draws as off");
     check_pkt(fast, false);
     check_pkt(verify, true);
+    // nxrecalloc NWIIU_NX_GX2_REC_ARENA: the payload arenas change no draw (command order and content identical)
+    const Run off_arena = run_mode(argv[0], dir, nullptr, "check");
+    const Run fast_arena = run_mode(argv[0], dir, "1", "1");
+    test::require(off.arena_allocs == 0 && fast.arena_allocs == 0, "arena off: no arena allocation");
+    test::require(off_arena.arena_allocs > 0 && fast_arena.arena_allocs > 0, "arena on: payloads from the arena");
+    test::require(off_arena.draws == off.draws && off_arena.digest == off.digest, "REC_ARENA=check: same draws");
+    test::require(fast_arena.draws == off.draws && fast_arena.digest == off.digest,
+                  "REC_ARENA=1 + DRAW_PACKET=1: same draws");
     std::printf("renderer_fake_gpu_test: ok\n");
     return 0;
 }

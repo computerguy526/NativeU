@@ -412,6 +412,7 @@ struct Gx2State {
 
 }  // namespace nwii::runtime
 #include "runtime/gx2_context_regs.h"  // tphdgfx: needs Gx2State (above)
+#include "runtime/rec_arena.h"  // nxrecalloc
 namespace nwii::runtime {
 
 enum class Gx2Event {
@@ -628,7 +629,9 @@ private:
         std::array<uint32_t, 8> gpr{};
         std::array<uint64_t, 8> fpr{};
         std::array<uint32_t, 5> stack{};
-        std::vector<uint8_t> data;
+        // nxrecalloc NWIIU_NX_GX2_REC_ARENA: allocated from the recording core's arena inside a recarena::Scope,
+        // from the heap otherwise (stateless allocator; same bytes and schema in save states).
+        std::vector<uint8_t, recarena::Alloc<uint8_t>> data;
         NWII_STATE_FIELDS(command, gpr, fpr, stack, data)
     };
     struct RecordedDisplayList {
@@ -964,8 +967,20 @@ private:
     };
     PerCoreLines<std::vector<RecordedDisplayListCommand>> recording_display_lists_;
     PerCoreLines<std::array<std::vector<RecordedDisplayListCommand>, 4>> recording_display_list_stack_;
+    // nxrecalloc NWIIU_NX_GX2_REC_ARENA: emptied command vectors of replaced / dropped recordings (capacity kept)
+    // and map nodes of dropped lists, so GX2EndDisplayList hands the recording buffer to the table, takes a grown
+    // one back and inserts a new list address without the heap. Touched exactly where the list table is touched
+    // (same lock: the GX2 lock with the GX2 gate, the big gate otherwise). Bounded; not saved.
+    static constexpr size_t kRecVecPool = 64;
+    static constexpr size_t kRecNodePool = 64;
+    std::vector<std::vector<RecordedDisplayListCommand>> rec_vec_pool_;
+    void rec_end_swap(std::vector<RecordedDisplayListCommand>& commands,
+                      std::vector<RecordedDisplayListCommand>& finished);
+    void rec_recycle(std::vector<RecordedDisplayListCommand>&& old);
     using RecordedLists = std::map<uint32_t, RecordedDisplayList>;
     RecordedLists recorded_display_lists_;
+    std::vector<RecordedLists::node_type> rec_node_pool_;  // nxrecalloc (see rec_vec_pool_)
+    RecordedDisplayList& rec_list_entry(uint32_t address);
     // nxmemfree NWIIU_NX_MEM_UNGATED (mem_ungated.h): pages that may hold a recorded list, for ungated copies.
     // Marked wherever a list enters the table; rebuilt from the table by retire + save-state load.
     memfree::Publication list_pages_;
@@ -1008,6 +1023,16 @@ private:
         if (list_index_) {
             auto& slot = list_index_->slot(it->first);
             if (slot.address == it->first) slot = {};
+        }
+        if (recarena::active() != 0 && rec_node_pool_.size() < kRecNodePool) {
+            // nxrecalloc: keep the node (and the commands buffer) for the next new list address
+            const auto next = std::next(it);
+            auto node = recorded_display_lists_.extract(it);
+            rec_recycle(std::move(node.mapped().commands));
+            node.mapped() = RecordedDisplayList{};
+            if (rec_node_pool_.capacity() < kRecNodePool) rec_node_pool_.reserve(kRecNodePool);
+            rec_node_pool_.push_back(std::move(node));
+            return next;
         }
         return recorded_display_lists_.erase(it);
     }
