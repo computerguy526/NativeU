@@ -250,15 +250,25 @@ bool same_prefix(const Result& a, const Result& b, size_t min_len, std::string* 
     return true;
 }
 
+constexpr size_t kMinEvents = 200;
+
+// The instruction budget is global, so how it splits between the workers depends on host timing (under load one
+// worker can get very little). Run again with twice the budget until every worker that has threads logged
+// kMinEvents.
 Result run_sync(int level, bool c0, bool c2, int peer, bool ignore_pick = false) {
-    si::level() = level;
-    si::ignore_pick_for_test() = ignore_pick;
-    World w;
-    w.build(c0, c2, false, peer, 0, 0);
-    w.run(400'000, 1000);
-    si::level() = 0;
-    si::ignore_pick_for_test() = false;
-    return w.r;
+    Result r;
+    for (uint64_t budget = 400'000; budget <= (400'000ull << 10); budget *= 2) {
+        si::level() = level;
+        si::ignore_pick_for_test() = ignore_pick;
+        World w;
+        w.build(c0, c2, false, peer, 0, 0);
+        w.run(budget, 1000);
+        si::level() = 0;
+        si::ignore_pick_for_test() = false;
+        r = std::move(w.r);
+        if ((!(c0 || c2) || r.seq[0].size() >= kMinEvents) && r.seq[1].size() >= kMinEvents) break;
+    }
+    return r;
 }
 
 void test_unit() {
@@ -299,7 +309,7 @@ void test_order() {
         for (const int level : {1, 2}) {
             const Result on = run_sync(level, k.c0, k.c2, k.peer);
             std::string why;
-            test::require(same_prefix(off, on, 200, &why),
+            test::require(same_prefix(off, on, kMinEvents, &why),
                           std::string(k.name) + " level " + std::to_string(level) + ": " + why);
             if (k.expect_inline)
                 test::require(on.sync_inlined * 4 >= on.steps,
@@ -325,7 +335,7 @@ void test_order() {
     const Result off = run_sync(0, false, false, 16);
     const Result bad = run_sync(1, false, false, 16, true);
     std::string why;
-    test::require(!same_prefix(off, bad, 200, &why), "negative control: ignoring the pick changes the order");
+    test::require(!same_prefix(off, bad, kMinEvents, &why) && why.find("differs") != std::string::npos, "negative control: ignoring the pick changes the order (" + why + ")");
     std::printf("order negative control: %s\n", why.c_str());
 }
 
