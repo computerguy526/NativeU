@@ -340,7 +340,7 @@ public:
         // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (default off): per-site inline caches (draw_packet.h).
         if (pkt_mode_ != drawpkt::Mode::off) {
             pkt_table_.configure(envparse::count_at_least(std::getenv("NWIIU_NX_DRAW_PACKET_N"), 16, 4096));
-            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu tex=on shader=%s geom=%s\n",
+            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu tex=on pipe=on shader=%s geom=%s\n",
                          drawpkt::mode_name(pkt_mode_), pkt_table_.capacity(),
                          shader_memo_.handle_mode() ? "on"
                                                     : "idle (needs NWIIU_SHADER_MEMO + NX_GEN kind shader + "
@@ -7805,6 +7805,8 @@ private:
                                                   state.pixel_uniform_blocks),
                             pixel_uniforms.size()));
             }
+            if (pkt_cur_ != nullptr)  // nxdrawpkt slot 4: this site's pipeline, for the draw's first lookup
+                gpu_->set_pipe_hint({&pkt_cur_->p.pipe, &pkt_stats_.pipe, pkt_mode_ == drawpkt::Mode::verify});
             gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
@@ -14380,6 +14382,8 @@ private:
         std::vector<PktTex> tex;
         // slot 3, geometry (the PREP-DRAW lookup)
         drawpkt::GeomEntry<prepdraw::Table<PrepRecord>::Entry> geom;
+        // slot 4, pipeline (consumed by WiiUGpu::graphics_pipeline)
+        drawpkt::PipeEntry<WiiUGpu::PipelineKey, SDL_GPUGraphicsPipeline> pipe;
     };
     drawpkt::Table<PktPayload> pkt_table_;
     drawpkt::Table<PktPayload>::Entry* pkt_cur_{};

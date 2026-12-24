@@ -12,7 +12,9 @@
 //  - slot 3 (geometry): drawpkt::geom_slot against a model of prep_lookup (content key, blacklist, admission table,
 //    records with span signatures, renderer reads the bytes captured at the command's generation epoch) in
 //    lockstep, fast and verify; one negative control per rule (image, index generation, span generations, table
-//    epoch, record serial, generation known for the command, torn inputs).
+//    epoch, record serial, generation known for the command, torn inputs);
+//  - slot 4 (pipeline): drawpkt::pipe_slot against an only-growing pipeline map, its key control, and the contract
+//    control (a map that replaces a value breaks it).
 #undef NDEBUG
 #include "runtime/cafe_runtime.h"
 #include "runtime/draw_packet.h"
@@ -1048,6 +1050,89 @@ void geom_negative_controls() {
     }
 }
 
+// ---- slot 4, pipeline ---------------------------------------------------------------------------------------------
+struct FakePipe {
+    int id{};
+};
+using PKey = std::tuple<uint32_t, uint64_t, std::array<uint32_t, 2>>;
+struct PipeMap {
+    std::map<PKey, FakePipe*> map;
+    std::deque<FakePipe> pool;
+    bool replace{};  // contract control: a lookup that re-creates an existing key
+    bool async_skip{};  // a key not in the map yet: build queued, null (a present key is always returned)
+    uint64_t used{};
+    FakePipe* lookup(const PKey& k) {
+        auto it = map.find(k);
+        if (it == map.end() && async_skip) return nullptr;
+        if (it == map.end() || replace) {
+            pool.push_back({static_cast<int>(pool.size()) + 1});
+            if (it == map.end()) it = map.emplace(k, &pool.back()).first;
+            else it->second = &pool.back();
+        } else {
+            ++used;
+        }
+        return it->second;
+    }
+};
+uint64_t pipe_run(uint32_t seed, uint32_t faults, bool verify, bool replace, drawpkt::SlotStats& st) {
+    std::mt19937 rng(seed);
+    PipeMap a, b;
+    std::vector<drawpkt::PipeEntry<PKey, FakePipe>> sites(6);
+    std::vector<PKey> keys(6);
+    uint64_t stale = 0;
+    for (uint32_t step = 0; step < 600; ++step) {
+        const uint32_t i = rng() % 6, x = rng();
+        switch (rng() % 8) {
+        case 0: std::get<0>(keys[i]) = x % 3; break;                  // shader
+        case 1: std::get<1>(keys[i]) = x % 4; break;                  // raster key / formats
+        case 2: std::get<2>(keys[i])[x % 2] = x % 3; break;           // MRT blend word
+        case 3: a.replace = b.replace = replace && x % 4 == 0; break;  // (contract control only)
+        case 4: a.async_skip = b.async_skip = x % 5 == 0; break;      // pending async compile: null, not kept
+        default: break;
+        }
+        for (uint32_t s = 0; s < 6; ++s) {
+            FakePipe* got = drawpkt::pipe_slot(
+                sites[s], keys[s], st, verify, [&] { return a.lookup(keys[s]); }, [&] { ++a.used; }, [] {}, faults);
+            FakePipe* ref = b.lookup(keys[s]);
+            stale += (got == nullptr) != (ref == nullptr) || (got && got->id != ref->id);
+        }
+        test::require(replace || faults != 0 || a.used == b.used, "a hit notes the pipeline use, as a found lookup");
+    }
+    return stale;
+}
+void pipe_slots() {
+    drawpkt::SlotStats st;
+    for (uint32_t seed = 1; seed <= 30; ++seed)
+        for (const bool verify : {false, true}) {
+            drawpkt::SlotStats one;
+            test::require(pipe_run(seed, 0, verify, false, one) == 0, "pipeline packets match the map lookup");
+            test::require(one.bad == 0, "verify finds nothing");
+            st.lookups += one.lookups, st.hit += one.hit, st.miss_key += one.miss_key, st.uncache += one.uncache;
+        }
+    std::printf("pipe slots: lookups=%llu hit=%llu miss_key=%llu uncache=%llu\n",
+                static_cast<unsigned long long>(st.lookups), static_cast<unsigned long long>(st.hit),
+                static_cast<unsigned long long>(st.miss_key), static_cast<unsigned long long>(st.uncache));
+    test::require(st.hit > st.lookups / 3 && st.miss_key > 0 && st.uncache > 0, "hits and every miss reason");
+    // negative control: key not compared
+    uint64_t stale = 0, bad = 0;
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        drawpkt::SlotStats one, two;
+        stale += pipe_run(seed, drawpkt::kPipeFaultKey, false, false, one);
+        test::require(pipe_run(seed, drawpkt::kPipeFaultKey, true, false, two) == 0, "verify serves the fresh result");
+        bad += two.bad;
+    }
+    std::printf("pipe negative control key: stale=%llu verify_bad=%llu\n", static_cast<unsigned long long>(stale),
+                static_cast<unsigned long long>(bad));
+    test::require(stale > 0 && bad > 0, "key control caught, verify counts it");
+    // contract control: the slot is only exact because the map never replaces a pipeline
+    stale = 0;
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        drawpkt::SlotStats one;
+        stale += pipe_run(seed, 0, false, true, one);
+    }
+    std::printf("pipe contract control (map replaces values): stale=%llu\n", static_cast<unsigned long long>(stale));
+    test::require(stale > 0, "a replacing map breaks the slot (why WiiUGpu's map is emplace-only)");
+}
 }  // namespace
 
 int main() {
@@ -1065,6 +1150,7 @@ int main() {
     geom_slots();
     geom_torn();
     geom_negative_controls();
+    pipe_slots();
     std::printf("draw_packet_test: ok\n");
     return 0;
 }
