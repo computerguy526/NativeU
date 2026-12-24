@@ -114,6 +114,7 @@ public:
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
     }
+    size_t patch_count() const { return patched_addresses_.size(); }  // nxa64s1: fn tier re-checks on change
     // Generated dispatchers chain blocks through a switch without returning
     // to the executor, so a patch is only honoured where the generator emitted
     // an is_patched test: at the start of each block whose address the profile
@@ -182,6 +183,18 @@ public:
     ExecutionSlice run_slice(CPUContext& cpu,
                              uint64_t absolute_instruction_endpoint,
                              uint32_t active_thread);
+    // nxa64s1 NWIIU_FN_TIER (runtime/fn_tier.h): one import call made the way
+    // the lean loop makes it (gate, cache, leaf / thin / ungated classes,
+    // action). True = returned (cpu.pc = lr or the resume pc); false = not an
+    // import with a handler (nothing touched), or the action ends the slice
+    // (fn_take_pending() says which).
+    bool fn_import_call(CPUContext& cpu);
+    // 0 = none, 1 = guest exit, 2 = reschedule; clears it.
+    static uint8_t fn_take_pending();
+    static uint8_t fn_peek_pending();
+    GuestMemory& memory() const { return image_.memory; }
+    bool fn_tier_blocked() const;
+    bool is_import(uint32_t address) const { return image_.imports.contains(address); }  // runtime patches, trace or per-dispatch diagnostics
 
 private:
     ExecutionStop with_faulting_word(ExecutionStop stop) const;
@@ -191,6 +204,8 @@ private:
     static_assert(std::is_same_v<NativeThunk, ChainThunk>);
     void lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                        uint64_t& dispatches);
+    bool lean_import_call_impl(CPUContext& cpu, bool leaf_imports,
+                               bool mem_ungated, bool mutex_thin);
     using NativePage = std::array<RegisteredNative, 0x4000>;
     size_t trace_enter(uint32_t address, uint32_t thread_id,
                        const ImportTarget& import);

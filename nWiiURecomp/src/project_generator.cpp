@@ -839,7 +839,8 @@ ProjectSummary generate_native_project(
         const bool leaves = emit_leaf_chains();
         for (const auto& block : blocks) {
             if (execution_image.imports.contains(block.start) ||
-                hook_addresses.contains(block.start)) {
+                hook_addresses.contains(block.start) ||
+                options.fn_entries.contains(block.start)) {
                 continue;
             }
             if (leaves && ends_in_blr(execution_image.memory, block))

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""nxa64s1: synthetic guest text for fn_tier_test (no game content).
+
+Writes into --out: text.bin (guest image from T0 = 0x02000020), funcs.txt (function starts), list.txt (the tier
+set, comma separated), imports.txt ("pc name"), fixture.h (entries for the C++ test).
+
+The set = the P2b zoo (random native forms incl. helper forms, diamonds and counted loops) + call shapes: a leaf,
+a non-leaf calling the leaf twice and an import, an indirect call (bctrl) into the set, an indirect call to a
+function outside the set, a recursion, a direct call out of the set (leave), a callee that returns to another
+address (return check -> discard), an import that reschedules, a tail branch into another set function.
+"""
+import argparse
+import os
+import random
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wiiu_a64_harness as H  # noqa: E402
+
+T0 = 0x02000020
+BASE = 0x02000100
+
+
+def d(op, t, a, imm):
+    return H._d(op, t, a, imm)
+
+
+def x(xo, s, a, b, rc=0, op=31):
+    return H._x(xo, s, a, b, rc, op)
+
+
+def b_(frm, to, lk=0):
+    return (18 << 26) | ((to - frm) & 0x3FFFFFC) | lk
+
+
+def bc(frm, to, bo, bi, lk=0):
+    return (16 << 26) | (bo << 21) | (bi << 16) | ((to - frm) & 0xFFFC) | lk
+
+
+BLR, BCTRL, MFLR0, MTLR0, MTCTR12 = 0x4E800020, 0x4E800421, 0x7C0802A6, 0x7C0803A6, 0x7D8903A6
+BEQLR = (19 << 26) | (12 << 21) | (2 << 16) | (16 << 1)
+PROLOGUE = [MFLR0, d(36, 0, 1, 4), d(37, 1, 1, -16)]
+EPILOGUE = [d(14, 1, 1, 16), d(32, 0, 1, 4), MTLR0, BLR]
+
+
+def build(seed, zoo_n):
+    rng = random.Random(seed)
+    words = []
+    entries, outside, imports = [], [], {}
+    pc = BASE
+
+    def place(ws, tier=True):
+        nonlocal pc
+        at = pc
+        words.extend(ws + [0, 0, 0, 0])
+        pc += 4 * (len(ws) + 4)
+        (entries if tier else outside).append(at)
+        return at
+
+    def at_next():
+        return pc
+
+    for k in range(zoo_n):
+        kind = k % 38 if k < 38 * 2 else None
+        ws = H.zoo_function(rng, kind=kind)
+        # Executor::step refuses fnmadd(s) (op 59/63 xo 31; the generator emits them): keep them out of the
+        # reference runs (fnmsub(s) instead)
+        ws = [(w & ~(31 << 1)) | (30 << 1) if w >> 26 in (59, 63) and (w >> 1) & 31 == 31 else w for w in ws]
+        place(ws)
+    # import pseudo-addresses: reserved first so the shapes can call them
+    imp_add = 0x02F00000
+    imp_yield = 0x02F00010
+    imports[imp_add] = "fnt_add100"
+    imports[imp_yield] = "fnt_yield"
+
+    leaf = place([d(14, 3, 3, 1), BLR])
+    out_fn = place([d(14, 4, 4, 7), BLR], tier=False)
+    # non-leaf: two leaf calls + an import
+    p = at_next()
+    ws = PROLOGUE[:]
+    ws.append(b_(p + 4 * len(ws), leaf, 1))
+    ws.append(b_(p + 4 * len(ws), leaf, 1))
+    ws.append(b_(p + 4 * len(ws), imp_add, 1))
+    ws += EPILOGUE
+    nonleaf = place(ws)
+    # indirect call into the set (bctrl -> leaf), and to the outside function
+    for target in (leaf, out_fn):
+        p = at_next()
+        ws = PROLOGUE + [d(15, 12, 0, target >> 16), d(24, 12, 12, target & 0xFFFF), MTCTR12, BCTRL,
+                         d(14, 5, 5, 3)] + EPILOGUE
+        place(ws)
+    # recursion: r3 = depth
+    p = at_next()
+    ws = [d(11, 0, 3, 0), BEQLR] + PROLOGUE + [d(14, 3, 3, -1)]
+    ws.append(b_(p + 4 * len(ws), p, 1))
+    ws += [d(14, 6, 6, 1)] + EPILOGUE
+    place(ws)
+    # direct call out of the set (leave), then more work
+    p = at_next()
+    ws = PROLOGUE[:]
+    ws.append(b_(p + 4 * len(ws), out_fn, 1))
+    ws += [d(14, 4, 4, 1)] + EPILOGUE
+    place(ws)
+    # callee returning elsewhere: callee sets LR = caller's label X (skips one instruction)
+    p_caller = at_next()
+    # caller: PROLOGUE, bl CALLEE, addi r7,r7,1 (skipped), X: addi r8,r8,1, EPILOGUE
+    callee_at = p_caller + 4 * (3 + 1 + 1 + 1 + 4) + 16
+    x_label = p_caller + 4 * (3 + 2)
+    ws = PROLOGUE[:]
+    ws.append(b_(p_caller + 4 * len(ws), callee_at, 1))
+    ws += [d(14, 7, 7, 1), d(14, 8, 8, 1)] + EPILOGUE
+    place(ws)
+    assert at_next() == callee_at, (hex(at_next()), hex(callee_at))
+    place([d(15, 12, 0, x_label >> 16), d(24, 12, 12, x_label & 0xFFFF), x(467, 12, 8, 0), BLR])
+    # an import that reschedules in the middle
+    p = at_next()
+    ws = PROLOGUE[:]
+    ws.append(b_(p + 4 * len(ws), imp_yield, 1))
+    ws += [d(14, 9, 9, 1)] + EPILOGUE
+    place(ws)
+    # tail branch into another set function
+    p = at_next()
+    place([d(14, 10, 10, 2), b_(p + 4, leaf)])
+    sentinel = at_next()
+    words.append(0x48000000)   # b .
+    pc += 4
+    img = bytearray(BASE - T0) + b"".join(struct.pack(">I", w) for w in words)
+    end = BASE + 4 * len(words)
+    return bytes(img), entries, outside, imports, sentinel, end
+
+
+def write_header(path, synthetic, sentinel, entries, imports):
+    """imports: {pc: kind} (0 = generic handler, 1 = r3 += 100, 2 = reschedule)."""
+    with open(path, "w") as h:
+        h.write("// generated by tools/wiiu_fn_tier_fixture.py (%s)\n#pragma once\n#include <cstdint>\n" %
+                ("synthetic, no game content" if synthetic else "from a local game text: keep local"))
+        h.write("struct FixtureImport {\n    uint32_t pc;\n    uint32_t kind;\n};\n")
+        h.write("constexpr bool kFixtureSynthetic = %s;\n" % ("true" if synthetic else "false"))
+        h.write("constexpr uint32_t kFixtureT0 = 0x%08Xu;\nconstexpr uint32_t kFixtureSentinel = 0x%08Xu;\n"
+                % (T0, sentinel))
+        h.write("constexpr FixtureImport kFixtureImports[] = {%s};\n" %
+                ",".join("{0x%08Xu, %du}" % kv for kv in sorted(imports.items())))
+        h.write("constexpr uint32_t kFixtureEntries[] = {%s};\n" % ",".join("0x%08Xu" % e for e in entries))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--zoo", type=int, default=200)
+    ap.add_argument("--real-text", help="real mode: a guest text image from T0 (local game data)")
+    ap.add_argument("--real-funcs")
+    ap.add_argument("--real-list", help="the tier list (one PC per line or comma separated)")
+    ap.add_argument("--real-imports", help='"PC name" lines')
+    a = ap.parse_args(argv)
+    os.makedirs(a.out, exist_ok=True)
+    if a.real_text:
+        # the real set against the interpreter: same test, a game text (+ a `b .` sentinel after its end),
+        # every import a generic handler; out-of-set calls run in the interpreter (both runs)
+        img = bytearray(open(a.real_text, "rb").read())
+        img += bytes((-len(img)) % 4)
+        sentinel = T0 + len(img)
+        img += struct.pack(">I", 0x48000000)
+        entries = sorted(int(x, 16) for x in open(a.real_list).read().replace(",", "\n").split() if x.strip())
+        imports = {int(l.split()[0], 16): 0 for l in open(a.real_imports) if l.strip()}
+        open(os.path.join(a.out, "text.bin"), "wb").write(img)
+        open(os.path.join(a.out, "funcs.txt"), "w").write(open(a.real_funcs).read() + "%08X 1 0\n" % sentinel)
+        open(os.path.join(a.out, "list.txt"), "w").write(",".join("%08X" % e for e in entries))
+        open(os.path.join(a.out, "imports.txt"), "w").write(open(a.real_imports).read())
+        write_header(os.path.join(a.out, "fixture.h"), False, sentinel, entries, imports)
+        return 0
+    img, entries, outside, imports, sentinel, end = build(a.seed, a.zoo)
+    open(os.path.join(a.out, "text.bin"), "wb").write(img)
+    starts = sorted(entries + outside + [sentinel])
+    open(os.path.join(a.out, "funcs.txt"), "w").write("".join("%08X 1 0\n" % s for s in starts) +
+                                                       "%08X 1 0\n" % end)
+    open(os.path.join(a.out, "list.txt"), "w").write(",".join("%08X" % e for e in entries))
+    open(os.path.join(a.out, "imports.txt"), "w").write("".join("%08X %s\n" % kv for kv in sorted(imports.items())))
+    kinds = {pc: (1 if name == "fnt_add100" else 2) for pc, name in imports.items()}
+    write_header(os.path.join(a.out, "fixture.h"), True, sentinel, entries, kinds)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

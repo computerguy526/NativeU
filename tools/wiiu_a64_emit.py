@@ -42,6 +42,51 @@ CTX = dict(gpr=0, fpr=128, crv=640, crso=704, xer=712, lr=716, ctr=720, pc=724, 
            raw=752, fpscr=756, gqr=760, helper=792, extcall=800, reason=808, size=816)
 SCR_RAW = "#define"  # (marker only)
 
+# nxa64s1: flavour "nx" = the integrated NX tier (runtime/fn_tier.h): the real CPUContext layout
+# (runtime/fn_tier_layout.h), exact per-block instruction budget, fault-table entries for every guest access,
+# raw-CR aware reads, C helper / import thunks with status returns, one shared exit. "harness" = the P2b probe.
+FLAVOUR = {"name": "harness", "macho": False}
+CTX_HARNESS = dict(CTX)
+LAYOUT_H = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "nWiiURuntime", "include", "runtime",
+                        "fn_tier_layout.h")
+REASON_NX = {"returned": 0, "budget": 1, "discard": 2, "leave": 3, "fault": 4, "raw": 5, "stack": 6, "helper": 7,
+             "ext": 8}
+
+
+def read_layout(path=LAYOUT_H):
+    out = {}
+    for line in open(path):
+        p = line.split()
+        if len(p) == 3 and p[0] == "#define" and p[1].startswith("NUFN_OFF_"):
+            out[p[1][len("NUFN_OFF_"):]] = int(p[2])
+    return out
+
+
+def set_flavour(name, macho=False, layout_path=None):
+    FLAVOUR["name"], FLAVOUR["macho"] = name, macho
+    CTX.clear()
+    CTX.update(CTX_HARNESS)
+    if name == "nx":
+        CTX.update(read_layout(layout_path or LAYOUT_H))
+
+
+def NX():
+    return FLAVOUR["name"] == "nx"
+
+
+def L(name):
+    """assembler-local label (ELF: .Lx, Mach-O: Lx)."""
+    return ("L" if FLAVOUR["macho"] else ".L") + name
+
+
+def csym(name):
+    """symbol shared with C."""
+    return ("_" if FLAVOUR["macho"] else "") + name
+
+
+def fsym(entry):
+    return ("nufn_%08X" if NX() else "fn_%08X") % entry
+
 GPR_HOSTS = [19, 20, 21, 22, 23, 24, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 FPR_HOSTS = [8, 9, 10, 11, 12, 13, 14, 15] + list(range(18, 32))
 CALLER_SAVED_GPR_HOSTS = [h for h in GPR_HOSTS if h < 16]
@@ -464,7 +509,52 @@ def decode(pc, w):
         i.native = False   # Rc=1 FP copies FPSCR bits into CR1: helper
     if i.kind in ("cond",) and i.f.get("bo", 0) & 0x14 == 0x14:
         i.kind = "jump"
+    if i.native and reserved_form(i):
+        i.native = False   # nxa64s1: the interpreter rejects it; the helper reports exactly that
     return i
+
+
+def reserved_form(i):
+    """nxa64s1: encodings with reserved bits / invalid forms that Executor::step refuses (a subset of its checks
+    that covers the natively emitted forms). Game code never holds them; the tier must not give them a meaning."""
+    w, op, f = i.w, i.w >> 26, i.f
+    rD, rA, rB, frc = (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31, (w >> 6) & 31
+    if i.mem and i.op not in ("lmw", "stmw"):
+        if f.get("upd") and (rA == 0 or (i.mem == "load" and not i.op.startswith("lf") and
+                                         not i.op.startswith("psq") and rA == f.get("t"))):
+            return True
+        if op == 31 and w & 1:
+            return True
+    if i.op == "lmw" and (rA >= rD or rA == 0):
+        return True
+    if i.op in ("cmp", "cmpl", "cmpi", "cmpli") and (w >> 22) & 1:
+        return True
+    if i.op in ("cmp", "cmpl") and w & 1:
+        return True
+    if frc and (i.op in ("fadds", "fsubs", "fdivs") or (op == 63 and i.op in ("fadd", "fdiv"))):   # fsub: any
+        return True
+    if op in (59, 63) and i.op in ("fmul", "fmuls") and rB:
+        return True
+    if op == 63 and i.op in ("fmr", "fneg", "fabs", "fnabs", "frsp") and rA:
+        return True
+    if op == 63 and i.op in ("fcmpu", "fcmpo") and ((w >> 21) & 3 or w & 1):
+        return True
+    if op == 4:
+        if i.op in ("ps_muls0", "ps_muls1", "ps_mul") and rB:
+            return True
+        if i.op in ("ps_div", "ps_sub", "ps_add") and frc:
+            return True
+        if i.op in ("ps_neg", "ps_mr", "ps_abs", "ps_nabs") and rA:
+            return True
+        if i.op.startswith("ps_cmp") and (w >> 21) & 3:
+            return True
+    if op == 31 and i.op in ("extsb", "extsh", "cntlzw", "neg", "addze") and rB:
+        return True
+    if op == 19 and i.op in ("bclr", "bcctr") and rB:
+        return True
+    if op == 19 and i.op == "bcctr" and not (f.get("bo", 0) & 4):
+        return True
+    return False
 
 
 # ------------------------------------------------------------------------------------------------ CFG
@@ -553,6 +643,8 @@ def cr_liveness(fn, set_entries):
         # anything with a way out of the tier (call return check, helper raw check, unordered compare) uses all
         if i.kind in ("call", "icall", "ret", "ijump") or not n or i.op in COLD_BL_OPS:
             use = ALL_CR
+        if NX() and (i.mem or i.op.startswith("psq")):
+            use = ALL_CR   # a fault exit leaves before it
         for c in i.crr:
             use |= 1 << c
         if n and i.kind not in ("call", "icall", "ret", "ijump"):
@@ -577,7 +669,7 @@ def cr_liveness(fn, set_entries):
             for i in reversed(lst):
                 after[i.pc] = live
                 live = transfer(i, live)
-            if s in fn.headers:       # budget checkpoint: may leave the tier here
+            if s in fn.headers or NX():       # budget checkpoint: may leave the tier here
                 live = ALL_CR
             if live != live_in[s]:
                 live_in[s] = live
@@ -625,6 +717,10 @@ class Emit:
         self.nonleaf = any(i.kind in ("call", "icall") or not i.native or i.op in COLD_BL_OPS or i.op.startswith("psq")
                            for i in fn.ins.values())
         self.uid = 0
+        self.exits = collections.Counter()
+        self.extab = []
+        self.pending_upd = None
+        self.cur_block = (fn.entry, 0)
         self.native_units = collections.Counter()
         self.units = collections.Counter()
 
@@ -639,8 +735,32 @@ class Emit:
     def c(self, s):
         self.cold.append("    " + s if not s.endswith(":") else s)
 
+    def tb(self, nz, reg, bit, lab, cat=None):
+        """tbnz / tbz reach +-32 KiB. In a big function (nx) the target (a cold stub at the end, a far guest
+        label) may be further: test with the inverted form over a plain `b`."""
+        if NX() and len(self.fn.ins) > 1000:
+            hop = self.new("H")
+            self.a("%s %s, #%d, %s" % ("tbz" if nz else "tbnz", reg, bit, hop), cat)
+            self.a("b %s" % lab, cat)
+            self.a(hop + ":", cat)
+        else:
+            self.a("%s %s, #%d, %s" % ("tbnz" if nz else "tbz", reg, bit, lab), cat)
+
+    def far(self, name):
+        """nxa64s1: a conditional branch reaches +-1 MiB (tbz +-32 KiB); a 400-function tier is bigger. Shared
+        runtime targets go through one local veneer per function (`b` reaches +-128 MiB)."""
+        cache = self.__dict__.setdefault("_veneers", {})
+        if name not in cache:
+            lab = self.new("V")
+            self.c(lab + ":")
+            self.c("b %s" % name)
+            cache[name] = lab
+        return cache[name]
+
     def new(self, p="L"):
         self.uid += 1
+        if NX():
+            return L("%s%08X_%d" % (p, self.fn.entry, self.uid))
         return ".%s%08X_%d" % (p, self.fn.entry, self.uid)
 
     # ---- registers
@@ -803,9 +923,16 @@ class Emit:
         self.movimm("w1", i.w)
         self.movimm("w2", i.pc)
         thunk = "nxa_helper_f" if self.uses_fp else "nxa_helper"
+        if NX():
+            thunk = "nufn_helper_f" if self.uses_fp else "nufn_helper"
         self.a("bl %s" % thunk)
         self.count[self.block]["thunk"] += 18 + (26 if self.uses_fp else 0)
         self.count[self.block]["helper_body"] += HELPER_BODY_EST
+        if NX():
+            # status != 0: the step did not run (guest fault, host exception, branch form) and the context is
+            # back to its state before it: leave before it. Test before the reloads: the host registers still
+            # hold the values the exit flushes (an output register is not flushed before the call).
+            self.a("cbnz w0, %s" % self.exit_stub(i.pc, "helper"))
         for r in sorted(set(i.gw)):
             h = self.gmap.get(r)
             if h is not None:
@@ -820,6 +947,10 @@ class Emit:
             self.a("ldr w25, [x29, #%d]" % CTX["ctr"])
         if full:
             self.reload_all()
+        if NX():
+            self.cache = None
+            self.cat = "code"
+            return
         if i.crw:
             ex = self.exit_stub(i.pc + 4, "discard")
             self.a("ldr w0, [x29, #%d]" % CTX["raw"])
@@ -853,8 +984,30 @@ class Emit:
 
     REASONS = {"returned": 0, "budget": 1, "discard": 2, "leave": 3}
 
-    def exit_stub(self, pc, reason, pcreg=None):
+    def refund_for(self, pc):
+        """nx: instructions of the current block not executed when leaving before guest pc `pc`."""
+        s, n = self.cur_block
+        end = s + 4 * n
+        return (end - pc) // 4 if s <= pc < end else 0
+
+    def exit_stub(self, pc, reason, pcreg=None, refund=None):
         """out-of-line: flush the map, ctx.pc = pc (or pcreg), unwind to the bridge."""
+        if NX():
+            lab = self.new("X")
+            self.c(lab + ":")
+            r = self.refund_for(pc) if refund is None and not pcreg else (refund or 0)
+            if r:
+                self.c("add x27, x27, #%d" % r)
+            if pcreg:
+                self.c("mov w0, %s" % pcreg)
+            else:
+                v = pc & 0xFFFFFFFF
+                self.c("movz w0, #%d" % (v & 0xFFFF))
+                self.c("movk w0, #%d, lsl #16" % (v >> 16))
+            self.c("movz w1, #%d" % REASON_NX[reason])
+            self.c("b nufn_exit")
+            self.exits[reason] += 1
+            return lab
         lab = self.new("X")
         self.c(lab + ":")
         if pcreg:
@@ -890,6 +1043,26 @@ class Emit:
             self.a("and w1, %s, #0xfffffffc" % target_reg_or_pc)   # bcctr / bclr ignore the low two bits
         else:
             self.movimm("w1", target_reg_or_pc)
+        if NX():
+            self.movimm("w2", nxt)
+            self.a("bl nufn_ext_f" if self.uses_fp else "bl nufn_ext")
+            self.count[self.block][cat] += 4
+            # status != 0: the call left the guest somewhere else (or an import ends the slice): ctx is current
+            # except for what the flush above kept in registers
+            self.a("cbnz w0, %s" % self.far("nufn_exit_ext_abi" if abi else "nufn_exit_ext_full"))
+            if abi:
+                for r, h in sorted(self.gmap.items()):
+                    if (r in ABI_VOLATILE_GPR or h < 16) and not (MUTATE == "abireload" and r == 3):
+                        self.a("ldr w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r))
+                for r, h in sorted(self.fmap.items()):
+                    self.a("ldr q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r))
+                self.a("ldr w26, [x29, #%d]" % CTX["lr"])
+                self.a("ldr w25, [x29, #%d]" % CTX["ctr"])
+            else:
+                self.reload_all()
+            self.cache = None
+            self.cat = "code"
+            return
         self.a("bl nxa_ext")
         self.count[self.block][cat] += 4
         if abi:
@@ -914,10 +1087,40 @@ class Emit:
         self.cat = "code"
 
     # ---- memory
+    def access(self, ins, i):
+        """one guest memory access instruction; nx: + fault-table entry whose fixup leaves before i."""
+        if not NX():
+            self.a(ins)
+            return
+        lab = self.new("M")
+        self.out.append(lab + ":")
+        self.a(ins)
+        fix = self.exit_stub(i.pc, "fault")
+        self.extab.append((lab, fix))
+
+    def upd_finish(self):
+        """nx: write rA of an update form after its access (a faulting access must not have moved rA)."""
+        a = getattr(self, "pending_upd", None)
+        if a is None:
+            return
+        self.pending_upd = None
+        dst, pend = self.wr(a, 1)
+        self.a("mov %s, w0" % dst)
+        self.fin(pend)
+
     def ea(self, i):
         """-> (w-reg with the effective address or None, offset reg string for ldr) and updates rA for u-forms."""
         f = i.f
         a = f["a"]
+        if NX() and f["upd"]:
+            ra = self.rd(a, 0)
+            if f.get("idx"):
+                rb = self.rd(f["b"], 1)
+                self.a("add w0, %s, %s" % (ra, rb))
+            else:
+                self.addimm("w0", ra, f["d"])
+            self.pending_upd = a
+            return "w0"
         if f.get("idx"):
             rb = self.rd(f["b"], 1)
             if a == 0 and not f["upd"]:
@@ -1367,32 +1570,36 @@ class Emit:
         addr = "[x28, %s, uxtw]" % ea
         if i.mem == "store":
             ins = {1: "strb", 2: "strh", 4: "str", 8: "str"}[size]
-            self.a("%s %s, %s" % (ins, val, addr))
+            self.access("%s %s, %s" % (ins, val, addr), i)
+            self.upd_finish()
             return
         if fp:
             if size == 4:
-                self.a("ldr s16, %s" % addr)
+                self.access("ldr s16, %s" % addr, i)
+                self.upd_finish()
                 self.a("rev32 v16.8b, v16.8b")
                 self.a("fcvt d16, s16")
                 self.fset_single(f["t"], 16)
             else:
-                self.a("ldr d16, %s" % addr)
+                self.access("ldr d16, %s" % addr, i)
+                self.upd_finish()
                 self.a("rev64 v16.8b, v16.8b")
                 self.fset_double(f["t"], 16)
             return
         dst, pend = self.wr(f["t"], 2)
         if size == 4:
-            self.a("ldr %s, %s" % (dst, addr))
+            self.access("ldr %s, %s" % (dst, addr), i)
             if not brx and not (MUTATE == "norev" and i.op == "lwz"):
                 self.a("rev %s, %s" % (dst, dst))
         elif size == 1:
-            self.a("ldrb %s, %s" % (dst, addr))
+            self.access("ldrb %s, %s" % (dst, addr), i)
         else:
-            self.a("ldrh %s, %s" % (dst, addr))
+            self.access("ldrh %s, %s" % (dst, addr), i)
             self.a("rev16 %s, %s" % (dst, dst))
             if size == -2:
                 self.a("sxth %s, %s" % (dst, dst))
         self.fin(pend)
+        self.upd_finish()
 
     def e_lmw(self, i, store=False):
         f = i.f
@@ -1424,16 +1631,16 @@ class Emit:
                     self.a("rev w%d, %s" % (n, s))
                     outs.append("w%d" % n)
                 if len(pair) == 2 and o <= 252:
-                    self.a("stp w0, w1, [x16, #%d]" % o)
+                    self.access("stp w0, w1, [x16, #%d]" % o, i)
                 else:
                     for n in range(len(pair)):
-                        self.a("str w%d, [x16, #%d]" % (n, o + 4 * n))
+                        self.access("str w%d, [x16, #%d]" % (n, o + 4 * n), i)
             else:
                 if len(pair) == 2 and o <= 252:
-                    self.a("ldp w0, w1, [x16, #%d]" % o)
+                    self.access("ldp w0, w1, [x16, #%d]" % o, i)
                 else:
                     for n in range(len(pair)):
-                        self.a("ldr w%d, [x16, #%d]" % (n, o + 4 * n))
+                        self.access("ldr w%d, [x16, #%d]" % (n, o + 4 * n), i)
                 unm = [r for r in pair if self.gmap.get(r) is None]
                 for n, r in enumerate(pair):
                     h = self.gmap.get(r)
@@ -1466,11 +1673,17 @@ class Emit:
         elif op in ("fmadd", "fmsub", "fnmadd", "fnmsub"):
             c = self.frd(f["c"], 1)
             b = self.frd(f["b"], 2)
-            if op in ("fmadd", "fnmadd"):
+            # the doubles take the forms clang and GCC give the interpreter's -fma(a, c, [-]b) (the NaN signs
+            # follow: a generated NaN stays positive, a NaN in a flips); the singles negate after rounding
+            if op == "fmadd" or (op == "fnmadd" and single):
                 self.a("fmadd d16, %s, %s, %s" % (a, c, b))
+            elif op == "fnmadd":
+                self.a("fnmadd d16, %s, %s, %s" % (a, c, b))   # -(a*c) - b
+            elif op == "fnmsub" and not single:
+                self.a("fmsub d16, %s, %s, %s" % (a, c, b))    # b - a*c
             else:
                 self.a("fnmsub d16, %s, %s, %s" % (a, c, b))   # a*c - b, fused (= fma(a, c, -b))
-            if op in ("fnmadd", "fnmsub"):
+            if op in ("fnmadd", "fnmsub") and single:
                 self.a("fneg d16, d16")
         else:
             raise NotImplementedError(i.op)
@@ -1532,11 +1745,18 @@ class Emit:
             self.a("mov w0, #1", "cr")
             self.a("strb w0, [x29, #%d]" % (CTX["crso"] + bf), "cr")
         # unordered: not expressible in the compared form -> the helper writes it, raw is set, leave the tier
+        if NX():
+            ex_fail = self.exit_stub(i.pc, "helper")
+            ex_done = self.exit_stub(i.pc + 4, "raw")
+            self.c(slow + ":")
+            self.cold_helper_call(i, fail=ex_fail)
+            self.c("b %s" % ex_done)
+            return
         self.c(slow + ":")
         self.cold_helper_call(i)
         self.c("b %s" % self.exit_stub(i.pc + 4, "discard"))
 
-    def cold_helper_call(self, i, reload=False):
+    def cold_helper_call(self, i, reload=False, fail=None):
         """out-of-line helper call for instruction i (stores its inputs, reloads its outputs if reload)."""
         for r in sorted(set(i.gr)):
             h = self.gmap.get(r)
@@ -1550,7 +1770,11 @@ class Emit:
         self.c("movk w1, #%d, lsl #16" % (i.w >> 16))
         self.c("movz w2, #%d" % (i.pc & 0xFFFF))
         self.c("movk w2, #%d, lsl #16" % (i.pc >> 16))
-        self.c("bl %s" % ("nxa_helper_f" if self.uses_fp else "nxa_helper"))
+        if NX():
+            self.c("bl %s" % ("nufn_helper_f" if self.uses_fp else "nufn_helper"))
+            self.c("cbnz w0, %s" % fail)
+        else:
+            self.c("bl %s" % ("nxa_helper_f" if self.uses_fp else "nxa_helper"))
         if reload:
             for r in sorted(set(i.gw)):
                 h = self.gmap.get(r)
@@ -1681,7 +1905,7 @@ class Emit:
         load = op.startswith("psq_l")
         slow, back = self.new("Q"), self.new("P")
         self.a("ldr w1, [x29, #%d]" % (CTX["gqr"] + 4 * f["q"]), "gqr")
-        self.a("tbnz w1, #%d, %s" % (18 if load else 2, slow), "gqr")
+        self.tb(True, "w1", 18 if load else 2, slow, "gqr")
         # the u-form writes rA in ea(); the slow path runs before it
         ff = dict(f)
         ff.update(upd=op.endswith("u"), idx=False, size=4)
@@ -1700,25 +1924,31 @@ class Emit:
         if load:
             d = self.vdst(f["t"])
             if f["wbit"]:
-                self.a("ldr s16, %s" % addr)
+                self.access("ldr s16, %s" % addr, i)
+                self.upd_finish()
                 self.a("rev32 v16.8b, v16.8b")
                 self.a("fcvt d16, s16")
                 self.a("fmov d17, #1.0")
                 self.a("zip1 v%d.2d, v16.2d, v17.2d" % d)
             else:
-                self.a("ldr d16, %s" % addr)
+                self.access("ldr d16, %s" % addr, i)
+                self.upd_finish()
                 self.a("rev32 v16.8b, v16.8b")
                 self.a("fcvtl v%d.2d, v16.2s" % d)
             self.vfin(f["t"], d)
         else:
-            self.a("str %s, %s" % ("s16" if f["wbit"] else "d16", addr))
+            self.access("str %s, %s" % ("s16" if f["wbit"] else "d16", addr), i)
+            self.upd_finish()
         self.lab(back)
+        ex_fail = self.exit_stub(i.pc, "helper") if NX() else None
         self.c(slow + ":")
-        self.cold_helper_call(i, reload=True)
+        self.cold_helper_call(i, reload=True, fail=ex_fail)
         self.c("b %s" % back)
 
     # ---- branches
     def target_label(self, t):
+        if NX():
+            return L("B%08X_%08X" % (self.fn.entry, t))
         return ".B%08X_%08X" % (self.fn.entry, t)
 
     def cond_branch(self, i, lab_taken, invert=False):
@@ -1727,6 +1957,10 @@ class Emit:
         bo, bi = i.f["bo"], i.f["bi"]
         dec = not (bo & 4)
         test = not (bo & 16)
+        if NX() and test and getattr(self, "fused", None) is None and self.cache != (bi >> 2):
+            # a field the tier did not write may be raw (0x10|nibble in crso): the interpreter takes the branch
+            self.a("ldrb w0, [x29, #%d]" % (CTX["crso"] + (bi >> 2)), "cr")
+            self.tb(True, "w0", 4, self.exit_stub(i.pc, "raw"), "cr")
         if dec:
             self.a("sub w25, w25, #1")
         conds = []
@@ -1780,7 +2014,7 @@ class Emit:
                 if bit == 2:
                     self.a("%s %s, %s" % ("cbz" if want else "cbnz", w, lab))
                 elif bit == 0:
-                    self.a("%s %s, #31, %s" % ("tbnz" if want else "tbz", w, lab))
+                    self.tb(want, w, 31, lab)
                 else:
                     self.a("cmp %s, #0" % w)
                     self.a("b.%s %s" % ("gt" if want else "le", lab))
@@ -1794,7 +2028,7 @@ class Emit:
         if bit == 2:
             self.a("%s w%s, %s" % ("cbz" if want else "cbnz", v[1:], lab))
         elif bit == 0:
-            self.a("%s %s, #63, %s" % ("tbnz" if want else "tbz", v, lab))
+            self.tb(want, v, 63, lab)
         elif bit == 1:
             self.a("cmp %s, #0" % v)
             self.a("b.%s %s" % ("gt" if want else "le", lab))
@@ -1814,7 +2048,7 @@ class Emit:
             self.a("b %s" % self.target_label(t))
         elif t in self.set_entries:
             self.epilogue_x30()
-            self.a("b fn_%08X" % t)
+            self.a("b %s" % fsym(t))
         else:
             self.a("b %s" % self.exit_stub(t, "leave"))
 
@@ -1846,7 +2080,7 @@ class Emit:
             if t in self.set_entries:
                 if self.nonleaf:
                     self.c("ldr x30, [sp], #16")
-                self.c("b fn_%08X" % t)
+                self.c("b %s" % fsym(t))
             else:
                 self.c("b %s" % self.exit_stub(t, "leave"))
 
@@ -1904,15 +2138,19 @@ class Emit:
         nxt = i.pc + 4
         if t in self.set_entries:
             self.movimm("w26", nxt)
-            self.a("bl fn_%08X" % t)
+            self.a("bl %s" % fsym(t))
             lab = self.new("R")
             self.movimm("w0", nxt)
             self.a("cmp w26, w0")
-            self.a("b.ne nxa_discard_lr")
+            self.a("b.ne %s" % self.far("nufn_discard_lr") if NX() else "b.ne nxa_discard_lr")
             self.cache = None
             return
         imp = t in self.imports
         self.movimm("w26", nxt)
+        if NX() and not imp:
+            # stage 1: a direct call out of the hot set leaves the tier (the executor runs the callee)
+            self.a("b %s" % self.exit_stub(t, "leave", refund=0))
+            return
         if imp:
             full = FULL_BRIDGE_IMPORTS.search(self.imports.get(t, "") or "") is not None
             self.ext_bridge(t, nxt, counted=True, abi=not full)
@@ -1927,9 +2165,15 @@ class Emit:
         fn = self.fn
         self.live_after = cr_liveness(fn, self.set_entries)
         self.out.append("    .p2align 4")
-        self.out.append("    .global fn_%08X" % fn.entry)
-        self.out.append("fn_%08X:" % fn.entry)
+        self.out.append("    .global %s" % fsym(fn.entry))
+        self.out.append("%s:" % fsym(fn.entry))
         self.block = fn.entry
+        self.cur_block = (fn.entry, 0)
+        if NX() and self.nonleaf:
+            # host stack bound (recursion through tier calls): leave at the entry, nothing charged yet
+            self.a("ldr x16, [x29, #%d]" % CTX["stack_limit"], "budget")
+            self.a("cmp sp, x16", "budget")
+            self.a("b.lo %s" % self.exit_stub(fn.entry, "stack", refund=0), "budget")
         if self.nonleaf:
             self.a("str x30, [sp, #-16]!")
         # the entry checkpoint must not re-push x30 on a loop back to the entry
@@ -1943,7 +2187,18 @@ class Emit:
             self.cache = None
             if s != fn.entry:
                 self.out.append("%s:" % self.target_label(s))
-            if s in fn.headers:
+            self.cur_block = (s, len(lst))
+            if NX():
+                # exact: a block runs only when the slice holds all of it (the block tier's rule)
+                n = len(lst)
+                ex = self.exit_stub(s, "budget", refund=n)
+                if n < 4096:
+                    self.a("subs x27, x27, #%d" % n, "budget")
+                else:
+                    self.a("sub x27, x27, #%d, lsl #12" % (n >> 12), "budget")
+                    self.a("subs x27, x27, #%d" % (n & 0xFFF), "budget")
+                self.a("b.mi %s" % ex, "budget")
+            elif s in fn.headers:
                 ex = self.exit_stub(s, "budget")
                 self.a("subs x27, x27, #1", "budget")
                 self.a("b.mi %s" % ex, "budget")
@@ -2117,6 +2372,182 @@ def runtime_s(gmap, fmap):
     return s
 
 
+RUNTIME_NX = r"""
+    .text
+    .p2align 4
+    .global ENTER
+// nxa64s1 bridge: x0 = CPUContext*, x1 = tier function. Loads the fixed map, calls, stores it back.
+// Returns the exit reason (ctx.fn.reason). Nested entries (an indirect call from C back into the tier) chain
+// ctx.fn.saved_sp through the frame.
+ENTER:
+    stp x29, x30, [sp, #-192]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    stp d8, d9, [sp, #96]
+    stp d10, d11, [sp, #112]
+    stp d12, d13, [sp, #128]
+    stp d14, d15, [sp, #144]
+    mov x29, x0
+    ldr x2, [x29, #SAVED_SP]
+    str x2, [sp, #160]
+    mov x2, sp
+    str x2, [x29, #SAVED_SP]
+    ldr x28, [x29, #BASE]
+    ldr x27, [x29, #BUDGET]
+    mov x16, x1
+LOADMAP
+    blr x16
+    // guest blr out of the root: pc = LR & ~3
+    and w0, w26, #0xfffffffc
+    movz w1, #0
+    .global nufn_exit
+// w0 = guest pc, w1 = reason, the map in registers
+nufn_exit:
+STOREMAP
+    str w0, [x29, #PC]
+    str x27, [x29, #BUDGET]
+    str w1, [x29, #REASON]
+nufn_unwind:
+    ldr x2, [x29, #SAVED_SP]
+    mov sp, x2
+    ldr x2, [sp, #160]
+    str x2, [x29, #SAVED_SP]
+    ldr w0, [x29, #REASON]
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x23, x24, [sp, #48]
+    ldp x25, x26, [sp, #64]
+    ldp x27, x28, [sp, #80]
+    ldp d8, d9, [sp, #96]
+    ldp d10, d11, [sp, #112]
+    ldp d12, d13, [sp, #128]
+    ldp d14, d15, [sp, #144]
+    ldp x29, x30, [sp], #192
+    ret
+// return check failed: guest LR is not the pc after the call -> leave the tier at LR
+nufn_discard_lr:
+    and w0, w26, #0xfffffffc
+    movz w1, #2
+    b nufn_exit
+// a C call (import / indirect) ended somewhere else: ctx holds pc, budget, reason and everything the flush
+// stored; store what an ABI flush kept in callee-saved registers, then unwind
+nufn_exit_ext_abi:
+KEPTMAP
+nufn_exit_ext_full:
+    b nufn_unwind
+// one interpreter step (w1 = word, w2 = pc); w0 = status. Saves the caller-saved mapped registers.
+nufn_helper:
+    stp x30, x3, [sp, #-112]!
+    stp x4, x5, [sp, #16]
+    stp x6, x7, [sp, #32]
+    stp x8, x9, [sp, #48]
+    stp x10, x11, [sp, #64]
+    stp x12, x13, [sp, #80]
+    stp x14, x15, [sp, #96]
+    str x27, [x29, #BUDGET]
+    mov x0, x29
+    bl HELPERC
+    ldp x4, x5, [sp, #16]
+    ldp x6, x7, [sp, #32]
+    ldp x8, x9, [sp, #48]
+    ldp x10, x11, [sp, #64]
+    ldp x12, x13, [sp, #80]
+    ldp x14, x15, [sp, #96]
+    ldp x30, x3, [sp], #112
+    ret
+nufn_helper_f:
+    stp q8, q9, [sp, #-368]!
+    stp q10, q11, [sp, #32]
+    stp q12, q13, [sp, #64]
+    stp q14, q15, [sp, #96]
+    stp q18, q19, [sp, #128]
+    stp q20, q21, [sp, #160]
+    stp q22, q23, [sp, #192]
+    stp q24, q25, [sp, #224]
+    stp q26, q27, [sp, #256]
+    stp q28, q29, [sp, #288]
+    stp q30, q31, [sp, #320]
+    str x30, [sp, #352]
+    bl nufn_helper
+    ldr x30, [sp, #352]
+    ldp q10, q11, [sp, #32]
+    ldp q12, q13, [sp, #64]
+    ldp q14, q15, [sp, #96]
+    ldp q18, q19, [sp, #128]
+    ldp q20, q21, [sp, #160]
+    ldp q22, q23, [sp, #192]
+    ldp q24, q25, [sp, #224]
+    ldp q26, q27, [sp, #256]
+    ldp q28, q29, [sp, #288]
+    ldp q30, q31, [sp, #320]
+    ldp q8, q9, [sp], #368
+    ret
+// import / indirect call (w1 = guest target, w2 = return pc); the map was flushed (all, or the ABI set) and is
+// reloaded by the caller. w0 = 0: back at w2, continue; else leave through nufn_exit_ext_*.
+nufn_ext:
+nufn_ext_f:
+    str x30, [sp, #-16]!
+    str x27, [x29, #BUDGET]
+    mov x0, x29
+    bl EXTC
+    ldr x27, [x29, #BUDGET]
+    ldr x30, [sp], #16
+    ret
+"""
+
+
+def text_section():
+    """nxa64s1: the NX (ELF) tier goes in its own input section .text.nufn, which the Switch link places right
+    after the runtime (platform/switch/CMakeLists.txt: near nufn_helper_c / nufn_ext_c, no long-branch stubs)."""
+    if NX() and not FLAVOUR["macho"]:
+        return "    .section .text.nufn,\"ax\",%progbits"
+    return "    .text"
+
+
+def runtime_nx(gmap, fmap):
+    load = ["    ldr w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r) for r, h in sorted(gmap.items())]
+    load += ["    ldr q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r) for r, h in sorted(fmap.items())]
+    load += ["    ldr w26, [x29, #%d]" % CTX["lr"], "    ldr w25, [x29, #%d]" % CTX["ctr"]]
+    store = [l.replace("ldr", "str") for l in load]
+    kept = ["    str w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r) for r, h in sorted(gmap.items())
+            if not (r in ABI_VOLATILE_GPR or r in (1, 2, 13) or h < 16)]
+    s = RUNTIME_NX.replace("\n    .text\n", "\n" + text_section() + "\n", 1)
+    for k, v in (("SAVED_SP", "saved_sp"), ("BASE", "base"), ("BUDGET", "budget"), ("PC", "pc"),
+                 ("REASON", "reason")):
+        s = s.replace("#" + k + "]", "#%d]" % CTX[v])
+    s = s.replace("ENTER", csym("nufn_enter")).replace("HELPERC", csym("nufn_helper_c")).replace("EXTC",
+                                                                                              csym("nufn_ext_c"))
+    s = s.replace("LOADMAP\n", "\n".join(load) + "\n").replace("STOREMAP\n", "\n".join(store) + "\n")
+    s = s.replace("KEPTMAP\n", ("\n".join(kept) + "\n") if kept else "")
+    return s
+
+
+def nx_tables(fns, text, emitters):
+    """nufn_table (entry pc, end, crc32 of the guest words [pc, end), flags, symbol) + the fault-site entries."""
+    import zlib
+    out = ["    .data", "    .p2align 3", "    .global %s" % csym("nufn_table"), csym("nufn_table") + ":"]
+    for fn in fns:
+        crc = zlib.crc32(text[fn.entry - T0:fn.end - T0]) & 0xFFFFFFFF
+        out.append("    .long 0x%08X, 0x%08X, 0x%08X, %d" % (fn.entry, fn.end, crc, len(fn.ins)))
+        out.append("    .quad %s" % fsym(fn.entry))
+    out += ["    .global %s" % csym("nufn_table_count"), csym("nufn_table_count") + ":", "    .quad %d" % len(fns)]
+    sites = [e for em in emitters for e in em.extab]
+    if FLAVOUR["macho"]:
+        out += ["    .section __DATA,__nwii_extab", "    .p2align 3"]
+        for m, f in sites:
+            out.append("    .quad %s, %s" % (m, f))
+    else:
+        out += ["    .pushsection nwii_extab,\"aw\"", "    .balign 4"]
+        for m, f in sites:
+            out += ["    .long %s - ." % m, "    .long %s - ." % f]
+        out.append("    .popsection")
+    out.append(text_section())
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ driver
 def load_text(path):
     return open(path, "rb").read()
@@ -2168,8 +2599,8 @@ def build(text, funcs_path, entries, imports, bweight, harness=True):
     gmap, fmap = allocate(fns, bweight)
     set_entries = set(entries)
     uses_fp = bool(fmap)
-    lines = ["// generated by wiiu_a64_emit.py (fablefn rev 2 P2b). Holds translated game code: keep local.",
-             "    .text"]
+    lines = ["// generated by wiiu_a64_emit.py (%s). Holds translated game code: keep local." %
+             ("nxa64s1 NX tier" if NX() else "fablefn rev 2 P2b"), text_section()]
     emitters = []
     for fn in fns:
         em = Emit(fn, gmap, fmap, set_entries, imports, "harness", uses_fp)
@@ -2178,7 +2609,11 @@ def build(text, funcs_path, entries, imports, bweight, harness=True):
             raise SystemExit("fn %08X: host bl in a function treated as leaf (x30 not saved)" % fn.entry)
         lines += body
         emitters.append(em)
-    lines.append(runtime_s(gmap, fmap))
+    if NX():
+        lines.append(runtime_nx(gmap, fmap))
+        lines += nx_tables(fns, text, emitters)
+    else:
+        lines.append(runtime_s(gmap, fmap))
     return fns, emitters, gmap, fmap, "\n".join(lines) + "\n"
 
 
@@ -2232,9 +2667,14 @@ def main(argv=None):
     ap.add_argument("--bweights", default="", help="hot_pcs file: block hex, entries")
     ap.add_argument("--out", required=True)
     ap.add_argument("--json", default="")
+    ap.add_argument("--flavour", default="harness", choices=("harness", "nx"))
+    ap.add_argument("--macho", action="store_true", help="nx flavour: Mach-O assembler syntax (host tests)")
+    ap.add_argument("--layout", default="", help="nx flavour: fn_tier_layout.h (default: the runtime's)")
     a = ap.parse_args(argv)
+    set_flavour(a.flavour, a.macho, a.layout or None)
     text = load_text(a.text)
-    entries = [int(x, 16) for x in a.functions.split(",")]
+    flist = open(a.functions[1:]).read() if a.functions.startswith("@") else a.functions
+    entries = [int(x, 16) for x in flist.replace("\n", ",").split(",") if x.strip()]
     imports = {}
     if a.imports:
         for l in open(a.imports):

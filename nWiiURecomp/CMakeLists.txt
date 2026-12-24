@@ -322,3 +322,78 @@ target_link_libraries(psq_gqr0_test PRIVATE nwiiu_recomp)
 target_include_directories(psq_gqr0_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME psq_gqr0_test COMMAND psq_gqr0_test)
 include(tests/trace.cmake)
+
+# nxa64s1: the direct-A64 function tier (runtime/fn_tier.h) vs the interpreter on a synthetic image
+# (tools/wiiu_fn_tier_fixture.py), translated by tools/wiiu_a64_emit.py --flavour nx --macho; the mutant build
+# carries a seeded emitter bug (byte swap dropped) and must differ. AArch64 macOS hosts with Python only.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND Python3_EXECUTABLE)
+    enable_language(ASM)
+    set(NWIIU_FNT_DIR ${CMAKE_CURRENT_BINARY_DIR}/fn_tier_fixture)
+    set(NWIIU_FNT_TOOLS ${CMAKE_CURRENT_SOURCE_DIR}/../tools)
+    set(NWIIU_FNT_EMIT_DEPS ${NWIIU_FNT_TOOLS}/wiiu_a64_emit.py ${NWIIU_FNT_TOOLS}/wiiu_a64_harness.py
+        ${NWIIU_FNT_TOOLS}/wiiu_fn_tier_fixture.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/../nWiiURuntime/include/runtime/fn_tier_layout.h)
+    add_custom_command(
+        OUTPUT ${NWIIU_FNT_DIR}/fixture.h ${NWIIU_FNT_DIR}/text.bin ${NWIIU_FNT_DIR}/funcs.txt
+               ${NWIIU_FNT_DIR}/list.txt ${NWIIU_FNT_DIR}/imports.txt
+        COMMAND ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_fn_tier_fixture.py --out ${NWIIU_FNT_DIR}
+        DEPENDS ${NWIIU_FNT_EMIT_DEPS} VERBATIM)
+    set(NWIIU_FNT_EMIT ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_a64_emit.py --flavour nx --macho
+        --text ${NWIIU_FNT_DIR}/text.bin --funcs ${NWIIU_FNT_DIR}/funcs.txt
+        --functions @${NWIIU_FNT_DIR}/list.txt --imports ${NWIIU_FNT_DIR}/imports.txt)
+    add_custom_command(
+        OUTPUT ${NWIIU_FNT_DIR}/fn.S
+        COMMAND ${NWIIU_FNT_EMIT} --out ${NWIIU_FNT_DIR}/fn.S > ${NWIIU_FNT_DIR}/emit.log
+        DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${NWIIU_FNT_DIR}/text.bin VERBATIM)
+    add_custom_command(
+        OUTPUT ${NWIIU_FNT_DIR}/fn_mutant.S
+        COMMAND ${CMAKE_COMMAND} -E env NXA_MUTATE=norev ${NWIIU_FNT_EMIT} --out ${NWIIU_FNT_DIR}/fn_mutant.S
+                > ${NWIIU_FNT_DIR}/emit_mutant.log
+        DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${NWIIU_FNT_DIR}/text.bin VERBATIM)
+    foreach(flavour IN ITEMS ok mutant)
+        if(flavour STREQUAL "ok")
+            set(target fn_tier_test)
+            set(asm ${NWIIU_FNT_DIR}/fn.S)
+        else()
+            set(target fn_tier_mutant_test)
+            set(asm ${NWIIU_FNT_DIR}/fn_mutant.S)
+        endif()
+        add_executable(${target} tests/fn_tier_test.cpp ${asm} ${NWIIU_FNT_DIR}/fixture.h)
+        target_link_libraries(${target} PRIVATE nwiiu_recomp)
+        target_include_directories(${target} PRIVATE ../nWiiUAnalyzer/tests ${NWIIU_FNT_DIR})
+        target_compile_definitions(${target} PRIVATE NWIIU_FN_FIXTURE_TEXT="${NWIIU_FNT_DIR}/text.bin")
+        if(flavour STREQUAL "mutant")
+            target_compile_definitions(${target} PRIVATE NWIIU_FN_EXPECT_MISMATCH=1)
+        endif()
+        target_compile_options(${target} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>)
+        add_test(NAME ${target} COMMAND ${target})
+    endforeach()
+endif()
+
+# nxa64s1: the same differential over a real hot list (local game data, never in the repo):
+# -DNWIIU_FN_TIER_REAL="<text.bin>;<funcs.txt>;<list.txt>;<imports.txt>" adds fn_tier_real_test (not a ctest).
+set(NWIIU_FN_TIER_REAL "" CACHE STRING "text;funcs;list;imports for fn_tier_real_test (local game data)")
+if(NWIIU_FN_TIER_REAL AND TARGET fn_tier_test)
+    list(GET NWIIU_FN_TIER_REAL 0 nwiiu_fnr_text)
+    list(GET NWIIU_FN_TIER_REAL 1 nwiiu_fnr_funcs)
+    list(GET NWIIU_FN_TIER_REAL 2 nwiiu_fnr_list)
+    list(GET NWIIU_FN_TIER_REAL 3 nwiiu_fnr_imports)
+    set(NWIIU_FNR_DIR ${CMAKE_CURRENT_BINARY_DIR}/fn_tier_real)
+    add_custom_command(
+        OUTPUT ${NWIIU_FNR_DIR}/fixture.h ${NWIIU_FNR_DIR}/text.bin ${NWIIU_FNR_DIR}/fn.S
+        COMMAND ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_fn_tier_fixture.py --out ${NWIIU_FNR_DIR}
+                --real-text ${nwiiu_fnr_text} --real-funcs ${nwiiu_fnr_funcs} --real-list ${nwiiu_fnr_list}
+                --real-imports ${nwiiu_fnr_imports}
+        COMMAND ${Python3_EXECUTABLE} -B ${NWIIU_FNT_TOOLS}/wiiu_a64_emit.py --flavour nx --macho
+                --text ${NWIIU_FNR_DIR}/text.bin --funcs ${NWIIU_FNR_DIR}/funcs.txt
+                --functions @${NWIIU_FNR_DIR}/list.txt --imports ${NWIIU_FNR_DIR}/imports.txt
+                --out ${NWIIU_FNR_DIR}/fn.S > ${NWIIU_FNR_DIR}/emit.log
+        DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${nwiiu_fnr_text} ${nwiiu_fnr_funcs} ${nwiiu_fnr_list} ${nwiiu_fnr_imports}
+        VERBATIM)
+    add_executable(fn_tier_real_test tests/fn_tier_test.cpp ${NWIIU_FNR_DIR}/fn.S ${NWIIU_FNR_DIR}/fixture.h)
+    target_link_libraries(fn_tier_real_test PRIVATE nwiiu_recomp)
+    target_include_directories(fn_tier_real_test PRIVATE ../nWiiUAnalyzer/tests ${NWIIU_FNR_DIR})
+    target_compile_definitions(fn_tier_real_test PRIVATE NWIIU_FN_FIXTURE_TEXT="${NWIIU_FNR_DIR}/text.bin")
+endif()

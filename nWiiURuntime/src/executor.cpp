@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/fn_tier.h"
 #include "runtime/fault_table.h"
 #include "runtime/native_lookup.h"
 #include "runtime/import_cache.h"
@@ -1480,6 +1481,115 @@ Executor::ExitCauses Executor::exit_causes() { return g_exit_causes; }
 // that made no progress) returns to run_slice, which decides exactly as before.
 // So instruction_count at every block boundary and every slice end is
 // unchanged. Callers hold the GuestFault try region.
+// nxa64s1: the lean loop's import call as a member, so the function tier (fn_tier.cpp) makes exactly the same
+// call. True = handled and returned (cpu.pc = lr, or the handler's pc for resume); false = not handled
+// (nothing touched) or the action ends the slice (t_lean_import_pending set, cpu.pc still the import).
+bool Executor::lean_import_call_impl(CPUContext& cpu, bool leaf_imports, bool mem_ungated, bool mutex_thin) {
+    const ImportTarget* import_target = nullptr;
+    const HleHandler* import_handler = nullptr;
+    bool gate_free = false;
+    bool copy_free = false;
+    uint8_t thin_kind = mutexthin::kNone;
+    uint8_t import_kind = gx2gate::kNone;
+    if (gx2lean::on(gx2lean::kImport)) {
+        const auto* binding = t_import_cache.lookup(
+            cpu.pc, image_.imports, hle_handlers_, import_cache_id_);
+        if (binding != nullptr) {
+            import_target = binding->target;
+            import_handler = binding->handler;
+            import_kind = binding->gx2;
+            gate_free = binding->leaf == leafimport::Kind::gate_free &&
+                        leaf_imports;
+            copy_free = mem_ungated && binding->memfree == memfree::kCopy &&
+                        binding->handler != nullptr &&
+                        !memfree::copy_needs_gate(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
+            if (mutex_thin && binding->handler != nullptr) thin_kind = binding->mutexthin;
+        }
+    } else if (const auto import = image_.imports.find(cpu.pc);
+               import != image_.imports.end()) {
+        import_target = &import->second;
+        if (const auto handler = hle_handlers_.find(cpu.pc);
+            handler != hle_handlers_.end()) {
+            import_handler = &handler->second;
+        }
+    }
+    if (import_target == nullptr || import_handler == nullptr) {
+        return false;
+    }
+    cpu.current_instruction.reset();
+    ++t_lean_import_calls;
+    const uint32_t import_pc = cpu.pc;  // nxprobes: handlers may move cpu.pc
+    HleAction action;
+    if (thin_kind != mutexthin::kNone && mutexthin::try_fast(thin_kind, cpu)) {
+        // nxmutex: handled on the thin word (no waiters, no hand-off, no park wait on it).
+        ++t_mutex_thin_calls;
+        action = HleAction::return_to_lr;
+    } else if (gate_free) {
+        // nximport NWIIU_LEAF_IMPORT (leaf_imports.h): no gate-protected
+        // state, never blocks or reschedules: call it without the HLE gate.
+        ++t_leaf_import_calls;
+        if (gatecost::on()) gatecost::note_leaf();
+        action = (*import_handler)(cpu, image_.memory);
+    } else if (copy_free) {
+        // nxmemfree: no list page in either range: bytes + nxgen bump
+        // without the gate; the handler skips on_guest_copy (a no-op here).
+        ++t_mem_ungated_calls;
+        const memfree::SkipTable skip;
+        action = (*import_handler)(cpu, image_.memory);
+    } else {
+        struct Gate {
+            HleGate* gate;
+            explicit Gate(HleGate* g) : gate(g) {
+                if (gate != nullptr) gate->enter();
+            }
+            ~Gate() {
+                if (gate != nullptr) gate->leave();
+            }
+        };
+        // nxgate: the GX2 gate kind of this import (cached per slot) for HleGate::enter()
+        gx2gate::t_kind = import_kind;
+        gx2gate::t_pc = cpu.pc;
+        Gate gate{hle_gate_};
+        framecost::census_hit(cpu.lr);
+        action = (*import_handler)(cpu, image_.memory);
+    }
+    if (!cpu.running || action == HleAction::exit) {
+        cpu.running = false;
+        t_lean_import_pending = 1;
+        return false;
+    }
+    if (action == HleAction::reschedule) {
+        sliceprobe::t_end_import = import_pc;
+        t_lean_import_pending = 2;
+        return false;
+    }
+    if (action != HleAction::resume) cpu.pc = cpu.lr;  // nxslice: resume = go on at cpu.pc
+    return true;
+}
+
+bool Executor::fn_import_call(CPUContext& cpu) {
+    const bool clear = lean_import_diag_clear();
+    const bool leaf_imports = clear && leafimport::enabled() && !startup_trace::enabled();
+    const bool mem_ungated = clear && memfree::enabled() && !startup_trace::enabled();
+    const bool mutex_thin = clear && mutexthin::enabled() && !startup_trace::enabled();
+    return lean_import_call_impl(cpu, leaf_imports, mem_ungated, mutex_thin);
+}
+
+uint8_t Executor::fn_take_pending() {
+    const uint8_t pending = t_lean_import_pending;
+    t_lean_import_pending = 0;
+    return pending;
+}
+
+uint8_t Executor::fn_peek_pending() { return t_lean_import_pending; }
+
+bool Executor::fn_tier_blocked() const {
+    // g_patch_any is true for every module that declares hook coverage (installed or not); installed patches
+    // inside a tier function are checked at activation (fn_tier.cpp), so only the NWIIU_DISABLE_* bisect blocks
+    return trace_enabled_ || g_disable_range_active || dispatch_diagnostics_enabled() ||
+           execprofile::global() != nullptr;
+}
+
 void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                              uint64_t& dispatches) {
     const PatchBypass& bypass = t_patch_bypass;
@@ -1507,86 +1617,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     // nxmutex NWIIU_NX_MUTEX_THIN (mutex_thin.h): uncontended mutex lock / unlock / trylock without the gate.
     const bool mutex_thin = imports && mutexthin::enabled() && !startup_trace::enabled();
     const auto lean_import_call = [this, leaf_imports, mem_ungated, mutex_thin](CPUContext& cpu) -> bool {
-        const ImportTarget* import_target = nullptr;
-        const HleHandler* import_handler = nullptr;
-        bool gate_free = false;
-        bool copy_free = false;
-        uint8_t thin_kind = mutexthin::kNone;
-        uint8_t import_kind = gx2gate::kNone;
-        if (gx2lean::on(gx2lean::kImport)) {
-            const auto* binding = t_import_cache.lookup(
-                cpu.pc, image_.imports, hle_handlers_, import_cache_id_);
-            if (binding != nullptr) {
-                import_target = binding->target;
-                import_handler = binding->handler;
-                import_kind = binding->gx2;
-                gate_free = binding->leaf == leafimport::Kind::gate_free &&
-                            leaf_imports;
-                copy_free = mem_ungated && binding->memfree == memfree::kCopy &&
-                            binding->handler != nullptr &&
-                            !memfree::copy_needs_gate(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
-                if (mutex_thin && binding->handler != nullptr) thin_kind = binding->mutexthin;
-            }
-        } else if (const auto import = image_.imports.find(cpu.pc);
-                   import != image_.imports.end()) {
-            import_target = &import->second;
-            if (const auto handler = hle_handlers_.find(cpu.pc);
-                handler != hle_handlers_.end()) {
-                import_handler = &handler->second;
-            }
-        }
-        if (import_target == nullptr || import_handler == nullptr) {
-            return false;
-        }
-        cpu.current_instruction.reset();
-        ++t_lean_import_calls;
-        const uint32_t import_pc = cpu.pc;  // nxprobes: handlers may move cpu.pc
-        HleAction action;
-        if (thin_kind != mutexthin::kNone && mutexthin::try_fast(thin_kind, cpu)) {
-            // nxmutex: handled on the thin word (no waiters, no hand-off, no park wait on it).
-            ++t_mutex_thin_calls;
-            action = HleAction::return_to_lr;
-        } else if (gate_free) {
-            // nximport NWIIU_LEAF_IMPORT (leaf_imports.h): no gate-protected
-            // state, never blocks or reschedules: call it without the HLE gate.
-            ++t_leaf_import_calls;
-            if (gatecost::on()) gatecost::note_leaf();
-            action = (*import_handler)(cpu, image_.memory);
-        } else if (copy_free) {
-            // nxmemfree: no list page in either range: bytes + nxgen bump
-            // without the gate; the handler skips on_guest_copy (a no-op here).
-            ++t_mem_ungated_calls;
-            const memfree::SkipTable skip;
-            action = (*import_handler)(cpu, image_.memory);
-        } else {
-            struct Gate {
-                HleGate* gate;
-                explicit Gate(HleGate* g) : gate(g) {
-                    if (gate != nullptr) gate->enter();
-                }
-                ~Gate() {
-                    if (gate != nullptr) gate->leave();
-                }
-            };
-            // nxgate: the GX2 gate kind of this import (cached per slot) for HleGate::enter()
-            gx2gate::t_kind = import_kind;
-            gx2gate::t_pc = cpu.pc;
-            Gate gate{hle_gate_};
-            framecost::census_hit(cpu.lr);
-            action = (*import_handler)(cpu, image_.memory);
-        }
-        if (!cpu.running || action == HleAction::exit) {
-            cpu.running = false;
-            t_lean_import_pending = 1;
-            return false;
-        }
-        if (action == HleAction::reschedule) {
-            sliceprobe::t_end_import = import_pc;
-            t_lean_import_pending = 2;
-            return false;
-        }
-        if (action != HleAction::resume) cpu.pc = cpu.lr;  // nxslice: resume = go on at cpu.pc
-        return true;
+        return lean_import_call_impl(cpu, leaf_imports, mem_ungated, mutex_thin);
     };
     const bool causes = g_exit_causes_on;
     bool after_import = false;
@@ -1600,6 +1631,12 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         if (count >= endpoint || (pc & 3) != 0 || cpu.native_bail) {
             if (causes) ++(count >= endpoint ? g_exit_causes.end_budget : g_exit_causes.end_other);
             return;
+        }
+        // nxa64s1 NWIIU_FN_TIER: a hot function entry runs in the function tier; no progress (its first
+        // block does not fit, a raw CR read, ...) falls through to the block at the same pc.
+        if (fn_tier::g_enabled && fn_tier::try_enter(*this, cpu, endpoint)) {
+            if (t_lean_import_pending != 0 || !cpu.running) return;
+            if (cpu.pc != pc || cpu.instruction_count != count) continue;
         }
         const auto* entry = aligned_native(native_pages_, pc);
         if (!entry) {
@@ -1914,6 +1951,29 @@ ExecutionSlice Executor::run_slice(
                     cpu.pc_history.size();
                 std::fprintf(stderr, "INDIRECT %08X from=%08X\n", cpu.pc,
                              cpu.pc_history[previous]);
+            }
+        }
+        // nxa64s1 NWIIU_FN_TIER: as in lean_dispatch (the loop below may never reach it, e.g. no block here).
+        if (fn_tier::g_enabled && !cpu.native_bail) {
+            const uint32_t pc0 = cpu.pc;
+            const uint64_t count0 = cpu.instruction_count;
+            bool ran = false;
+            try {
+                ran = fn_tier::try_enter(*this, cpu, absolute_instruction_endpoint);
+            } catch (const GuestFault& fault) {
+                return terminal(with_faulting_word(make_guest_fault_stop(fault, cpu)));
+            }
+            if (ran) {
+                if (t_lean_import_pending != 0 || !cpu.running) {
+                    const uint8_t pending = t_lean_import_pending;
+                    t_lean_import_pending = 0;
+                    if (pending == 1 || !cpu.running) {
+                        cpu.running = false;
+                        return terminal(make_stop(StopCategory::guest_exit, "guest requested exit", cpu));
+                    }
+                    return {SliceCategory::reschedule, std::nullopt};
+                }
+                if (cpu.pc != pc0 || cpu.instruction_count != count0) continue;
             }
         }
         RegisteredNative* native = nullptr;

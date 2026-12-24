@@ -59,5 +59,25 @@ struct CPUContext {
     // pinned bodies (NWIIU_PINNED_ENTRY=1, pinned build), else null. Lets a
     // pinned block's indirect exit skip the g_table_pinned test.
     const void* chain_pinned{};
+    // nxa64s1 NWIIU_FN_TIER (runtime/fn_tier.h): state of the direct-A64
+    // function tier while one of its functions runs on this context (CR in
+    // compared form, budget, unwind point). Valid only inside an entry; the
+    // tier converts back into the fields above before anything else reads
+    // them. Offsets are fixed in runtime/fn_tier_layout.h (the emitted
+    // assembly addresses them directly).
+    struct FnTierState {
+        int64_t crv[8]{};      // compared form per CR field
+        uint8_t crso[8]{};     // 0 = XER.SO, 1 = clear, 2 = set, 0x10|nibble = raw
+        int64_t budget{};      // instructions left before the slice end
+        uint8_t* base{};       // guest arena base
+        uintptr_t saved_sp{};  // host sp of the innermost entry bridge
+        uintptr_t stack_limit{};
+        uint32_t raw{};
+        uint32_t reason{};
+        uint64_t endpoint{};   // absolute instruction endpoint of the entry
+        void* executor{};
+        uint32_t pending{};    // import action left for the executor (1 exit, 2 reschedule)
+        uint32_t status{};     // last C call status (diagnostics)
+    } fn;
 };
 }

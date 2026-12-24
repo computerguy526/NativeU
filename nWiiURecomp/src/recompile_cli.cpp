@@ -276,6 +276,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     bool fault_access = false;
     bool leaf_blocks = false;
     bool lean_chain = false;
+    std::string_view fn_entries_path;
     bool so_static = false;
     bool reloc_static = false;
     std::string tar_path;
@@ -345,6 +346,13 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             leaf_blocks = true;
         } else if (arguments[index] == "--lean-chain") {
             lean_chain = true;
+        } else if (arguments[index] == "--fn-entries") {
+            if (++index == arguments.size() || arguments[index].empty() ||
+                !fn_entries_path.empty()) {
+                positional.clear();
+                break;
+            }
+            fn_entries_path = arguments[index];
         } else if (arguments[index] == "--so-static") {
             so_static = true;
         } else if (arguments[index] == "--reloc-static") {
@@ -385,7 +393,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--fn-entries <pcs.txt>] [--so-static] [--reloc-static] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -432,6 +440,15 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         project_options.fault_access = fault_access;
         project_options.leaf_blocks = leaf_blocks;
         project_options.lean_chain = lean_chain;
+        if (!fn_entries_path.empty()) {
+            if (!project_options.chain_blocks)
+                throw std::runtime_error("--fn-entries needs --chain-blocks");
+            const auto entries = read_ordered_addresses(
+                std::filesystem::path(fn_entries_path), "--fn-entries");
+            if (entries.empty())
+                throw std::runtime_error("--fn-entries requires a nonempty PC list");
+            project_options.fn_entries.insert(entries.begin(), entries.end());
+        }
         project_options.so_static = so_static;
         project_options.reloc_static = reloc_static;
         project_options.tar_path = tar_path;
@@ -504,6 +521,9 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.fault_access ? " fault-access=on" : "")
              << (project_options.leaf_blocks ? " leaf-blocks=on" : "")
              << (project_options.lean_chain ? " lean-chain=on" : "")
+             << (project_options.fn_entries.empty()
+                     ? ""
+                     : " fn-entries=" + std::to_string(project_options.fn_entries.size()))
              << (project_options.so_static ? " so-static=on" : "")
              << (project_options.reloc_static ? " reloc-static=on" : "")
              << (project_options.interpreter_only

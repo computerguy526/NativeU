@@ -62,6 +62,7 @@
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -245,6 +246,8 @@ std::string read_file(const std::filesystem::path& path) {
             std::istreambuf_iterator<char>()};
 }
 
+std::set<uint32_t> g_fn_entries;  // nxa64s1 --fn-entries (empty: the fixtures above, byte-identical)
+
 std::string generate_shards(bool chain_blocks, bool batch = false,
                             bool lean = false, bool fast = false) {
     const auto root = std::filesystem::temp_directory_path() /
@@ -265,6 +268,7 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
     options.pinned_args = kPinned && chain_blocks && batch && lean;
     options.lean_chain = kLeanChain && options.pinned_args;
     options.blocks_per_shard = 2;
+    options.fn_entries = g_fn_entries;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
     test::require(summary.shard_count == 5, "five shards");
@@ -354,6 +358,27 @@ std::string edge(uint32_t pc, int n) {
         std::snprintf(text, sizeof text, "%s0x%08X, %d)",
                       kLean ? "chain_ok_lean(cpu, " : "chain_ok(cpu, ", pc, n);
     return text;
+}
+
+// nxa64s1 --fn-entries: a listed block is no chain target (its predecessors end through the executor, where
+// the function tier takes the entry); every other block is generated as before.
+void test_fn_entries() {
+    const std::string off = generate_shards(true, kBatch, kLean, kFast);
+    const std::string target = "recomp_" + [] {
+        char b[16];
+        std::snprintf(b, sizeof b, "%08X(", kText);   // the loop head: B2 chains back to it
+        return std::string(b);
+    }();
+    g_fn_entries = {kText};
+    const std::string on = generate_shards(true, kBatch, kLean, kFast);
+    g_fn_entries.clear();
+    test::require(on != off, "--fn-entries changes the chained output");
+    const std::string tail = "return " + target, tail_pinned = "return " + target.substr(0, target.size() - 1) + "_p(";
+    test::require(count_of(on, tail) + count_of(on, tail_pinned) == 0 &&
+                      count_of(off, tail) + count_of(off, tail_pinned) > 0,
+                  "no chained tail into a function-tier entry");
+    test::require(on.find("extern \"C\" void " + target) != std::string::npos, "the listed block is still generated");
+    test::require(generate_shards(true, kBatch, kLean, kFast) == off, "empty --fn-entries: byte-identical");
 }
 
 void test_generator_output() {
@@ -1240,6 +1265,7 @@ int main() {
     if (kFast) ::setenv("NWIIU_GMEM_FAST", "1", 1);
     ::unsetenv("NWIIU_CHAIN_LEAVES");
     test_generator_output();
+    test_fn_entries();
 #if NWIIU_CHAIN_PINNED
     // NWIIU_CHAIN_LEAVES is refused with --pinned-args (a leaf call would need
     // the pinned values back from the callee).

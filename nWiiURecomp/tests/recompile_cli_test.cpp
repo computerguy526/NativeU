@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--fn-entries <pcs.txt>] [--so-static] [--reloc-static] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -543,6 +543,31 @@ int main() {
             const auto [hn2_code, hn2_out] =
                 run(fixture_profile, {"--chain-blocks", "--hot-tiers"}, temp.path() / "hot-noorder");
             test::require(hn2_code != 0, "--hot-tiers needs --hot-order");
+        }
+        // nxa64s1 --fn-entries: the listed blocks are no chain targets (the function tier takes them through the
+        // executor); reported with the PC count; refused without --chain-blocks or with an empty list.
+        {
+            const auto list = temp.path() / "fn.txt";
+            {
+                std::ofstream out(list);
+                out << "# tier entries\n02000004\n0200000C\n";
+            }
+            const std::string list_argument = list.string();
+            const auto fe = temp.path() / "fn-entries";
+            const auto [fe_code, fe_out] =
+                run(fixture_profile, {"--chain-blocks", "--batch-accounting", "--fn-entries", list_argument}, fe);
+            test::require(fe_code == 0 && fe_out.find(" fn-entries=2") != std::string::npos,
+                          "--fn-entries reported: " + fe_out);
+            test::require(tree_bytes(fe) != tree_bytes(by_flags), "--fn-entries changes the chained shards");
+            const auto [fc_code, fc_out] =
+                run(fixture_profile, {"--fn-entries", list_argument}, temp.path() / "fn-nochain");
+            test::require(fc_code != 0, "--fn-entries without --chain-blocks is refused: " + fc_out);
+            const auto empty = temp.path() / "fn-empty.txt";
+            std::ofstream(empty) << "# none\n";
+            const std::string empty_argument = empty.string();
+            const auto [fz_code, fz_out] = run(fixture_profile, {"--chain-blocks", "--fn-entries", empty_argument},
+                                               temp.path() / "fn-empty");
+            test::require(fz_code != 0, "--fn-entries refuses an empty list: " + fz_out);
         }
 
         // wwhd2 --interpreter-only: reported, no shard emitted, the rest of

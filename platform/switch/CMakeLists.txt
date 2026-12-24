@@ -60,7 +60,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_libs.cpp ${R}/dynamic_rpl.cpp ${R}/cafe_nfp.cpp ${R}/cafe_zlib.cpp ${R}/cafe_misc.cpp
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
-    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/fault_access.cpp ${R}/flightrec.cpp
+    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/fault_access.cpp ${R}/fn_tier.cpp ${R}/flightrec.cpp
     ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
@@ -213,7 +213,9 @@ if(NWIIU_NX_GENERATED)
             # The runtime goes right after the tiers: a recompiled block calls it on every guest access (no
             # arena in an NRO), and from the front of a ~400 MB .text it would be out of CALL26 range at the end
             # (every call through a long-branch stub: A run 1, ~1.7 MB of stubs, slower than the base).
-            "  *libnwiiu_runtime.a:*(.text.unlikely .text.unlikely.* .text.hot .text.hot.* .text .text.*)\n}\n")
+            "  *libnwiiu_runtime.a:*(.text.unlikely .text.unlikely.* .text.hot .text.hot.* .text .text.*)\n"
+            # nxa64s1: the function tier (-DNWIIU_NX_FN_TIER_S) next to the runtime it calls (nufn_*_c)
+            "  KEEP (*(.text.nufn))\n}\n")
         # The hot/cold split moves every partitioned block's cold part (.text.unlikely) and every tier body to the
         # front of a ~400 MB .text, so far more CALL26/JUMP26 branches need long-branch stubs. With the default stub
         # group (~127 MB) GNU ld 2.46 placed some stubs out of reach ("relocation truncated to fit"); 32 MB groups
@@ -226,9 +228,20 @@ if(NWIIU_NX_GENERATED)
     else()
         # nxfault: the exception-entry wrapper right after crt0 (see nx_fault_entry.cpp: no range veneer).
         file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
-            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n}\n")
+            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n  KEEP (*(.text.nufn))\n}\n")
         target_link_options(yoshi_nx PRIVATE
             "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld")
+    endif()
+    # nxa64s1: -DNWIIU_NX_FN_TIER_S=<fn.S> links the direct-A64 function tier (tools/wiiu_a64_emit.py --flavour nx
+    # over the hot list) into yoshi_nx, registered before main (src/nx_fn_tier_image.cpp). Run-time word
+    # NWIIU_FN_TIER=off|hot|verify[:N], default off. The export should be generated with --fn-entries <the list's
+    # PCs> so chained tails into those functions go through the executor, where the tier takes them.
+    set(NWIIU_NX_FN_TIER_S "" CACHE FILEPATH "function-tier assembly (wiiu_a64_emit.py --flavour nx); empty = none")
+    if(NWIIU_NX_FN_TIER_S)
+        enable_language(ASM)
+        target_sources(yoshi_nx PRIVATE ${NWIIU_NX_FN_TIER_S} ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fn_tier_image.cpp)
+        set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_FN_TIER_S})
+        message(STATUS "nxa64s1: function tier from ${NWIIU_NX_FN_TIER_S}")
     endif()
     nwiiu_nx_nro(yoshi_nx_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
     target_include_directories(yoshi_nx_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)

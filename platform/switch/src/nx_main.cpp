@@ -13,6 +13,7 @@
 #include "runtime/latte_shader.h"
 #include "runtime/gmem_census.h"
 #include "runtime/fault_table.h"
+#include "runtime/fn_tier.h"
 #include "runtime/machine.h"
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
@@ -991,6 +992,9 @@ void run_title(void*) {
                             (unsigned long long)fs.sites, (unsigned long long)fs.hits, (unsigned long long)fs.misses,
                             (unsigned long long)fs.slow_reads, (unsigned long long)fs.slow_writes,
                             (unsigned long long)fs.touched);
+                }
+                if (runtime::fn_tier::g_enabled) {   // nxa64s1: function tier (NWIIU_FN_TIER), guest-thread counters
+                    if (const std::string fl = runtime::fn_tier::beat_line(); !fl.empty()) nx::log("nxa64s1: %s", fl.c_str());
                 }
                 {   // nxaudio: host AX mix-path time on the guest thread since the last beat (runtime/audio_cost.h)
                     static runtime::audiocost::Totals last_cost{};

@@ -99,6 +99,10 @@ struct ProjectOptions {
     // --leaf-blocks / --lean-chain (nxleafblk): native_generator.h. Off = unchanged.
     bool leaf_blocks{false};
     bool lean_chain{false};
+    // nxa64s1 --fn-entries <pcs.txt>: entries of the direct-A64 function tier
+    // (NWIIU_FN_TIER). Their blocks are never chain targets, so every entry
+    // goes through the executor, which can hand it to the tier. Empty = off.
+    std::set<uint32_t> fn_entries;
     // --so-static / --reloc-static (nxleafblk, fablefn rev 2): native_generator.h. Off = unchanged.
     bool so_static{false};
     bool reloc_static{false};

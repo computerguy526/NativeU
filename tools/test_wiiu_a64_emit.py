@@ -157,7 +157,7 @@ class ZooEmitTest(unittest.TestCase):
             self.assertLessEqual(int(m.group(1)), 252)
         nat = sum(sum(em.native_units.values()) for em in ems)
         units = sum(sum(em.units.values()) for em in ems)
-        self.assertGreater(nat / units, 0.9)
+        self.assertGreater(nat / units, 0.85)   # ~3 % of the zoo are reserved encodings (helper: interpreter refuses)
 
     def test_allocation_prefers_callee_saved_for_nonvolatile(self):
         rng = random.Random(9)
@@ -210,6 +210,58 @@ class HarnessTest(unittest.TestCase):
             for w in H.zoo_function(rng, n=8, kind=kind)[:-1]:
                 i = E.decode(0x02000100, w)
                 self.assertNotEqual(i.op[:2], "op", "kind %d word %08x" % (kind, w))
+
+
+class NxFlavourTest(unittest.TestCase):
+    """nxa64s1: the NX tier flavour (real CPUContext layout, exits through nufn_exit, guest accesses in the fault
+    table). The differential is fn_tier_test (C++); these are text-level checks."""
+
+    LAYOUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "nWiiURuntime", "include", "runtime",
+                          "fn_tier_layout.h")
+
+    def build_nx(self, macho):
+        rng = random.Random(21)
+        words, entries, pc = [], [], BASE
+        for k in range(30):
+            fn = H.zoo_function(rng, kind=k % 38)
+            entries.append(pc)
+            words += fn + [0] * 4
+            pc += 4 * (len(fn) + 4)
+        path = funcs_file(entries, pc)
+        E.set_flavour("nx", macho=macho, layout_path=self.LAYOUT)
+        try:
+            return entries, E.build(image(words), path, entries, {}, {}, harness=False)
+        finally:
+            E.set_flavour("harness")
+            os.unlink(path)
+
+    def test_layout_matches_header(self):
+        lay = E.read_layout(self.LAYOUT)
+        self.assertEqual(lay["gpr"], 0)
+        self.assertEqual(lay["fpr"], 128)
+        self.assertEqual(lay["pc"], 660)
+        self.assertIn("crv", lay)
+        self.assertIn("stack_limit", lay)
+
+    def test_every_access_in_fault_table(self):
+        for macho in (False, True):
+            entries, (fns, ems, gmap, fmap, src) = self.build_nx(macho)
+            labels = re.findall(r"^(L?\.?LM[0-9A-F]{8}_\d+):", src, re.M)
+            rows = re.findall(r"^\s*\.(?:long|quad)\s+(L?\.?LM[0-9A-F]{8}_\d+)", src, re.M)
+            self.assertGreater(len(labels), 50)
+            self.assertEqual(sorted(labels), sorted(rows))
+            self.assertNotRegex(src, r"\bx18\b|\bw18\b")
+            self.assertNotIn("nxa_helper", src)   # the harness thunks are not linked into the NX tier
+            for e in entries:
+                self.assertIn("nufn_%08X:" % e, src)   # local to the tier object: no Mach-O underscore
+
+    def test_exit_stubs_refund_budget(self):
+        entries, (fns, ems, gmap, fmap, src) = self.build_nx(False)
+        # every exit stub tail: w0 = pc, w1 = reason, then the shared exit; a budget check is followed by b.mi
+        stubs = re.findall(r"movz w1, #(\d+)\n    b nufn_exit\n", src)
+        self.assertTrue(stubs)
+        self.assertTrue(all(int(r) < 16 for r in stubs))
+        self.assertRegex(src, r"subs x27, x27, #\d+\n    b\.mi ")
 
 
 if __name__ == "__main__":
