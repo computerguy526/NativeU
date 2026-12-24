@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--direct-imports] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -374,6 +374,21 @@ int main() {
         test::require(ss_code == 0 && ss_out.find("pinned-args=on so-static=on reloc-static=on\n") != std::string::npos &&
                           lb_out.find("so-static") == std::string::npos,
                       "--so-static / --reloc-static reported: " + ss_out);
+        // nximport --direct-imports (needs --pinned-args): reported with the site count; off = same bytes.
+        const auto [di_code, di_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--pinned-args", "--direct-imports"},
+            temp.path() / "dimport");
+        test::require(di_code == 0 && di_out.find("pinned-args=on direct-imports=") != std::string::npos &&
+                          di_out.find(" sites\n") != std::string::npos &&
+                          ss_out.find("direct-imports") == std::string::npos,
+                      "--direct-imports reported: " + di_out);
+        const auto [di_bad_code, di_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--direct-imports"},
+            temp.path() / "dimport-bad");
+        test::require(di_bad_code != 0,
+                      "--direct-imports without --pinned-args is refused: " + di_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =

@@ -278,6 +278,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     bool lean_chain = false;
     bool so_static = false;
     bool reloc_static = false;
+    bool direct_imports = false;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -349,6 +350,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             so_static = true;
         } else if (arguments[index] == "--reloc-static") {
             reloc_static = true;
+        } else if (arguments[index] == "--direct-imports") {
+            direct_imports = true;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -385,7 +388,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--direct-imports] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -434,6 +437,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         project_options.lean_chain = lean_chain;
         project_options.so_static = so_static;
         project_options.reloc_static = reloc_static;
+        project_options.direct_imports = direct_imports;
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -506,6 +510,9 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.lean_chain ? " lean-chain=on" : "")
              << (project_options.so_static ? " so-static=on" : "")
              << (project_options.reloc_static ? " reloc-static=on" : "")
+             << (project_options.direct_imports
+                     ? " direct-imports=" + std::to_string(summary.direct_import_sites) + " sites"
+                     : std::string{})
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");

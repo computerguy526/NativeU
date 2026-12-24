@@ -912,7 +912,8 @@ void run_title(void*) {
                             const auto c = runtime::Executor::exit_causes();
                             nx::log("nxguest: %s swap=%llu ret_f=%.0f ctr_f=%.0f after_import_f=%.0f other_f=%.0f "
                                     "imports_f=%.0f end_budget_f=%.0f end_other_f=%.0f bails_f=%.0f "
-                                    "bail_ok_f=%.0f bail_untouched_f=%.0f bail_nofast_f=%.0f bail_nospan_f=%.0f bail_cross_f=%.0f bail_page=%05X",
+                                    "bail_ok_f=%.0f bail_untouched_f=%.0f bail_nofast_f=%.0f bail_nospan_f=%.0f bail_cross_f=%.0f bail_page=%05X "
+                                    "dimport_f=%.0f dimport_miss_f=%.0f",
                                     bench_tag, static_cast<unsigned long long>(sw),
                                     double(c.ret - last_c.ret) / fr, double(c.ctr - last_c.ctr) / fr,
                                     double(c.after_import - last_c.after_import) / fr, double(c.other - last_c.other) / fr,
@@ -923,7 +924,9 @@ void run_title(void*) {
                                     double(c.bail_class[1] - last_c.bail_class[1]) / fr,
                                     double(c.bail_class[2] - last_c.bail_class[2]) / fr,
                                     double(c.bail_class[3] - last_c.bail_class[3]) / fr,
-                                    double(c.bail_class[4] - last_c.bail_class[4]) / fr, c.bail_page);
+                                    double(c.bail_class[4] - last_c.bail_class[4]) / fr, c.bail_page,
+                                    double(c.direct_imports - last_c.direct_imports) / fr,
+                                    double(c.direct_misses - last_c.direct_misses) / fr);
                             last_c = c;
                         }
                         // nxover: guest accesses on the paged store's slow path per frame (NWIIU_GMEM_SLOW_CENSUS=1)

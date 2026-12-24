@@ -198,6 +198,28 @@ target_compile_definitions(chain_fast_pinned_pc2_lean_test PRIVATE
 target_compile_options(chain_fast_pinned_pc2_lean_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME chain_fast_pinned_pc2_lean_test COMMAND chain_fast_pinned_pc2_lean_test)
+# nximport --direct-imports: the lean-chain suite with the import edges tail-calling pin::import_entry, plus
+# modes with the lean import path, direct imports and the TLS cache, import scenarios (reschedule, throw,
+# running cleared, missing handler) with save-state bytes at every boundary, and a save state at the import.
+add_executable(chain_fast_pinned_pc2_lean_dimport_test tests/chain_test.cpp
+    tests/generated/chain_fast_pinned_pc2_lean_dimport_fixture.cpp
+    tests/generated/pinned_fast_pc2_lean_dimport_fault_fixture.cpp)
+target_link_libraries(chain_fast_pinned_pc2_lean_dimport_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_fast_pinned_pc2_lean_dimport_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_fast_pinned_pc2_lean_dimport_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_FAST=1
+    NWIIU_CHAIN_PINNED=1
+    NWIIU_CHAIN_PC2=1
+    NWIIU_CHAIN_LEANCHAIN=1
+    NWIIU_CHAIN_DIMPORT=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_fast_pinned_pc2_lean_dimport_fixture.cpp"
+    NWIIU_CHAIN_BASE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_fast_pinned_pc2_lean_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/pinned_fast_pc2_lean_dimport_fault_fixture.cpp")
+target_compile_options(chain_fast_pinned_pc2_lean_dimport_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_fast_pinned_pc2_lean_dimport_test COMMAND chain_fast_pinned_pc2_lean_dimport_test)
 # nxpc2: every converted helper form, plain batched vs --lean-pc2 vs the
 # interpreter (no fault, fault at the form, fault after it), plain and pinned.
 add_executable(lean_pc2_test tests/lean_pc2_test.cpp tests/generated/lean_pc2_fixture.cpp)
