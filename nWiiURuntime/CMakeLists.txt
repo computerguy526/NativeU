@@ -1524,3 +1524,10 @@ set_tests_properties(mutex_thin_diff_test mutex_thin_stress_2_test mutex_thin_st
 if(NWIIU_TSAN)
     set_tests_properties(mutex_thin_stress_3_test mutex_thin_park_3_test PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
+# nxdrawpkt2: WiiURenderer on a fake SDL_GPU device (tests/fake_sdl_gpu.h), DRAW_PACKET off / 1 / verify
+if(TARGET SDL3::SDL3)
+    add_executable(renderer_fake_gpu_test tests/renderer_fake_gpu_test.cpp)
+    target_link_libraries(renderer_fake_gpu_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(renderer_fake_gpu_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME renderer_fake_gpu_test COMMAND renderer_fake_gpu_test)
+endif()
