@@ -13,6 +13,7 @@
 #include "runtime/hle_time_profile.h"
 #include "runtime/lean_import.h"
 #include "runtime/leaf_imports.h"
+#include "runtime/slice_probe.h"
 #include "runtime/gate_cost.h"
 #include "runtime/startup_trace.h"
 #include "runtime/patch_bypass.h"
@@ -1478,6 +1479,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         }
         cpu.current_instruction.reset();
         ++t_lean_import_calls;
+        const uint32_t import_pc = cpu.pc;  // nxprobes: handlers may move cpu.pc
         HleAction action;
         if (gate_free) {
             // nximport NWIIU_LEAF_IMPORT (leaf_imports.h): no gate-protected
@@ -1508,6 +1510,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
             return false;
         }
         if (action == HleAction::reschedule) {
+            sliceprobe::t_end_import = import_pc;
             t_lean_import_pending = 2;
             return false;
         }
@@ -2071,6 +2074,7 @@ ExecutionSlice Executor::run_slice(
             const size_t trace_slot =
                 trace_enter(cpu.pc, active_thread, (*import_target));
             HleAction action;
+            const uint32_t import_pc = cpu.pc;  // nxprobes: handlers may move cpu.pc
             // cshotspot NWIIU_GUEST_CENSUS: wall time inside the handler
             struct HleTime {
                 uint64_t* total;
@@ -2116,6 +2120,7 @@ ExecutionSlice Executor::run_slice(
                                           "guest requested exit", cpu));
             }
             if (action == HleAction::reschedule) {
+                sliceprobe::t_end_import = import_pc;
                 return {SliceCategory::reschedule, std::nullopt};
             }
             if (trace_slot < kHleTraceCapacity) {

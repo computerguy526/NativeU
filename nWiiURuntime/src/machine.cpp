@@ -1,6 +1,7 @@
 #include "runtime/savestate.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/slice_probe.h"
 #include "runtime/guest_cores_policy.h"
 #include "runtime/host_notify.h"
 #include "runtime/guest_cores.h"
@@ -242,6 +243,7 @@ void Machine::add_suspended_thread(uint32_t address, CPUContext context,
     if (affinity == 0 || (affinity & ~uint8_t{7}) != 0) {
         throw std::invalid_argument("thread affinity must select a Cafe core");
     }
+    sliceprobe::note_thread_created(address, context.pc);  // nxprobes (before `context` is moved)
     if (has_thread(address)) {
         throw std::invalid_argument("duplicate Cafe thread");
     }
@@ -1080,6 +1082,8 @@ bool Machine::return_from_callback() {
     if (synchronous != synchronous_callbacks_.end() && !synchronous->second.empty() &&
         (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
         auto& batch = synchronous->second.back();
+        if (sliceprobe::on() && !batch.calls.empty())
+            sliceprobe::note_exit_callback(sliceprobe::Cause::sync, batch.calls.front().first);
         batch.calls.pop_front();
         if (!batch.calls.empty()) {
             begin_synchronous_callback(current_->cpu, batch);
@@ -1104,6 +1108,15 @@ bool Machine::return_from_callback() {
     if (current_ == nullptr || !callback_saved_context_ ||
         current_->address != callback_thread_address_) {
         return false;
+    }
+    if (sliceprobe::on()) {
+        using Stage = CafeRuntime::AudioCallbackStage;
+        const Stage stage = active_callback_->audio_stage;
+        sliceprobe::note_exit_callback(stage == Stage::begin   ? sliceprobe::Cause::cb_begin
+                                       : stage == Stage::aux   ? sliceprobe::Cause::cb_aux
+                                       : stage == Stage::final ? sliceprobe::Cause::cb_final
+                                                               : sliceprobe::Cause::cb_other,
+                                       active_callback_->function);
     }
     if (callback_trace_enabled(active_callback_->function)) {
         std::fprintf(stderr,
@@ -1784,6 +1797,7 @@ void Machine::exit_current(int32_t value) {
     if (current_ == nullptr) {
         throw std::logic_error("no current Cafe thread");
     }
+    sliceprobe::note_thread_exit(current_->address);
     image_.memory.write32(
         current_->address + abi::kOsThreadExitValueOffset,
         static_cast<uint32_t>(value), current_->cpu.pc);

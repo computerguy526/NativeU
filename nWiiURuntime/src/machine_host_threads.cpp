@@ -45,6 +45,7 @@
 #include "runtime/host_notify.h"
 #include "runtime/sched_phase.h"
 #include "runtime/cb_ungated.h"
+#include "runtime/slice_probe.h"
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -1246,6 +1247,8 @@ void Machine::host_worker(uint32_t worker) {
         gatecost::t_thread = selected->address;
         schedphase::mark(schedphase::kDispatch);
         schedphase::count(schedphase::kEndSlice);
+        sliceprobe::t_exit_noted = false;
+        sliceprobe::t_end_import = 0;
         lock.unlock();
         if (cbungated::t_job.kind != 0) {
             // nxcbgate NWIIU_CB_UNGATED: the AX stage work begin_callback left, without the gate (AX lock only),
@@ -1280,6 +1283,13 @@ void Machine::host_worker(uint32_t worker) {
         const uint64_t cost_ns = cost_t0 != 0 ? framecost::now_ns() - cost_t0 : 0;
         lock.lock();
         schedphase::begin();
+        if (sliceprobe::on()) {
+            using sliceprobe::Cause;
+            sliceprobe::note_slice_end(slice.category == SliceCategory::terminal     ? Cause::terminal
+                                       : slice.category == SliceCategory::reschedule ? Cause::import
+                                                                                     : Cause::budget,
+                                       slice.category == SliceCategory::reschedule ? sliceprobe::t_end_import : 0);
+        }
         // multicore: per-Cafe-core / per-thread slice time (FRAME-COST c0..c2, thr=) as in the cooperative loop;
         // under the gate because the per-thread table is not atomic. With parallel cores c0+c1+c2 may exceed
         // the frame's wall time.
@@ -1388,6 +1398,14 @@ void Machine::host_worker(uint32_t worker) {
                     if (auto hook = gatecost::extra_hook()) line += hook(frames);
                     line += schedphase::take_line(frames, sched_ns);
                     line += cbungated::take_line(frames, schedphase::enabled());  // nxcbgate
+                    line += sliceprobe::take_line(
+                        frames,
+                        [](void* ctx, uint32_t pc) -> const char* {
+                            const auto& imports = static_cast<Machine*>(ctx)->image_.imports;
+                            const auto it = imports.find(pc);
+                            return it == imports.end() ? nullptr : it->second.symbol.c_str();
+                        },
+                        this);
                     std::fprintf(stderr, "nxgate: swap=%llu frames=%llu%s\n", static_cast<unsigned long long>(swap),
                                  static_cast<unsigned long long>(frames), line.c_str());
                 }

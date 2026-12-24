@@ -1,3 +1,5 @@
+#include "runtime/gate_cost.h"
+#include "runtime/slice_probe.h"
 #include "runtime/memory_watch.h"
 #include "runtime/cafe_capture_policy.h"
 #include "runtime/yield_park.h"
@@ -4123,8 +4125,10 @@ runtime.register_handler(
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
+            sliceprobe::CopyScope probe(sliceprobe::kBlockMove, count, gatecost::t_import_pc != 0);
             if (memcpy_fast_on() &&
                 memory.move_bytes(destination, source, count, cpu.pc)) {
+                probe.before_guest_copy();
                 runtime.gx2().on_guest_copy(destination, source, count);
                 cpu.gpr[3] = destination;
                 return HleAction::return_to_lr;
@@ -4147,6 +4151,7 @@ runtime.register_handler(
                 }
             }
             wgen::note_write(destination, count, wgen::kSrcMemWrite);  // nxgen: byte-loop paths
+            probe.before_guest_copy();
             runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
@@ -5873,8 +5878,10 @@ runtime.register_handler(
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
+            sliceprobe::CopyScope probe(sliceprobe::kMemmove, count, gatecost::t_import_pc != 0);
             if (memcpy_fast_on() &&
                 memory.move_bytes(destination, source, count, cpu.pc)) {
+                probe.before_guest_copy();
                 runtime.gx2().on_guest_copy(destination, source, count);
                 cpu.gpr[3] = destination;
                 return HleAction::return_to_lr;
@@ -5903,6 +5910,7 @@ runtime.register_handler(
                     copied += amount;
                 }
             }
+            probe.before_guest_copy();
             runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
@@ -5913,8 +5921,10 @@ runtime.register_handler(
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
+            sliceprobe::CopyScope probe(sliceprobe::kMemcpy, count, gatecost::t_import_pc != 0);
             if (memcpy_fast_on() &&
                 memory.move_bytes(destination, source, count, cpu.pc)) {
+                probe.before_guest_copy();
                 runtime.gx2().on_guest_copy(destination, source, count);
                 cpu.gpr[3] = destination;
                 return HleAction::return_to_lr;
@@ -5931,6 +5941,7 @@ runtime.register_handler(
                 memory.write_bytes(destination + copied, chunk, cpu.pc);
                 copied += amount;
             }
+            probe.before_guest_copy();
             runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
