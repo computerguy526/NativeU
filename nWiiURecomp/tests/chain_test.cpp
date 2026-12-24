@@ -118,6 +118,11 @@ constexpr bool kPc2 = true;  // nxpc2 --lean-pc2 (on the fast flavour)
 #else
 constexpr bool kPc2 = false;
 #endif
+#if NWIIU_CHAIN_LEANCHAIN
+constexpr bool kLeanChain = true;  // nxleafblk --lean-chain (on the pinned pc2 flavour)
+#else
+constexpr bool kLeanChain = false;
+#endif
 #if NWIIU_CHAIN_BATCH
 constexpr bool kBatch = true;
 #else
@@ -258,6 +263,7 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
     options.lean_pc2 = fast && kPc2;
     options.bail_miss = fast && !kPinned;  // and --bail-miss (fault scenario: interpreter takes the access)
     options.pinned_args = kPinned && chain_blocks && batch && lean;
+    options.lean_chain = kLeanChain && options.pinned_args;
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -324,6 +330,7 @@ std::string generate_fault_fixture() {
         pinned.fast_guard = kFast;  // nxcode: the NX flavour under the pinned one
         pinned.lean_pc = kFast;
         pinned.lean_pc2 = kPc2;
+        pinned.lean_chain = kLeanChain;
         text += "\n" + nwiiu::recomp::generate_native_block(
                            "batch_fault_pinned", kFaultText, words, {}, pinned);
         // stmw / lmw are written out per register in pinned form.
@@ -1072,6 +1079,65 @@ void test_indirect_target_unit() {
 }
 #endif
 
+#if NWIIU_CHAIN_LEANCHAIN
+}  // namespace
+#include "runtime/pinned_args.h"
+namespace {
+// nxleafblk --lean-chain: pin::indirect_lean / chain_lean against pin::indirect_target / chain_ok on a hand-built
+// table, every budget around the fit, with and without the patch bracket, inside and outside it.
+NWII_PIN_CC void lean_unit_block(NWII_PIN_TYPES) {}
+void test_lean_chain_unit() {
+    using nwii::runtime::ChainSlot;
+    namespace pin = nwii::runtime::pin;
+    std::vector<ChainSlot> page(0x4000), empty(0x4000);
+    page[0x10 >> 2] = {4, &indirect_unit_thunk, reinterpret_cast<nwii::runtime::ChainThunk>(&lean_unit_block)};
+    page[0x20 >> 2] = {1, &indirect_unit_thunk, nullptr};  // hook patch
+    std::vector<const ChainSlot*> directory(0x10000, empty.data());
+    directory[0x0200] = page.data();
+    CPUContext cpu;
+    const auto saved_gate = nwii::runtime::g_chain_gate;
+    const bool saved_pinned = pin::g_table_pinned;
+    pin::g_table_pinned = true;
+    size_t checks = 0;
+    for (const uint32_t pc : {0x02000010u, 0x02000014u, 0x02000020u, 0x02000012u, 0x03000010u}) {
+        for (int bracket = 0; bracket < 3; ++bracket) {
+            // 0: no patches; 1: bracket elsewhere; 2: bracket over the block at 0x02000010
+            nwii::runtime::g_chain_gate.lo = bracket == 0 ? 0xFFFFFFFFu : bracket == 1 ? 0x02800000u : 0x02000018u;
+            nwii::runtime::g_chain_gate.hi = bracket == 0 ? 0u : bracket == 1 ? 0x02800010u : 0x0200001Cu;
+            for (int64_t left = 0; left < 12; ++left) {
+                const int64_t budget = left * 2 | (bracket != 0 ? 1 : 0);
+                cpu.pc = pc;
+                cpu.chain_pages = directory.data();
+                cpu.chain_pinned = nullptr;
+                test::require(pin::indirect_lean(cpu, budget) == nullptr, "lean: no pinned table, no tail");
+                cpu.chain_pinned = directory.data();
+                const auto lean = pin::indirect_lean(cpu, budget);
+                const auto old = pin::indirect_target(cpu, budget & ~int64_t{1});
+                // Outside the bracket (or none) the lean exit takes exactly the tails the old one took without
+                // the patch bit; inside it, none.
+                const bool inside = bracket == 2 && pc == 0x02000010u;
+                test::require(lean == (inside ? nullptr : old), "lean indirect == indirect_target outside the bracket");
+                if (pc == 0x02000010u && !inside && left >= 4)
+                    test::require(lean == &lean_unit_block, "lean indirect: the fitting block");
+                for (const uint32_t n : {1u, 4u, 6u}) {
+                    const bool chain_old = pin::chain_ok(budget, pc, n);
+                    const bool chain_new = pin::chain_lean(budget, pc, n);
+                    const bool overlaps = bracket != 0 &&
+                                          !(uint64_t{pc} + uint64_t{n} * 4 <= nwii::runtime::g_chain_gate.lo ||
+                                            pc > nwii::runtime::g_chain_gate.hi);
+                    // chain_lean refuses only where the old edge would have searched the patch list.
+                    test::require(chain_new == (overlaps ? false : chain_old), "chain_lean == chain_ok outside the bracket");
+                    ++checks;
+                }
+            }
+        }
+    }
+    nwii::runtime::g_chain_gate = saved_gate;
+    pin::g_table_pinned = saved_pinned;
+    std::printf("lean chain unit: %zu edge checks\n", checks);
+}
+#endif
+
 void test_counted_copy_generation() {
     const std::array<uint32_t, 3> words{0x8d5e0001, 0x9d430001, 0x4200fff8};
     nwiiu::recomp::NativeBlockOptions opt;
@@ -1182,6 +1248,9 @@ int main() {
     test_multiword();
     test_dispatch_accounting();
     test_tail_needs_executor_and_flag();
+#if NWIIU_CHAIN_LEANCHAIN
+    test_lean_chain_unit();
+#endif
     std::puts("chain_pinned_test ok");
     return 0;
 #endif

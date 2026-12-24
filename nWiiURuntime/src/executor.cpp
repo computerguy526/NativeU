@@ -171,6 +171,13 @@ void set_lean_import_override(int mode) {
 }
 
 namespace {
+// nxleafblk --lean-chain: absent pages of chain_directory_ point here (all slots empty: block null), so the lean
+// indirect exit (pin::indirect_lean) needs no null-page test. The other readers test slot.block either way.
+const ChainSlot* empty_chain_page() {
+    static const std::array<ChainSlot, 0x4000> page{};
+    return page.data();
+}
+
 // pinregs NWIIU_PINNED_ENTRY: pin::enter inlined into the dispatch loops. The
 // loop function saves the host registers once; a dispatch is then the argument
 // loads and an indirect call.
@@ -179,6 +186,10 @@ inline void call_pinned(NativeThunk block, CPUContext& cpu,
     ::nwii::runtime::fault::ensure(memory);  // nxfault (fault_table.h)
     pin::g_memory.store(&memory, std::memory_order_relaxed);
     uint8_t* const attr = memory.pinned_attr();
+    if (pin::g_leaf_entry) {  // nxleafblk: armed entry (pinned_args.h leaf_call)
+        pin::leaf_call(reinterpret_cast<pin::BlockPointer>(block), cpu, attr);
+        return;
+    }
     reinterpret_cast<pin::BlockPointer>(block)(
         cpu, attr, attr + GuestMemory::kPinnedAttrBytes,
         pin::entry_budget(cpu), pin::load_gpr(cpu, 0), pin::load_gpr(cpu, 1),
@@ -187,7 +198,7 @@ inline void call_pinned(NativeThunk block, CPUContext& cpu,
 } // namespace
 
 Executor::Executor(ExecutionImage& image)
-    : image_(image), native_pages_(0x10000), chain_directory_(0x10000, nullptr) {
+    : image_(image), native_pages_(0x10000), chain_directory_(0x10000, empty_chain_page()) {
     if (const char* indirect = std::getenv("NWIIU_INDIRECT_CHAIN");
         indirect != nullptr && indirect[0] == '1' && !dispatch_diagnostics_enabled()) {
         indirect_chain_ = true;
@@ -1898,6 +1909,7 @@ ExecutionSlice Executor::run_slice(
             // nxcode: the directory holds pinned bodies exactly when this
             // executor registered them (NWIIU_PINNED_ENTRY=1, pinned build).
             pin::g_table_pinned = pinned_blocks_;
+            cpu.chain_pinned = pinned_blocks_ ? cpu.chain_pages : nullptr;  // nxleafblk --lean-chain
             try {
                 // Apply the same guard at slice entry as at every successor.
                 const auto target = select_native_entry(

@@ -51,5 +51,13 @@ struct CPUContext {
     uint8_t native_bail{};
     uint8_t bail_access{};  // bytes | 0x80 for a store (diagnostics)
     uint32_t bail_address{};
+    // nxleafblk --leaf-blocks: the jump buffer of the armed pinned entry
+    // (pin::leaf_call) while a chain runs, else null. nwii_leaf_bail longjmps
+    // to it; nothing else reads it.
+    void* leaf_jmp{};
+    // nxleafblk --lean-chain: chain_pages when the executor's table holds
+    // pinned bodies (NWIIU_PINNED_ENTRY=1, pinned build), else null. Lets a
+    // pinned block's indirect exit skip the g_table_pinned test.
+    const void* chain_pinned{};
 };
 }
