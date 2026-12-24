@@ -84,6 +84,14 @@ struct NativeBlockOptions {
     // exit and bail), so single-precision chains stay in host registers and
     // the exact conversions fold away. Needs leaf_blocks. Off = unchanged.
     bool fpr_local{false};
+    // --direct-imports (nximport, fablemain lever 5): a pinned block whose
+    // last instruction branches (b / bl / bc, relocated or not) to an address
+    // in direct_import_targets tail-calls pin::import_entry when it leaves
+    // through that edge with budget left, instead of returning to the
+    // executor; the runtime runs the import in place and goes on at lr
+    // (runtime/direct_import.h). Needs pinned_args. Off = unchanged output.
+    bool direct_imports{false};
+    std::set<uint32_t> direct_import_targets;
     // --hot-tiers (nxcode): block start -> profile tier (0 or 1). The body is
     // emitted as nwii_t<tier>_<symbol> and <symbol> becomes an alias of it
     // (hot_layout.h NWII_TIER_ALIAS), so GCC names its hot part

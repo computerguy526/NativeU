@@ -826,6 +826,12 @@ ProjectSummary generate_native_project(
     block_options.fpr_local = options.fpr_local;
     if (options.fpr_local && !options.leaf_blocks)
         throw std::invalid_argument("--fpr-local needs --leaf-blocks");
+    block_options.direct_imports = options.direct_imports;
+    if (options.direct_imports && !options.pinned_args)
+        throw std::invalid_argument("--direct-imports needs --pinned-args");
+    if (options.direct_imports)
+        for (const auto& entry : execution_image.imports)
+            block_options.direct_import_targets.insert(entry.first);
     if (options.fault_access && !options.pinned_args)
         throw std::invalid_argument("--fault-access needs --pinned-args");
     if (options.leaf_blocks && !options.fault_access)
@@ -1108,6 +1114,7 @@ ProjectSummary generate_native_project(
         if (options.so_static) words += " so_static";
         if (options.reloc_static) words += " reloc_static";
         if (options.fpr_local) words += " fpr_local";
+        if (options.direct_imports) words += " direct_imports";
         // nxleafblk --reloc-static: the relocated branch sites, checked once at registration.
         if (options.reloc_static) {
             std::string table = "namespace {\nconstexpr nwii::runtime::RelocSite kRelocSites[] = {\n";
@@ -1128,6 +1135,11 @@ ProjectSummary generate_native_project(
             registry += "\nnamespace nwii::runtime { extern bool g_so_static; }\n"
                         "namespace { [[maybe_unused]] const bool nwii_so_static_armed = "
                         "(nwii::runtime::g_so_static = true); }\n";
+        // nximport --direct-imports: the runtime arms the direct path only with such a module linked.
+        if (options.direct_imports)
+            registry += "\nnamespace nwii::runtime { extern bool g_direct_imports; }\n"
+                        "namespace { [[maybe_unused]] const bool nwii_direct_imports_armed = "
+                        "(nwii::runtime::g_direct_imports = true); }\n";
         if (!words.empty())
             registry += "\nextern \"C\" const char nwiiu_codegen_words[] = \"" +
                         words.substr(1) + "\";\n";
@@ -1207,6 +1219,10 @@ ProjectSummary generate_native_project(
     summary.block_count = translated.size();
     summary.instrumented_entries = instrumented;
     summary.fused_entries = fused;
+    if (options.direct_imports)
+        for (const auto& block : translated)
+            summary.direct_import_sites +=
+                block.source.find("nwii::runtime::pin::import_entry(") != std::string::npos;
     summary.hot_blocks = hot_blocks;
     summary.instruction_count = instruction_count;
     summary.shard_count = shard_count;

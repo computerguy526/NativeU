@@ -1,6 +1,7 @@
 // pinregs (2026-12-22): out-of-line half of runtime/pinned_args.h.
 #include "runtime/pinned_args.h"
 #include "runtime/fault_table.h"
+#include "runtime/executor.h"
 
 #if defined(__clang__) || !defined(__GNUC__)
 #include <setjmp.h>
@@ -75,5 +76,28 @@ void enter(BlockPointer block, runtime::CPUContext& cpu, GuestMemory& memory) {
     block(cpu, attr, attr + GuestMemory::kPinnedAttrBytes, entry_budget(cpu),
           load_gpr(cpu, 0), load_gpr(cpu, 1), load_gpr(cpu, 2),
           load_gpr(cpu, 3), load_gpr(cpu, 4));
+}
+// nximport --direct-imports. The pinned arguments go back into the context
+// first (spill = flush_exit for a chainable budget, the only kind the
+// generated tail passes), so the import, a slice end, a fault report or a
+// save state all see the state the lean loop has at this import.
+NWII_PIN_CC void import_entry(NWII_PIN_PARAMS) {
+    runtime::CPUContext& cpu = nwii_pin_cpu;
+    spill(cpu, nwii_pin_budget, nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4);
+    runtime::Executor* const executor = cpu.import_direct;
+    if (executor == nullptr || nwii_pin_budget < 2) {
+        if (executor != nullptr && runtime::Executor::exit_causes_on()) runtime::Executor::note_direct_miss();
+        return;  // not armed, or the slice ends before the import: the executor decides
+    }
+    if (!executor->direct_import(cpu)) return;
+#if NWII_CAN_CHAIN
+    // The lean loop's next iteration: the block at lr, if it fits the slice
+    // (entry_budget: kNoChain once the count reached the end) and no patch
+    // bracket covers it; else back to the executor, which decides exactly.
+    const int64_t budget = entry_budget(cpu);
+    if (const auto next = indirect_lean(cpu, budget))
+        NWII_MUSTTAIL return next(cpu, nwii_pin_attr, nwii_pin_base, budget, load_gpr(cpu, 0), load_gpr(cpu, 1),
+                                  load_gpr(cpu, 2), load_gpr(cpu, 3), load_gpr(cpu, 4));
+#endif
 }
 } // namespace nwii::runtime::pin

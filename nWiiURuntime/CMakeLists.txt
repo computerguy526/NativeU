@@ -319,6 +319,11 @@ add_executable(leaf_import_test tests/leaf_import_test.cpp)
 target_link_libraries(leaf_import_test PRIVATE nwiiu_runtime)
 target_include_directories(leaf_import_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME leaf_import_test COMMAND leaf_import_test)
+# nximport --direct-imports / NWIIU_NX_TLS_CACHE: direct import calls from pinned blocks vs today's dispatch.
+add_executable(direct_import_test tests/direct_import_test.cpp)
+target_link_libraries(direct_import_test PRIVATE nwiiu_runtime)
+target_include_directories(direct_import_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME direct_import_test COMMAND direct_import_test)
 set_tests_properties(lean_import_census_test PROPERTIES
     ENVIRONMENT "NWIIU_HLE_CENSUS=1")
 add_test(NAME chain_gate_env_chain_test COMMAND chain_gate_test env_chain)

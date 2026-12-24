@@ -85,6 +85,7 @@ public:
     virtual void leave() = 0;
 };
 using HleHandler = std::function<HleAction(CPUContext&, GuestMemory&)>;
+struct ImportTls;  // nximport: executor.cpp, the per-host-thread import state
 
 class Executor {
 public:
@@ -169,9 +170,13 @@ public:
         uint64_t bails{};      // nxguest --bail-miss: instructions handed to the interpreter
         uint64_t bail_class[5]{};  // GuestMemory::miss_class of the bailed access
         uint32_t bail_page{};      // most frequent bailed page in the window (sampled 1/16)
+        uint64_t direct_imports{};  // nximport --direct-imports: imports run in place from a block
+        uint64_t direct_misses{};   // pin::import_entry entered, import left to the executor
     };
     static void set_exit_causes(bool enabled);
     static ExitCauses exit_causes();
+    static bool exit_causes_on();      // nximport: pin::import_entry's miss count
+    static void note_direct_miss();
     void register_hle(uint32_t address, HleHandler handler);
     void set_trace_enabled(bool enabled) { trace_enabled_ = enabled; }
     void snapshot_trace(ExecutionStop& stop, uint32_t active_thread) const;
@@ -182,8 +187,16 @@ public:
     ExecutionSlice run_slice(CPUContext& cpu,
                              uint64_t absolute_instruction_endpoint,
                              uint32_t active_thread);
+    // nximport --direct-imports (runtime/direct_import.h): run the import at
+    // cpu.pc from inside a chain, as the lean loop would. Called by
+    // pin::import_entry with the context flushed and the slice not exhausted.
+    // True = handled and returned through lr (cpu.pc == cpu.lr), go on in
+    // place; false = left to the executor (cpu.import_pending says why, 0 =
+    // nothing was done).
+    bool direct_import(CPUContext& cpu);
 
 private:
+    bool lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_ungated, bool mutex_thin, ImportTls& tls);
     ExecutionStop with_faulting_word(ExecutionStop stop) const;
     [[noreturn]] void unsupported(uint32_t pc, const char* reason);
     // nxguest: one layout with the generated code's view (block_chain.h).
