@@ -3,6 +3,7 @@
 
 #include "nwiiu/analyzer/analysis.h"
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/cr_codegen.h"
 #include "runtime/execution_image.h"
 #include "runtime/native_hooks.h"
 
@@ -860,6 +861,43 @@ ProjectSummary generate_native_project(
         }
     }
 
+    // nxcr --cr-lazy: CR-field liveness over every analysed block (cr_liveness.h).
+    uint64_t cr_dead = 0, cr_fused = 0;
+    if (options.cr_lazy) {
+        if (!options.batch_accounting || train || fuse)
+            throw std::invalid_argument("--cr-lazy needs --batch-accounting and excludes trace fusion and edge training");
+        std::map<uint32_t, crlive::Block> cr_blocks;
+        std::set<uint32_t> cr_conflicts;
+        for (const auto& block : blocks) {
+            auto found = cr_blocks.find(block.start);
+            if (found != cr_blocks.end()) {
+                if (found->second.words.size() != block.instruction_count) cr_conflicts.insert(block.start);
+                continue;
+            }
+            try {
+                cr_blocks.emplace(block.start,
+                                  crlive::Block{extract_instructions(image, execution_image.memory, block),
+                                                block_overrides(execution_image.branch_overrides, block)});
+            } catch (const std::exception&) {
+                cr_conflicts.insert(block.start);  // not translatable: treated as unknown
+            }
+        }
+        std::set<uint32_t> opaque = hook_addresses;
+        for (const auto& entry : execution_image.imports) opaque.insert(entry.first);
+        for (const uint32_t start : cr_conflicts) {
+            cr_blocks.erase(start);
+            opaque.insert(start);
+        }
+        block_options.cr_live_out = crlive::solve(cr_blocks, opaque);
+        for (const uint32_t start : opaque) block_options.cr_live_out.erase(start);
+        for (const auto& [start, mask] : block_options.cr_live_out) {
+            const auto& block = cr_blocks.at(start);
+            const auto counted = crcode::plan(start, block.words, mask, block.overrides);
+            cr_dead += counted.dead;
+            cr_fused += counted.fused;
+        }
+    }
+
     uint64_t instrumented = 0, fused = 0;
     if (train) {
         block_options.edge_sources = options.edge_sources;
@@ -1115,6 +1153,7 @@ ProjectSummary generate_native_project(
         if (options.reloc_static) words += " reloc_static";
         if (options.fpr_local) words += " fpr_local";
         if (options.direct_imports) words += " direct_imports";
+        if (options.cr_lazy) words += " cr_lazy";
         // nxleafblk --reloc-static: the relocated branch sites, checked once at registration.
         if (options.reloc_static) {
             std::string table = "namespace {\nconstexpr nwii::runtime::RelocSite kRelocSites[] = {\n";
@@ -1219,6 +1258,8 @@ ProjectSummary generate_native_project(
     summary.block_count = translated.size();
     summary.instrumented_entries = instrumented;
     summary.fused_entries = fused;
+    summary.cr_dead = cr_dead;
+    summary.cr_fused = cr_fused;
     if (options.direct_imports)
         for (const auto& block : translated)
             summary.direct_import_sites +=

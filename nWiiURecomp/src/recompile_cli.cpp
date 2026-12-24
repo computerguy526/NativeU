@@ -280,6 +280,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     bool reloc_static = false;
     bool fpr_local = false;
     bool direct_imports = false;
+    bool cr_lazy = false;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -355,6 +356,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             fpr_local = true;
         } else if (arguments[index] == "--direct-imports") {
             direct_imports = true;
+        } else if (arguments[index] == "--cr-lazy") {
+            cr_lazy = true;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -391,7 +394,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] [--direct-imports] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] [--direct-imports] [--cr-lazy] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -442,6 +445,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         project_options.reloc_static = reloc_static;
         project_options.fpr_local = fpr_local;
         project_options.direct_imports = direct_imports;
+        project_options.cr_lazy = cr_lazy;
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -517,6 +521,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.fpr_local ? " fpr-local=on" : "")
              << (project_options.direct_imports
                      ? " direct-imports=" + std::to_string(summary.direct_import_sites) + " sites"
+                     : std::string{})
+             << (project_options.cr_lazy
+                     ? " cr-lazy=" + std::to_string(summary.cr_dead) + " dead/" +
+                           std::to_string(summary.cr_fused) + " fused"
                      : std::string{})
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"

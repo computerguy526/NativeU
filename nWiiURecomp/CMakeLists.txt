@@ -274,6 +274,17 @@ target_compile_options(fpr_local_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME fpr_local_test COMMAND fpr_local_test)
 
+# nxcr --cr-lazy: CR liveness / plan unit checks + random multi-block functions vs the interpreter
+# (mixed native / interpreted blocks) + a negative control (live-out forced to 0).
+add_executable(cr_lazy_test tests/cr_lazy_test.cpp tests/generated/cr_lazy_fixture.cpp)
+target_link_libraries(cr_lazy_test PRIVATE nwiiu_recomp)
+target_include_directories(cr_lazy_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(cr_lazy_test PRIVATE
+    NWIIU_CRL_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/cr_lazy_fixture.cpp")
+target_compile_options(cr_lazy_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME cr_lazy_test COMMAND cr_lazy_test)
+
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
 target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWiiURuntime/tests)

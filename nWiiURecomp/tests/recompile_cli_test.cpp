@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] [--direct-imports] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] [--direct-imports] [--cr-lazy] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -404,6 +404,18 @@ int main() {
             temp.path() / "dimport-bad");
         test::require(di_bad_code != 0,
                       "--direct-imports without --pinned-args is refused: " + di_bad_out);
+        // nxcr --cr-lazy (needs --batch-accounting): reported with its counts; refused without batch.
+        const auto [cl_code, cl_out] = run(
+            fixture_profile, {"--chain-blocks", "--batch-accounting", "--lean-guard", "--cr-lazy"},
+            temp.path() / "cr-lazy");
+        test::require(cl_code == 0 && cl_out.find(" cr-lazy=") != std::string::npos &&
+                          cl_out.find(" fused") != std::string::npos &&
+                          ss_out.find("cr-lazy") == std::string::npos,
+                      "--cr-lazy reported: " + cl_out);
+        const auto [cl_bad_code, cl_bad_out] = run(
+            fixture_profile, {"--no-chain-blocks", "--no-batch-accounting", "--cr-lazy"},
+            temp.path() / "cr-lazy-bad");
+        test::require(cl_bad_code != 0, "--cr-lazy without --batch-accounting is refused: " + cl_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =

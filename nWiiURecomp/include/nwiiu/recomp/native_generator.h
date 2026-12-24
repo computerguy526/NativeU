@@ -84,6 +84,13 @@ struct NativeBlockOptions {
     // exit and bail), so single-precision chains stay in host registers and
     // the exact conversions fold away. Needs leaf_blocks. Off = unchanged.
     bool fpr_local{false};
+    // --cr-lazy (nxcr): block start -> CR fields live after the block
+    // (cr_liveness.h, whole-image backward dataflow). A block listed here drops
+    // the CR-field writes that are dead after their instruction (compares,
+    // integer record forms) and, when its closing bc is the only reader of a
+    // field that is dead after it, branches on the compare result held in a
+    // local (no CR byte store). Blocks not listed are unchanged; empty = off.
+    std::map<uint32_t, uint8_t> cr_live_out;
     // --direct-imports (nximport, fablemain lever 5): a pinned block whose
     // last instruction branches (b / bl / bc, relocated or not) to an address
     // in direct_import_targets tail-calls pin::import_entry when it leaves

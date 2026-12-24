@@ -36,6 +36,8 @@ struct ProjectSummary {
     uint64_t instrumented_entries{};
     // --direct-imports: blocks whose import edge tail-calls pin::import_entry.
     uint64_t direct_import_sites{};
+    uint64_t cr_dead{};   // --cr-lazy: CR writes dropped (dead after their instruction)
+    uint64_t cr_fused{};  // --cr-lazy: compare / record form + bc pairs over a local
 };
 
 struct ProjectOptions {
@@ -108,6 +110,9 @@ struct ProjectOptions {
     bool fpr_local{false};
     // --direct-imports (nximport): native_generator.h. Needs --pinned-args. Off = unchanged.
     bool direct_imports{false};
+    // --cr-lazy (nxcr): cr_liveness.h / cr_codegen.h. Needs --batch-accounting;
+    // excludes trace fusion and edge training. Off = unchanged.
+    bool cr_lazy{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the

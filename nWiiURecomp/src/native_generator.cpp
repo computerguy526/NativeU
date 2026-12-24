@@ -1,5 +1,6 @@
 #include <cctype>
 #include "nwiiu/recomp/copy_codegen.h"
+#include "nwiiu/recomp/cr_codegen.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "nwiiu/recomp/nopc_codegen.h"
@@ -1603,6 +1604,14 @@ std::string generate_native(
     bool pc2_final = false;  // the last instruction wrote the exit variable
     const bool bail = batch && !collect && options != nullptr && options->bail_miss;
     std::ostringstream body;
+    // nxcr --cr-lazy: only plain per-instruction bodies (no native regions,
+    // pair spans, traces or edge training: they emit instructions elsewhere).
+    crcode::Plan crplan;
+    if (options != nullptr && regions.empty() && spans.empty() && plan.steps.empty() && !collect) {
+        const auto live = options->cr_live_out.find(start_address);
+        if (live != options->cr_live_out.end())
+            crplan = crcode::plan(start_address, instructions, live->second, branch_overrides);
+    }
     emit_regions(body, instructions, regions, batch, [&](size_t index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
@@ -1635,11 +1644,31 @@ std::string generate_native(
             const bool span = std::binary_search(spans.begin(), spans.end(), index);
             const bool psq_site = psq_gqr0 && !span &&
                                   psq_gqr0_site(PpcInstruction{instructions[index]});
+            const auto crmode = crplan.mode.empty() ? crcode::Mode::keep : crplan.mode[index];
+            const uint32_t word = instructions[index];
+            if (crmode == crcode::Mode::keep) {
             emit_instruction(one, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
                              branch_overrides, batch, span,
                              psq_gqr0 ? (lean_pc ? 2 : 1) : 0, leaf_form,
                              options != nullptr && options->reloc_static);
+            } else if (crmode == crcode::Mode::consume) {
+                validate_instruction(PpcInstruction{word});
+                one << crcode::consume(address, word, batch);
+            } else if (crcode::is_compare(word) || crcode::is_fcmpu(word) || crcode::non_record(word) == 0) {
+                validate_instruction(PpcInstruction{word});
+                one << crcode::without_cr(address, word, batch);
+            } else {
+                // The non-record form, under the original word's comment.
+                std::ostringstream plain;
+                emit_instruction(plain, paired, PpcInstruction{crcode::non_record(word)},
+                                 address, index + 1 == instructions.size(),
+                                 branch_overrides, batch, span, 0, leaf_form,
+                                 options != nullptr && options->reloc_static);
+                const std::string text = plain.str();
+                one << "    // " << hex32(address) << ": " << hex32(word) << '\n'
+                    << text.substr(text.find('\n') + 1);
+            }
             std::string text;
             const bool last = index + 1 == instructions.size();
             // A psq site is already in its --lean-pc form (pc in the helper
@@ -1654,6 +1683,7 @@ std::string generate_native(
                 const auto line = bail_miss_line(instructions[index], hex32(address), index);
                 if (!line.empty()) text.insert(text.find('\n') + 1, line);
             }
+            if (crmode == crcode::Mode::produce) text += crcode::produce_line(crplan);
             body << text;
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
