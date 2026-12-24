@@ -11,6 +11,7 @@
 #include "runtime/executor.h"
 #include "runtime/exit_fast.h"
 #include "runtime/native_hooks.h"
+#include "runtime/round_fast.h"
 #include "runtime/state_archive.h"
 
 #include <array>
@@ -242,6 +243,9 @@ private:
         std::vector<SynchronousCallbacks>* sync_batches{};
         uint64_t xf_gen{~uint64_t{0}};
         uint32_t xf_core{0xFFFFFFFFu};
+        // nxround (round_fast.h): host-only. Deque position (the old scan's tie-break) and membership of ready_hint_.
+        uint32_t order{};
+        bool in_ready_hint{};
         NWII_STATE_FIELDS(cpu, address, priority, state, affinity, wait_object,
                           enqueue_sequence, wake_tick, sleeping, pinned_core,
                           ready_tick, detached_at_exit)
@@ -307,6 +311,22 @@ private:
     // nxslice: select_for_core's pick; dry = no side effects (no callback begun, no starve grant counted), with
     // `self` counted as available (it is this worker's active thread). *borrow = a callback would be begun.
     Thread* pick_for_core(uint32_t core, const Thread* self, bool dry, bool* borrow, bool* starved_out);
+    // nxround (round_fast.h): the pick over threads_ (kFast false, today's code) or over the ready hint.
+    template <bool kFast>
+    Thread* pick_impl(uint32_t core, const Thread* self, bool dry, bool& borrowed, bool& starved);
+    void note_ready(Thread& t) {
+        if (t.in_ready_hint || roundfast::fault_for_test().load(std::memory_order_relaxed) == 2) return;
+        t.in_ready_hint = true;
+        ready_hint_.push_back(&t);
+    }
+    void compact_ready_hint();
+    void track_new_thread();   // after threads_.push_back: order + hint
+    void reindex_threads();    // after a load: order, hint, sleeper floor
+    bool higher_ready_may_take(uint32_t core, int32_t priority, bool fast);
+    void note_sleep(uint64_t wake_tick) {
+        if (wake_tick < sleep_floor_ && roundfast::fault_for_test().load(std::memory_order_relaxed) != 3)
+            sleep_floor_ = wake_tick;
+    }
     // nxslice: the scheduler round in place for the current thread (state ready); true = it is running again.
     bool continue_inline(uint32_t kind);
     static thread_local const std::vector<uint32_t>* t_worker_cores_;  // this host worker's Cafe cores
@@ -340,6 +360,11 @@ private:
     Executor executor_;
     NativeHookSession native_hooks_;
     std::deque<Thread> threads_;
+    // nxround (round_fast.h), under the gate: every thread that may be ready (superset), and a lower bound of the
+    // sleeping waiters' wake ticks (UINT64_MAX = none sleeps).
+    std::vector<Thread*> ready_hint_;
+    uint64_t sleep_floor_{0};
+    friend struct RoundFastTestAccess;  // round_fast_test
     // Appends preserve addresses. Scheduling still uses deque order.
     std::unordered_map<uint32_t, Thread*> live_threads_;
     // Per host thread: in host-thread mode each host core thread runs its

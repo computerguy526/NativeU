@@ -183,6 +183,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         {main, coreinit_.main_thread_address(), 16, ThreadState::ready,
          kCafeMainAffinity, 0, enqueue_sequence_++});
     live_threads_.emplace(threads_.back().address, &threads_.back());
+    track_new_thread();  // nxround
     coreinit_.initialize_thread(coreinit_.main_thread_address(), 1, 16,
                                 image_.stack_top, image_.stack_base);
     abi::write_u8(image_.memory, coreinit_.main_thread_address(),
@@ -237,6 +238,7 @@ uint32_t Machine::add_thread(CPUContext context, int32_t priority) {
     threads_.push_back({std::move(context), address, priority,
                         ThreadState::ready, 7, 0, enqueue_sequence_++});
     live_threads_.emplace(threads_.back().address, &threads_.back());
+    track_new_thread();  // nxround
     sched_enqueued(threads_.back());  // nxmpexit: ready without enqueue()
     coreinit_.initialize_thread(address, 2, priority,
                                 threads_.back().cpu.gpr[1], 0);
@@ -257,6 +259,7 @@ void Machine::add_suspended_thread(uint32_t address, CPUContext context,
     threads_.push_back({std::move(context), address, priority,
                         ThreadState::suspended, affinity, 0, 0});
     live_threads_.emplace(threads_.back().address, &threads_.back());
+    track_new_thread();  // nxround
 }
 
 bool Machine::has_thread(uint32_t address) const {
@@ -678,6 +681,7 @@ void Machine::enqueue(Thread& candidate) {
     candidate.wait_object = 0;
     candidate.sleeping = false;
     candidate.enqueue_sequence = enqueue_sequence_++;
+    note_ready(candidate);      // nxround
     sched_enqueued(candidate);  // nxmpexit
     if (starve_guard_ticks_ != 0) {
         candidate.ready_tick = current_time_ticks();
@@ -1821,6 +1825,7 @@ void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
         delta_ticks > std::numeric_limits<uint64_t>::max() - now
             ? std::numeric_limits<uint64_t>::max()
             : now + delta_ticks;
+    note_sleep(current_->wake_tick);  // nxround
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
     trace_movie_thread(*current_, "sleep-on");
 }
@@ -1920,6 +1925,7 @@ void Machine::sleep_current_until(uint64_t wake_tick) {
     current_->wait_object = 0;
     current_->sleeping = true;
     current_->wake_tick = wake_tick;
+    note_sleep(wake_tick);  // nxround
     sched_pinned_changed(*current_);  // nxmpexit
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
     trace_movie_thread(*current_, "sleep");
@@ -1942,16 +1948,66 @@ void Machine::fire_due_alarms() {
 }
 
 void Machine::wake_elapsed_sleepers() {
+    // nxround NWIIU_NX_ROUND_FAST (round_fast.h): below sleep_floor_ no sleeper is due (no sleeper at all: no clock
+    // read either). verify: the old scan's verdict is checked, and it always runs.
+    const int rf = roundfast::word();
+    if (rf == 1 && sleep_floor_ == std::numeric_limits<uint64_t>::max()) {
+        roundfast::counters().sleep_skip.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const uint64_t now =
         clock_tie_ != nullptr && clock_tie_->started()
             ? clock_tie_->target_ticks()
             : coreinit_.ticks();
+    const bool skip = now < sleep_floor_;
+    if (rf == 1 && skip) {
+        roundfast::counters().sleep_skip.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (rf != 0) roundfast::counters().sleep_scan.fetch_add(1, std::memory_order_relaxed);
+    uint64_t floor = std::numeric_limits<uint64_t>::max();
     for (auto& candidate : threads_) {
-        if (candidate.state == ThreadState::waiting && candidate.sleeping &&
-            candidate.wake_tick <= now) {
-            enqueue(candidate);
+        if (candidate.state == ThreadState::waiting && candidate.sleeping) {
+            if (candidate.wake_tick <= now) {
+                if (rf == 2 && skip) roundfast::note_mismatch("sleeper", 0, candidate.address, 0);
+                enqueue(candidate);
+            } else if (candidate.wake_tick < floor) {
+                floor = candidate.wake_tick;
+            }
         }
     }
+    sleep_floor_ = floor;
+}
+
+// ---- nxround (round_fast.h) ----
+void Machine::compact_ready_hint() {
+    size_t kept = 0;
+    for (Thread* t : ready_hint_) {
+        if (t->state == ThreadState::ready) {
+            ready_hint_[kept++] = t;
+        } else {
+            t->in_ready_hint = false;
+        }
+    }
+    ready_hint_.resize(kept);
+}
+
+void Machine::track_new_thread() {
+    Thread& t = threads_.back();
+    t.order = static_cast<uint32_t>(threads_.size() - 1);
+    t.in_ready_hint = false;
+    if (t.state == ThreadState::ready) note_ready(t);
+}
+
+void Machine::reindex_threads() {
+    ready_hint_.clear();
+    uint32_t order = 0;
+    for (auto& t : threads_) {
+        t.order = order++;
+        t.in_ready_hint = false;
+        if (t.state == ThreadState::ready) note_ready(t);
+    }
+    sleep_floor_ = 0;  // the next sleeper pass scans and recomputes it
 }
 
 bool Machine::wake_earliest_sleeper() {

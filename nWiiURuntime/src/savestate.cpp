@@ -322,6 +322,7 @@ void Machine::state_io(state::Archive& ar) {
     if (ar.loading()) {
         live_threads_.clear();
         for (auto& t : threads_) live_threads_[t.address] = &t;
+        reindex_threads();  // nxround: new Thread objects (order, ready hint, sleeper floor)
         current_ = nullptr;
         synchronous_callbacks_.clear();
         borrowed_thread_.store(callback_thread_address_, std::memory_order_relaxed);  // nxmpexit

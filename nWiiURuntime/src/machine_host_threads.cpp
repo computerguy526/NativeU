@@ -1054,25 +1054,12 @@ bool Machine::sync_direct_ok() {
         return false;
     bool ok = pending_callbacks_.empty();
     if (ok && !sliceinline::direct_ignore_priority_for_test().load(std::memory_order_relaxed)) {
+        const int rf = roundfast::word();
         const uint32_t core = current_core_;
         const int32_t priority = current_->priority;
-        const auto& owners = host_->active;
-        for (const auto& candidate : threads_) {
-            if (candidate.state != ThreadState::ready || candidate.priority >= priority ||
-                (candidate.affinity & (1u << core)) == 0 ||
-                (candidate.pinned_core < 3 && candidate.pinned_core != core) ||
-                std::find(owners.begin(), owners.end(), &candidate) != owners.end())
-                continue;
-            const uint32_t pinned_address = pinned_threads_[core];
-            if (pinned_address != 0 && pinned_address != candidate.address) {
-                const auto& pinned = thread(pinned_address);
-                if (pinned.state != ThreadState::waiting && pinned.state != ThreadState::suspended &&
-                    pinned.state != ThreadState::moribund)
-                    continue;
-            }
-            ok = false;
-            break;
-        }
+        ok = !higher_ready_may_take(core, priority, rf == 1);
+        if (rf == 2 && higher_ready_may_take(core, priority, true) == ok)
+            roundfast::note_mismatch("sync_direct", core, ok ? 0 : 1, ok ? 1 : 0);
     }
     if (!ok) {
         counters.direct_fallback.fetch_add(1, std::memory_order_relaxed);
@@ -1082,6 +1069,38 @@ bool Machine::sync_direct_ok() {
     sliceprobe::t_exit_noted = false;  // the slice does not end here: no stale OSExitThread cause for a later end
     if (exitfast::on()) note_direct_verdict();  // nxmpexit: cache (core gen, core) for the ungated MP task end
     return true;
+}
+
+// sync_direct_ok's test: a ready thread of strictly higher priority (lower number) may take this Cafe core (pick_for_core's
+// eligibility rules). fast = over the ready hint (nxround), else over threads_.
+bool Machine::higher_ready_may_take(uint32_t core, int32_t priority, bool fast) {
+    const auto may = [&](const Thread& candidate) {
+        if (candidate.state != ThreadState::ready || candidate.priority >= priority ||
+            (candidate.affinity & (1u << core)) == 0 ||
+            (candidate.pinned_core < 3 && candidate.pinned_core != core))
+            return false;
+        if (host_ != nullptr) {  // round_fast_test calls this without host workers
+            const auto& owners = host_->active;
+            if (std::find(owners.begin(), owners.end(), &candidate) != owners.end()) return false;
+        }
+        const uint32_t pinned_address = pinned_threads_[core];
+        if (pinned_address != 0 && pinned_address != candidate.address) {
+            const auto& pinned = thread(pinned_address);
+            if (pinned.state != ThreadState::waiting && pinned.state != ThreadState::suspended &&
+                pinned.state != ThreadState::moribund)
+                return false;
+        }
+        return true;
+    };
+    if (fast) {
+        compact_ready_hint();
+        for (const Thread* t : ready_hint_)
+            if (may(*t)) return true;
+        return false;
+    }
+    for (const auto& candidate : threads_)
+        if (may(candidate)) return true;
+    return false;
 }
 
 bool Machine::take_sync_direct() {
@@ -1181,6 +1200,33 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
 
 Machine::Thread* Machine::pick_for_core(uint32_t core, const Thread* self, bool dry, bool* borrow,
                                         bool* starved_out) {
+    // nxround NWIIU_NX_ROUND_FAST (round_fast.h): 0 = the scan over threads_, 1 = over the ready hint, verify = both
+    // (the hint pick dry first, then today's pick with its side effects; today's result is used).
+    const int rf = roundfast::word();
+    bool borrowed = false, starved = false;
+    Thread* picked = nullptr;
+    if (rf == 0) {
+        picked = pick_impl<false>(core, self, dry, borrowed, starved);
+    } else if (rf == 1) {
+        roundfast::counters().picks.fetch_add(1, std::memory_order_relaxed);
+        picked = pick_impl<true>(core, self, dry, borrowed, starved);
+    } else {
+        roundfast::counters().picks.fetch_add(1, std::memory_order_relaxed);
+        bool fast_borrowed = false, fast_starved = false;
+        Thread* const fast = pick_impl<true>(core, self, true, fast_borrowed, fast_starved);
+        picked = pick_impl<false>(core, self, dry, borrowed, starved);
+        if (fast != picked || fast_borrowed != borrowed || fast_starved != starved)
+            roundfast::note_mismatch(fast_borrowed != borrowed ? "borrow" : fast_starved != starved ? "starve" : "pick",
+                                     core, picked != nullptr ? picked->address : 0,
+                                     fast != nullptr ? fast->address : 0);
+    }
+    if (borrowed && dry && borrow != nullptr) *borrow = true;
+    if (starved && starved_out != nullptr) *starved_out = true;
+    return picked;
+}
+
+template <bool kFast>
+Machine::Thread* Machine::pick_impl(uint32_t core, const Thread* self, bool dry, bool& borrowed, bool& starved_flag) {
     const auto core_available = [this](const Thread& candidate,
                                        uint32_t slot) {
         const uint32_t pinned_address = pinned_threads_[slot];
@@ -1194,26 +1240,59 @@ Machine::Thread* Machine::pick_for_core(uint32_t core, const Thread* self, bool 
     };
     const auto available = [this, self](const Thread& candidate) {
         if (&candidate == self) return true;  // nxslice dry pick: the round would have cleared active[worker]
+        if (host_ == nullptr) return true;    // round_fast_test drives the pick without host workers
         const auto& owners = host_->active;
         return std::find(owners.begin(), owners.end(), &candidate) == owners.end();
     };
+    // nxround: the pinned-core verdict does not depend on the candidate except for the pinned thread itself.
+    // Evaluated on first use, as the old per-candidate test would have been (thread() of the pinned address).
+    const uint32_t pinned_here = pinned_threads_[core];
+    int core_free = pinned_here == 0 ? 1 : -1;
+    const auto core_ok = [&](const Thread& candidate) {
+        if constexpr (kFast) {
+            if (candidate.address == pinned_here) return true;
+            if (core_free < 0) {
+                const auto& pinned = thread(pinned_here);
+                core_free = pinned.state == ThreadState::waiting || pinned.state == ThreadState::suspended ||
+                            pinned.state == ThreadState::moribund;
+            }
+            return core_free == 1;
+        } else {
+            return core_available(candidate, core);
+        }
+    };
+    const int fault = kFast ? roundfast::fault_for_test().load(std::memory_order_relaxed) : 0;
+    // (key, order): the old scan kept the first deque entry among equal keys.
+    const auto before = [fault](uint32_t a_order, uint32_t b_order) {
+        return fault == 1 ? a_order > b_order : a_order < b_order;
+    };
+    if constexpr (kFast) compact_ready_hint();
+    const auto for_each_candidate = [this](auto&& f) {
+        if constexpr (kFast) {
+            for (Thread* t : ready_hint_) f(*t);
+        } else {
+            for (auto& t : threads_) f(t);
+        }
+    };
     const auto best = [&](uint32_t excluded) {
         Thread* selected = nullptr;
-        for (auto& candidate : threads_) {
+        for_each_candidate([&](Thread& candidate) {
             if (candidate.state != ThreadState::ready ||
                 (candidate.affinity & (1u << core)) == 0 ||
                 (candidate.pinned_core < 3 && candidate.pinned_core != core) ||
                 candidate.address == excluded || !available(candidate) ||
-                !core_available(candidate, core)) {
-                continue;
+                !core_ok(candidate)) {
+                return;
             }
             if (selected == nullptr ||
                 candidate.priority < selected->priority ||
                 (candidate.priority == selected->priority &&
-                 candidate.enqueue_sequence < selected->enqueue_sequence)) {
+                 (candidate.enqueue_sequence < selected->enqueue_sequence ||
+                  (kFast && candidate.enqueue_sequence == selected->enqueue_sequence &&
+                   before(candidate.order, selected->order))))) {
                 selected = &candidate;
             }
-        }
+        });
         return selected;
     };
     // Diagnostic control: a borrowed audio/decoder callback otherwise inherits
@@ -1239,13 +1318,11 @@ Machine::Thread* Machine::pick_for_core(uint32_t core, const Thread* self, bool 
             (thread(owner).state != ThreadState::ready &&
              thread(owner).state != ThreadState::running);
         if (owner_blocked) {
-            if (Thread* borrowed = best(owner)) {
-                if (dry) {
-                    if (borrow != nullptr) *borrow = true;
-                    return borrowed;
-                }
-                begin_callback(*borrowed);
-                return borrowed;
+            if (Thread* borrowed_thread = best(owner)) {
+                borrowed = true;
+                if (dry) return borrowed_thread;
+                begin_callback(*borrowed_thread);
+                return borrowed_thread;
             }
         }
     }
@@ -1257,18 +1334,20 @@ Machine::Thread* Machine::pick_for_core(uint32_t core, const Thread* self, bool 
     if (selected != nullptr && starve_guard_ticks_ != 0) {
         const uint64_t now = current_time_ticks();
         Thread* starved = nullptr;
-        for (auto& candidate : threads_) {
+        for_each_candidate([&](Thread& candidate) {
             if (candidate.state != ThreadState::ready || (candidate.affinity & (1u << core)) == 0 ||
                 (candidate.pinned_core < 3 && candidate.pinned_core != core) || !available(candidate) ||
-                !core_available(candidate, core) || candidate.priority <= selected->priority ||
+                !core_ok(candidate) || candidate.priority <= selected->priority ||
                 now < candidate.ready_tick || now - candidate.ready_tick < starve_guard_ticks_) {
-                continue;
+                return;
             }
-            if (starved == nullptr || candidate.ready_tick < starved->ready_tick) starved = &candidate;
-        }
+            if (starved == nullptr || candidate.ready_tick < starved->ready_tick ||
+                (kFast && candidate.ready_tick == starved->ready_tick && before(candidate.order, starved->order)))
+                starved = &candidate;
+        });
         if (starved != nullptr) {
             if (!dry) ++starve_guard_grants_;
-            if (starved_out != nullptr) *starved_out = true;
+            starved_flag = true;
             selected = starved;
         }
     }
@@ -1616,6 +1695,7 @@ void Machine::host_worker(uint32_t worker) {
                     if (sliceinline::level() != 0 || sliceinline::spin_us() != 0)
                         line += sliceinline::take_line(frames);  // nxslice
                     if (sliceinline::direct() != 0) line += sliceinline::take_direct_line(frames);  // nxsyncdirect
+                    if (roundfast::word() != 0) line += roundfast::take_line(frames);               // nxround
                     line += sliceprobe::take_line(
                         frames,
                         [](void* ctx, uint32_t pc) -> const char* {
@@ -1745,6 +1825,8 @@ ExecutionStop Machine::run_host_threads(uint64_t global_instruction_budget,
             std::fprintf(stderr, "nxslice: sync_cb_inline=%d rendezvous_spin_us=%u\n", sliceinline::level(),
                          sliceinline::spin_us());
         if (sliceinline::direct() != 0) std::fprintf(stderr, "nxsyncdirect: sync_direct=1\n");
+        if (roundfast::word() != 0)
+            std::fprintf(stderr, "nxroundfast: round_fast=%s\n", roundfast::word() == 2 ? "verify" : "1");
         cafe_runtime_.gx2().set_event_dispatch(
             [host = host_.get()](const std::function<void()>& work) {
                 host->run_on_main(work);

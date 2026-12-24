@@ -1556,6 +1556,17 @@ add_test(NAME exit_fast_order_test COMMAND exit_fast_test order)
 add_test(NAME exit_fast_stress_test COMMAND exit_fast_test stress)
 add_test(NAME exit_fast_join_test COMMAND exit_fast_test join)
 add_test(NAME exit_fast_save_test COMMAND exit_fast_test save)
+# nxround NWIIU_NX_ROUND_FAST: a cheaper scheduler round, identical pick order (runtime/round_fast.h).
+add_executable(round_fast_test tests/round_fast_test.cpp)
+target_link_libraries(round_fast_test PRIVATE nwiiu_runtime)
+target_include_directories(round_fast_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME round_fast_unit_test COMMAND round_fast_test unit)
+add_test(NAME round_fast_diff_test COMMAND round_fast_test diff)
+add_test(NAME round_fast_order_test COMMAND round_fast_test order)
+add_test(NAME round_fast_stress_test COMMAND round_fast_test stress)
+if(NWIIU_TSAN)
+    set_tests_properties(round_fast_order_test round_fast_stress_test PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+endif()
 set_tests_properties(exit_fast_order_test exit_fast_stress_test exit_fast_join_test exit_fast_save_test
                      PROPERTIES RUN_SERIAL TRUE TIMEOUT 240)
 # The scheduler / MP / slice suites again with the word on (SYNC_DIRECT on; MUTEX_THIN off and on).
