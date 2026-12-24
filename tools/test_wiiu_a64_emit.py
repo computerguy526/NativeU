@@ -397,5 +397,74 @@ class FpFormsTest(unittest.TestCase):
         self.assertRegex(body, r"str w2, \[x28, w\d+, uxtw\]")
 
 
+class LazyCrTest(unittest.TestCase):
+    """nxa64cr: CR fields stay in x17 inside the function and are stored at exits / calls / returns only."""
+    CMPW0 = H._d(11, 0, 3, 0)                                   # cmpwi r3,0
+    CRV0 = "str x17, [x29, #%d]" % E.CTX["crv"]
+
+    def _emit(self, words):
+        n = len(words) * 4
+        return E.build(image(words), funcs_file([BASE], BASE + n), [BASE], {}, {})[4].split("nxa_enter:")[0]
+
+    def _loop(self):
+        # cmpwi r3,0 ; beq out ; loop: addi r3,r3,-1 ; cmpwi r3,0 ; bne loop ; out: blr
+        return [self.CMPW0, (16 << 26) | (12 << 21) | (2 << 16) | 16, H._d(14, 3, 3, -1), self.CMPW0,
+                (16 << 26) | (4 << 21) | (2 << 16) | ((-8) & 0xFFFC), 0x4E800020]
+
+    def test_loop_compare_not_stored_per_iteration(self):
+        src = self._emit(self._loop())
+        loop = src.split(".B%08X_%08X:" % (BASE, BASE + 8))[1].split(".B%08X_%08X:" % (BASE, BASE + 20))[0]
+        self.assertIn("subs x27, x27, #1", loop)
+        self.assertNotIn("str x17", loop)
+        # stored at the return (in line) and in the loop header's budget stub (out of line)
+        self.assertGreaterEqual(src.count(self.CRV0), 2)
+        self.assertIn("strb wzr, [x29, #%d]" % E.CTX["crso"], src)
+
+    def test_budget_stub_stores_pending_field(self):
+        src = self._emit(self._loop())
+        try:
+            E.MUTATE = "crbudget"          # negative control: the budget exit drops the live field
+            bad = self._emit(self._loop())
+        finally:
+            E.MUTATE = ""
+        self.assertEqual(src.count(self.CRV0) - bad.count(self.CRV0), 1)
+
+    def test_helper_and_return_store_first(self):
+        # cmpwi r3,0 ; mfcr r5 (helper, reads every field) ; blr
+        src = self._emit([self.CMPW0, H._x(19, 5, 0, 0), 0x4E800020])
+        self.assertLess(src.index(self.CRV0), src.index("bl nxa_helper"))
+
+    def test_other_field_read_keeps_pending(self):
+        # cmpwi cr0,r3,0 ; beq cr1,+8 ; blr ; blr : cr1 is read from the context into x16, cr0 stays in x17
+        src = self._emit([self.CMPW0, (16 << 26) | (12 << 21) | (6 << 16) | 8, 0x4E800020, 0x4E800020])
+        self.assertIn("ldr x16, [x29, #%d]" % (E.CTX["crv"] + 8), src)
+        self.assertNotIn("ldr x17, [x29", src)
+
+    def test_switching_live_fields_stores_the_old_one(self):
+        # cmpwi cr0,r3,0 ; cmpwi cr1,r4,0 ; beq cr0 ; ... : cr0 is still read after cr1 takes x17
+        w = [self.CMPW0, H._d(11, 4, 4, 0), (16 << 26) | (12 << 21) | (2 << 16) | 8, 0x4E800020, 0x4E800020]
+        src = self._emit(w)
+        first = src.split("sxtw x17, w")[2]       # after the second compare's sxtw: cr0 already stored
+        self.assertIn(self.CRV0, src.split("sxtw x17, w")[1])
+        self.assertIn("ldr x16, [x29, #%d]" % E.CTX["crv"], first)
+
+    def test_fixpoint_merges(self):
+        # a diamond whose arms do not touch CR hands the same pending field to the join: one in-line store (blr)
+        w = [self.CMPW0, (16 << 26) | (12 << 21) | (2 << 16) | 12, H._d(14, 4, 4, 1), H._d(14, 5, 5, 1),
+             0x4E800020]
+        src = self._emit(w)
+        body = src.split("ret")[0]
+        self.assertEqual(body.count(self.CRV0), 1)
+
+    def test_edge_store_hands_over_nothing(self):
+        # cmplwi cr6,r13,4 ; beq cr0,L ; mfcr r5 ; L: blr. The edge into L stores cr6, then the branch reloads cr0
+        # into x17: the fall-through block must not take x17 for cr6 again (zoo bug, 12-24)
+        w = [(10 << 26) | (24 << 21) | (13 << 16) | 4, (16 << 26) | (12 << 21) | (2 << 16) | 8, H._x(19, 5, 0, 0),
+             0x4E800020]
+        src = self._emit(w)
+        self.assertEqual(src.split("ret")[0].count("str x17, [x29, #%d]" % (E.CTX["crv"] + 48)), 1)
+        self.assertIn("ldr x17, [x29, #%d]" % E.CTX["crv"], src)
+
+
 if __name__ == "__main__":
     unittest.main()

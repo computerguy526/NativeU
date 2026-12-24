@@ -530,7 +530,9 @@ int main() {
     test_store_extent();
 #ifdef NWIIU_FN_EXPECT_MISMATCH
     test_differential(true);
+#ifndef NWIIU_FN_MUTANT_DIFF_ONLY   // nxa64cr crbudget: verify's budget never exits, the differential's does
     test_verify(true);
+#endif
 #else
 #ifdef NWIIU_FN_EXPECT_REJECTED
     test_differential(false);

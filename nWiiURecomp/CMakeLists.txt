@@ -359,16 +359,26 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND Python3_EXECUTAB
         COMMAND ${CMAKE_COMMAND} -E env NXA_MUTATE=noovr ${NWIIU_FNT_EMIT} --out ${NWIIU_FNT_DIR}/fn_noovr.S
                 > ${NWIIU_FNT_DIR}/emit_noovr.log
         DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${NWIIU_FNT_DIR}/text.bin VERBATIM)
-    foreach(flavour IN ITEMS ok mutant noovr)
+    # nxa64cr control: budget exits drop the pending (lazily stored) CR field; the differential must differ
+    # (verify runs with a budget that never exits, so it is not asked to see it)
+    add_custom_command(
+        OUTPUT ${NWIIU_FNT_DIR}/fn_crbudget.S
+        COMMAND ${CMAKE_COMMAND} -E env NXA_MUTATE=crbudget ${NWIIU_FNT_EMIT} --out ${NWIIU_FNT_DIR}/fn_crbudget.S
+                > ${NWIIU_FNT_DIR}/emit_crbudget.log
+        DEPENDS ${NWIIU_FNT_EMIT_DEPS} ${NWIIU_FNT_DIR}/text.bin VERBATIM)
+    foreach(flavour IN ITEMS ok mutant noovr crbudget)
         if(flavour STREQUAL "ok")
             set(target fn_tier_test)
             set(asm ${NWIIU_FNT_DIR}/fn.S)
         elseif(flavour STREQUAL "mutant")
             set(target fn_tier_mutant_test)
             set(asm ${NWIIU_FNT_DIR}/fn_mutant.S)
-        else()
+        elseif(flavour STREQUAL "noovr")
             set(target fn_tier_noovr_test)
             set(asm ${NWIIU_FNT_DIR}/fn_noovr.S)
+        else()
+            set(target fn_tier_crbudget_test)
+            set(asm ${NWIIU_FNT_DIR}/fn_crbudget.S)
         endif()
         add_executable(${target} tests/fn_tier_test.cpp ${asm} ${NWIIU_FNT_DIR}/fixture.h)
         target_link_libraries(${target} PRIVATE nwiiu_recomp)
@@ -378,6 +388,8 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND Python3_EXECUTAB
             target_compile_definitions(${target} PRIVATE NWIIU_FN_EXPECT_MISMATCH=1)
         elseif(flavour STREQUAL "noovr")
             target_compile_definitions(${target} PRIVATE NWIIU_FN_EXPECT_REJECTED=1)
+        elseif(flavour STREQUAL "crbudget")
+            target_compile_definitions(${target} PRIVATE NWIIU_FN_EXPECT_MISMATCH=1 NWIIU_FN_MUTANT_DIFF_ONLY=1)
         endif()
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>)
