@@ -18,6 +18,23 @@
 
 namespace nwii::runtime::ppc {
 #endif
+// nxleafblk --so-static: a shard generated with --so-static defines
+// NWII_SO_STATIC 1 before its includes. The re-included copies (pinned / fault
+// / leaf / nopc views, used only by generated code) then read XER[SO] as 0,
+// inside an inline namespace so their names never collide with the copies of
+// a TU built without it. The primary copy (interpreter, runtime) always reads
+// XER. Sound because nothing sets SO while g_so_static is on (set_ov).
+#undef NWII_PPC_SO_BIT
+#if defined(NWII_PPC_INL_REINCLUDE) && defined(NWII_SO_STATIC) && NWII_SO_STATIC
+#define NWII_PPC_SO_BIT(xer) (static_cast<void>(xer), 0u)
+// The re-including headers define `inline` as always_inline around this file.
+#pragma push_macro("inline")
+#undef inline
+inline namespace so0 {
+#pragma pop_macro("inline")
+#else
+#define NWII_PPC_SO_BIT(xer) ((xer) >> 31)
+#endif
 namespace {
 constexpr uint32_t kXerSo = uint32_t{1} << 31;
 constexpr uint32_t kXerCa = uint32_t{1} << 29;
@@ -199,7 +216,7 @@ NWII_PPC_INLINE void set_cr_field(CPUContext& cpu, uint32_t field, bool less, bo
 template<class T>
 NWII_PPC_INLINE void compare_integer(CPUContext& cpu, uint32_t field, T lhs, T rhs) {
     const uint32_t relation = lhs < rhs ? 8u : lhs == rhs ? 2u : 4u;
-    cpu.cr[field] = static_cast<uint8_t>(relation | (cpu.xer >> 31));
+    cpu.cr[field] = static_cast<uint8_t>(relation | NWII_PPC_SO_BIT(cpu.xer));
 }
 
 NWII_PPC_INLINE void set_integer_cr(CPUContext& cpu, uint32_t field, uint32_t value) {
@@ -213,6 +230,8 @@ NWII_PPC_INLINE void set_ca(CPUContext& cpu, bool carry) {
 NWII_PPC_INLINE void set_ov(CPUContext& cpu, bool overflow) {
     cpu.xer = (cpu.xer & ~kXerOv) | (overflow ? kXerOv : 0);
     if (overflow) {
+        if (::nwii::runtime::g_so_static) [[unlikely]]
+            ::nwii::runtime::so_static_violation(cpu.pc);
         cpu.xer |= kXerSo;
     }
 }
@@ -1037,7 +1056,7 @@ NWII_PPC_INLINE void stwcx(CPUContext& cpu, GuestMemory& memory, uint32_t rs, ui
                                                   cpu.gpr[rs], cpu.pc);
     cpu.reservation_valid = false;
     cpu.cr[0] = static_cast<uint8_t>((stored ? 2 : 0) |
-                                     ((cpu.xer & kXerSo) != 0 ? 1 : 0));
+                                     (NWII_PPC_SO_BIT(cpu.xer) != 0 ? 1 : 0));
     cpu.pc += 4;
 }
 
@@ -2007,6 +2026,9 @@ NWII_PPC_INLINE void creqv(CPUContext& cpu, uint32_t bt, uint32_t ba, uint32_t b
                                         : (field & ~mask));
     cpu.pc += 4;
 }
+#if defined(NWII_PPC_INL_REINCLUDE) && defined(NWII_SO_STATIC) && NWII_SO_STATIC
+} // inline namespace so0
+#endif
 #ifndef NWII_PPC_INL_REINCLUDE
 } // namespace nwii::runtime::ppc
 #endif

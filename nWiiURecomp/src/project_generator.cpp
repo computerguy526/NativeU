@@ -820,6 +820,8 @@ ProjectSummary generate_native_project(
     block_options.fault_access = options.fault_access;
     block_options.leaf_blocks = options.leaf_blocks;
     block_options.lean_chain = options.lean_chain;
+    block_options.so_static = options.so_static;
+    block_options.reloc_static = options.reloc_static;
     if (options.fault_access && !options.pinned_args)
         throw std::invalid_argument("--fault-access needs --pinned-args");
     if (options.leaf_blocks && !options.fault_access)
@@ -895,6 +897,8 @@ ProjectSummary generate_native_project(
     // --interpreter-only: no block is translated (all of them stay with the
     // interpreter); hook addresses all stay covered because no recompiled
     // block can run through them.
+    std::vector<uint32_t> so_writers;  // nxleafblk --so-static
+    std::vector<std::array<uint32_t, 3>> reloc_sites;  // nxleafblk --reloc-static: address, word, target
     for (const auto& block : options.interpreter_only
                                  ? std::span<const analyzer::BasicBlock>{}
                                  : std::span<const analyzer::BasicBlock>{blocks}) {
@@ -903,6 +907,17 @@ ProjectSummary generate_native_project(
                 extract_instructions(image, execution_image.memory, block);
             auto overrides =
                 block_overrides(execution_image.branch_overrides, block);
+            // nxleafblk --so-static: refuse an image whose translated code can set XER[SO].
+            if (options.so_static)
+                for (size_t i = 0; i < instructions.size(); ++i)
+                    if (ppc_sets_so(instructions[i]))
+                        so_writers.push_back(block.start + static_cast<uint32_t>(i * 4));
+            if (options.reloc_static)
+                for (const auto& [address, target] : overrides) {
+                    const uint32_t word = instructions[(address - block.start) / 4];
+                    if ((word >> 26) == 16 || (word >> 26) == 18)
+                        reloc_sites.push_back({address, word, target});
+                }
             const auto symbol = symbol_name(block.start);
             const auto unsafe =
                 external_unsafe_relocations.lower_bound(block.start);
@@ -949,6 +964,13 @@ ProjectSummary generate_native_project(
         }
     }
 
+    if (!so_writers.empty()) {
+        std::ostringstream message;
+        message << "--so-static: " << so_writers.size()
+                << " translated instruction(s) can set XER[SO] (OE forms), first at "
+                << hex32(so_writers.front()) << "; generate without --so-static";
+        throw std::runtime_error(message.str());
+    }
     if (!diagnostics.empty()) {
         std::ostringstream message;
         message << "unsupported blocks:";
@@ -974,6 +996,8 @@ ProjectSummary generate_native_project(
         }
         source.insert(0, "#include \"runtime/executor.h\"\n"
                       "#include \"runtime/patch_guard.h\"\n\n");
+        // nxleafblk --so-static: before every include, so each re-included helper copy sees it.
+        if (options.so_static) source.insert(0, "#define NWII_SO_STATIC 1\n");
         const std::string dispatcher = dispatch_name(shard);
         source += "\nextern \"C\" void " + dispatcher +
                   "(nwii::runtime::CPUContext& cpu, "
@@ -1075,6 +1099,28 @@ ProjectSummary generate_native_project(
         if (options.psq_gqr0) words += " psq_gqr0";
         if (options.leaf_blocks) words += " leaf_blocks";
         if (options.lean_chain) words += " lean_chain";
+        if (options.so_static) words += " so_static";
+        if (options.reloc_static) words += " reloc_static";
+        // nxleafblk --reloc-static: the relocated branch sites, checked once at registration.
+        if (options.reloc_static) {
+            std::string table = "namespace {\nconstexpr nwii::runtime::RelocSite kRelocSites[] = {\n";
+            for (const auto& site : reloc_sites)
+                table += "    {" + hex32(site[0]) + ", " + hex32(site[1]) + ", " + hex32(site[2]) + "},\n";
+            if (reloc_sites.empty()) table += "    {0, 0, 0},\n";
+            table += "};\n}\n\n";
+            const std::string head = "void register_recompiled_blocks(";
+            const std::string arm = "    executor.declare_patch_coverage(kPatchCoverage);\n";
+            registry.insert(registry.find(head), table);
+            registry.insert(registry.find(arm) + arm.size(),
+                            reloc_sites.empty()
+                                ? "    executor.arm_static_relocations({});\n"
+                                : "    executor.arm_static_relocations(kRelocSites);\n");
+        }
+        // nxleafblk --so-static: arm the runtime guard (anything setting XER[SO] stops the process).
+        if (options.so_static)
+            registry += "\nnamespace nwii::runtime { extern bool g_so_static; }\n"
+                        "namespace { [[maybe_unused]] const bool nwii_so_static_armed = "
+                        "(nwii::runtime::g_so_static = true); }\n";
         if (!words.empty())
             registry += "\nextern \"C\" const char nwiiu_codegen_words[] = \"" +
                         words.substr(1) + "\";\n";

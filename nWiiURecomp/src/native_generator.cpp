@@ -621,7 +621,7 @@ void emit_instruction(std::ostringstream& output, bool paired,
                       bool final,
                       const std::map<uint32_t, uint32_t>& branch_overrides,
                       bool batch_accounting = false, bool pair_span = false,
-                      int psq_gqr0 = 0, bool leaf = false) {
+                      int psq_gqr0 = 0, bool leaf = false, bool reloc_static = false) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
@@ -780,9 +780,14 @@ void emit_instruction(std::ostringstream& output, bool paired,
         if (override == branch_overrides.end()) {
             output << hex32(instruction.branch_target(address));
         } else {
+            // nxleafblk --reloc-static: the loader's target once the executor
+            // has checked every relocated word (Executor::arm_static_relocations).
+            if (reloc_static)
+                output << "(nwii::runtime::g_reloc_static_ok ? " << hex32(override->second) << " : ";
             output << "nwii::runtime::ppc::relocated_branch_target(memory, "
                    << hex32(address) << ", " << hex32(instruction.raw()) << ", "
                    << hex32(override->second) << ')';
+            if (reloc_static) output << ')';
         }
         output << ", " << instruction.bo() << ", " << instruction.bi() << ", "
                << boolean(instruction.link()) << ");\n";
@@ -794,9 +799,14 @@ void emit_instruction(std::ostringstream& output, bool paired,
         if (override == branch_overrides.end()) {
             output << hex32(instruction.branch_target(address));
         } else {
+            // nxleafblk --reloc-static: the loader's target once the executor
+            // has checked every relocated word (Executor::arm_static_relocations).
+            if (reloc_static)
+                output << "(nwii::runtime::g_reloc_static_ok ? " << hex32(override->second) << " : ";
             output << "nwii::runtime::ppc::relocated_branch_target(memory, "
                    << hex32(address) << ", " << hex32(instruction.raw()) << ", "
                    << hex32(override->second) << ')';
+            if (reloc_static) output << ')';
         }
         output << ", " << boolean(instruction.link()) << ");\n";
         return;
@@ -1483,6 +1493,8 @@ std::string generate_native(
         throw std::invalid_argument("--lean-chain needs --pinned-args");
     // nxleafblk --lean-chain: pinned-form tails (fallback-form blocks keep theirs).
     const bool lean_chain = pin_form && options->lean_chain;
+    // nxleafblk --so-static: before the includes (runtime/ppc_semantics_inl.h).
+    if (options != nullptr && options->so_static) output << "#define NWII_SO_STATIC 1\n";
     if (pin_abi) output << "#include \"runtime/pinned_args.h\"\n";
     if (fault_form) output << "#include \"runtime/fault_access.h\"\n";
     if (leaf_form) output << "#include \"runtime/leaf_access.h\"\n";
@@ -1582,7 +1594,8 @@ std::string generate_native(
                 emit_instruction(plain, paired,
                                  PpcInstruction{instructions[index]}, address,
                                  index + 1 == instructions.size(),
-                                 branch_overrides, batch);
+                                 branch_overrides, batch, false, 0, false,
+                                 options != nullptr && options->reloc_static);
                 const std::string text = plain.str();
                 if (pc2) {
                     // nxpc2: the written-out loop with the literal pc.
@@ -1605,7 +1618,8 @@ std::string generate_native(
             emit_instruction(one, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
                              branch_overrides, batch, span,
-                             psq_gqr0 ? (lean_pc ? 2 : 1) : 0, leaf_form);
+                             psq_gqr0 ? (lean_pc ? 2 : 1) : 0, leaf_form,
+                             options != nullptr && options->reloc_static);
             std::string text;
             const bool last = index + 1 == instructions.size();
             // A psq site is already in its --lean-pc form (pc in the helper

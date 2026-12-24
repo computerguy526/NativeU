@@ -35,6 +35,17 @@
 #include <unordered_map>
 
 namespace nwii::runtime {
+// nxleafblk --so-static (runtime/ppc_semantics.h).
+bool g_so_static = false;
+void so_static_violation(uint32_t pc) {
+    std::fprintf(stderr,
+                 "nwiiu: --so-static violated: XER[SO] set at pc %08X (an OE form ran); the recompiled "
+                 "code assumes SO == 0. Regenerate without --so-static.\n",
+                 pc);
+    std::fflush(stderr);
+    std::abort();
+}
+
 namespace {
 inline bool native_patch_overlap(uint32_t pc, uint32_t count) {
     return g_patch_any && range_has_patch(pc, count);
@@ -301,6 +312,29 @@ std::string uncovered_patch_message(uint32_t address) {
            "names this hook.";
 }
 } // namespace
+
+bool g_reloc_static_ok = false;
+
+bool Executor::arm_static_relocations(std::span<const RelocSite> sites) {
+    size_t bad = 0;
+    uint32_t first_bad = 0;
+    for (const RelocSite& site : sites) {
+        if (ppc::relocated_branch_target(image_.memory, site.address, site.original, site.target) !=
+            site.target) {
+            if (bad++ == 0) first_bad = site.address;
+        }
+    }
+    g_reloc_static_ok = bad == 0;
+    if (bad == 0)
+        std::fprintf(stderr, "nwiiu: reloc-static: %zu relocated branch sites checked, targets constant\n",
+                     sites.size());
+    else
+        std::fprintf(stderr,
+                     "nwiiu: reloc-static: %zu of %zu relocated branch sites differ (first %08X); "
+                     "blocks keep reading their words\n",
+                     bad, sites.size(), first_bad);
+    return g_reloc_static_ok;
+}
 
 void Executor::declare_patch_coverage(std::span<const uint32_t> addresses) {
     std::set<uint32_t> coverage(addresses.begin(), addresses.end());

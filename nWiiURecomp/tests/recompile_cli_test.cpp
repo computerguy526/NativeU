@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -366,6 +366,14 @@ int main() {
             temp.path() / "lean-bad");
         test::require(lc_bad_code != 0,
                       "--lean-chain without --pinned-args is refused: " + lc_bad_out);
+        // nxleafblk --so-static / --reloc-static: reported only when on.
+        const auto [ss_code, ss_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--pinned-args", "--so-static", "--reloc-static"},
+            temp.path() / "so-static");
+        test::require(ss_code == 0 && ss_out.find("pinned-args=on so-static=on reloc-static=on\n") != std::string::npos &&
+                          lb_out.find("so-static") == std::string::npos,
+                      "--so-static / --reloc-static reported: " + ss_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =
