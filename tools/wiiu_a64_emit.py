@@ -1116,7 +1116,11 @@ class Emit:
         self.cat = cat
         if abi:
             for r, h in sorted(self.gmap.items()):
-                if r in ABI_VOLATILE_GPR or r in (1, 2, 13) or h < 16:
+                # revD (nx): every mapped GPR, nonvolatile ones in callee-saved host registers too. HLE handlers
+                # read the whole context (Machine::call_module_entry / call_guest_callbacks snapshot it and put
+                # it back after the callback: __ghs_mtx_init heap hooks, MP tasks, OSDynLoad, h264), so the
+                # context must be exact at the call; only the reload stays limited to the volatile set.
+                if NX() or r in ABI_VOLATILE_GPR or r in (1, 2, 13) or h < 16:
                     self.a("str w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r))
             for r, h in sorted(self.fmap.items()):   # C keeps only the low half of v8-v15: every lane pair goes
                 self.a("str q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r))
@@ -2793,8 +2797,9 @@ def runtime_nx(gmap, fmap):
     load += ["    ldr q%d, [x29, #%d]" % (h, CTX["fpr"] + 16 * r) for r, h in sorted(fmap.items())]
     load += ["    ldr w26, [x29, #%d]" % CTX["lr"], "    ldr w25, [x29, #%d]" % CTX["ctr"]]
     store = [l.replace("ldr", "str") for l in load]
-    kept = ["    str w%d, [x29, #%d]" % (h, CTX["gpr"] + 4 * r) for r, h in sorted(gmap.items())
-            if not (r in ABI_VOLATILE_GPR or r in (1, 2, 13) or h < 16)]
+    # revD: the ABI bridge stores every mapped GPR before the C call, so the context is authoritative on an
+    # ext exit; storing the callee-saved copies again would undo a handler's write to a nonvolatile register
+    kept = []
     s = RUNTIME_NX.replace("\n    .text\n", "\n" + text_section() + "\n", 1)
     for k, v in (("SAVED_SP", "saved_sp"), ("BASE", "base"), ("BUDGET", "budget"), ("PC", "pc"),
                  ("REASON", "reason")):

@@ -183,6 +183,7 @@ int g_lock_calls = 0;      // per run: the first call reschedules (pc stays on t
 int g_lock_blocks = 0;
 int g_hook_hits = 0;
 int g_restores = 0;
+int g_ctx_reads = 0;
 void hook_thunk(CPUContext& c, GuestMemory&) {
     ++g_hook_hits;
     c.gpr[4] += 1000;
@@ -199,6 +200,14 @@ void setup(Executor& executor) {
                     return HleAction::reschedule;
                 }
                 c.gpr[3] ^= 0x55u;
+                return HleAction::return_to_lr;
+            });
+        } else if (imp.kind == 4) {
+            // revD: a handler that reads nonvolatile guest registers (whole-context snapshot of a synchronous
+            // callback / module entry): the context must be exact at the call, not only the ABI argument set
+            executor.register_hle(imp.pc, [](CPUContext& c, GuestMemory&) {
+                ++g_ctx_reads;
+                c.gpr[3] ^= c.gpr[28] * 3u + c.gpr[29] * 5u + c.gpr[30] * 7u + c.gpr[31] * 11u;
                 return HleAction::return_to_lr;
             });
         } else if (imp.kind == 2) {
@@ -438,6 +447,7 @@ void test_differential(bool expect_mismatch) {
     test::require(g_lock_blocks > 0 && g_lock_calls >= 0, "the lock import blocked with pc on the import");
     test::require(g_hook_hits > 0, "the patched (HLE-hooked) outside function ran after a tier leave");
     test::require(g_restores > 0, "slices continued from a savestate round trip");
+    test::require(g_ctx_reads > 0, "the import reading nonvolatile registers ran");
 }
 
 [[maybe_unused]] void test_verify(bool expect_mismatch) {
