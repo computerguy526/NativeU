@@ -1397,13 +1397,19 @@ target_include_directories(cb_ungated_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cb_ungated_unit_test COMMAND cb_ungated_test unit)
 add_test(NAME cb_ungated_order_test COMMAND cb_ungated_test order)
 add_test(NAME cb_ungated_stress_test COMMAND cb_ungated_test stress)
-# A whole-tree TSan build (-DNWIIU_TSAN=ON -DCMAKE_CXX_FLAGS=-fsanitize=thread ...) adds the negative control: the
-# job without the AX lock must be reported as a race on the AX voice table.
-option(NWIIU_TSAN "The tree is built with -fsanitize=thread: add the TSan-only negative controls" OFF)
+# NWIIU_TSAN (root CMakeLists) instruments the whole tree and adds negative controls: here the job without the AX
+# lock must be reported as a race on the AX voice table.
+# WILL_FAIL does not invert a signal, so the controls turn abort_on_error (default on macOS) off.
 if(NWIIU_TSAN)
+    # Proves the build is instrumented: a deliberate race TSan has to report (an uninstrumented binary exits 0).
+    add_executable(tsan_control_test tests/tsan_control_test.cpp)
+    target_link_libraries(tsan_control_test PRIVATE Threads::Threads)
+    add_test(NAME tsan_control_test COMMAND tsan_control_test)
+    set_tests_properties(tsan_control_test PROPERTIES WILL_FAIL TRUE
+                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:abort_on_error=0")
     add_test(NAME cb_ungated_stress_nolock_tsan_test COMMAND cb_ungated_test stress_nolock)
     set_tests_properties(cb_ungated_stress_nolock_tsan_test PROPERTIES WILL_FAIL TRUE
-                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:abort_on_error=0")
     set_tests_properties(cb_ungated_stress_test PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
 add_executable(sched_phase_test tests/sched_phase_test.cpp)
@@ -1422,7 +1428,7 @@ add_test(NAME slice_inline_stress_test COMMAND slice_inline_test stress)
 if(NWIIU_TSAN)
     add_test(NAME slice_inline_stress_racy_tsan_test COMMAND slice_inline_test stress_racy)
     set_tests_properties(slice_inline_stress_racy_tsan_test PROPERTIES WILL_FAIL TRUE
-                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:abort_on_error=0")
     set_tests_properties(slice_inline_stress_test PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
 add_executable(slice_probe_test tests/slice_probe_test.cpp)
@@ -1441,7 +1447,7 @@ add_test(NAME mem_ungated_stress_test COMMAND mem_ungated_test stress)
 if(NWIIU_TSAN)
     add_test(NAME mem_ungated_stress_noskip_tsan_test COMMAND mem_ungated_test stress_noskip)
     set_tests_properties(mem_ungated_stress_noskip_tsan_test PROPERTIES WILL_FAIL TRUE
-                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
+                         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:abort_on_error=0")
     set_tests_properties(mem_ungated_stress_test PROPERTIES ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1")
 endif()
 add_executable(gx2_gate_test tests/gx2_gate_test.cpp)
