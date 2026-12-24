@@ -273,11 +273,13 @@ def a64_fctiw(v, rn):
 class FpFormsTest(unittest.TestCase):
     def test_forms_native(self):
         for w, op in ((H._af(63, 1, 2, 3, 4, 23), "fsel"), (H._x(15, 1, 0, 2, 0, op=63), "fctiwz"),
-                      (H._x(15, 1, 0, 2, 1, op=63), "fctiwz"), (H._x(14, 1, 0, 2, 0, op=63), "fctiw"),
+                      (H._x(14, 1, 0, 2, 0, op=63), "fctiw"),
                       (H._x(26, 1, 0, 2, 0, op=63), "frsqrte"), (H._x(983, 1, 3, 4), "stfiwx")):
             i = E.decode(BASE, w)
             self.assertEqual(i.op, op)
             self.assertTrue(i.native, "%s %08x" % (op, w))
+        for w in (H._x(15, 1, 0, 2, 1, op=63), H._af(63, 1, 2, 3, 4, 23) | 1, H._x(26, 1, 0, 2, 1, op=63)):
+            self.assertFalse(E.decode(BASE, w).native)   # Rc=1: the runtime executor stops on it, helper
         st = E.decode(BASE, H._x(983, 1, 0, 4))
         self.assertEqual((st.mem, st.gr, st.fr, st.f["size"]), ("store", [4], [1], 4))
 
@@ -316,7 +318,7 @@ class FpFormsTest(unittest.TestCase):
         return E.build(image(words + [0x4E800020]), funcs_file([BASE], BASE + n), [BASE], {}, {})[4]
 
     def test_fsel_and_fctiwz_inline(self):
-        src = self._emit([H._af(63, 1, 2, 3, 4, 23), H._x(15, 5, 0, 1, 1, op=63)])
+        src = self._emit([H._af(63, 1, 2, 3, 4, 23), H._x(15, 5, 0, 1, 0, op=63)])
         body = src.split("nxa_enter:")[0]
         self.assertIn("fcsel d16,", body)
         self.assertIn(", ge", body)

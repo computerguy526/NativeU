@@ -466,8 +466,9 @@ def decode(pc, w):
     if i.op in ("rlwimi",) and f["mb"] > f["me"]:
         i.native = False
     if i.op in ("fadds", "fsubs", "fmuls", "fdivs", "fmadds", "fmsubs", "fnmadds", "fnmsubs", "fadd", "fsub", "fmul",
-                "fdiv", "fmadd", "fmsub", "fnmadd", "fnmsub", "fmr", "fneg", "fabs", "fnabs", "frsp") and f.get("rc"):
-        i.native = False   # Rc=1 FP copies FPSCR bits into CR1: helper
+                "fdiv", "fmadd", "fmsub", "fnmadd", "fnmsub", "fmr", "fneg", "fabs", "fnabs", "frsp", "fsel", "fctiw",
+                "fctiwz", "frsqrte") and f.get("rc"):
+        i.native = False   # Rc=1 FP copies FPSCR bits into CR1 (the runtime executor stops on it): helper
     if i.kind in ("cond",) and i.f.get("bo", 0) & 0x14 == 0x14:
         i.kind = "jump"
     return i
@@ -1545,8 +1546,8 @@ class Emit:
             self.a("str x%d, [x29, #%d]" % (x, CTX["fpr"] + 16 * r), "ctx")
 
     def e_fsel(self, i):
-        """fsel: ps0 = (fA >= 0.0) ? fC : fB, raw bits (NaN -> fB, -0.0 -> fC); ps1 unchanged; Rc ignored, as the
-        interpreter (no CR1 / FPSCR model)."""
+        """fsel: ps0 = (fA >= 0.0) ? fC : fB, raw bits (NaN -> fB, -0.0 -> fC); ps1 unchanged. Rc=1 stays on the
+        helper (the runtime executor stops on the FP record bit)."""
         f = i.f
         a, c, b = self.frd(f["a"], 0), self.frd(f["c"], 1), self.frd(f["b"], 2)
         self.a("fcmp %s, #0.0" % a)
@@ -1557,7 +1558,8 @@ class Emit:
     def e_fctiw(self, i):
         """fctiwz / fctiw as the interpreter: lane 0 = zero-extended int32, 0x80000000 for NaN and anything whose
         rounded value is outside [-2^31, 2^31) (both signs: the interpreter does not saturate to 0x7FFFFFFF);
-        fctiw rounds by FPSCR[RN] (0 nearest-even, 1 zero, 2 +inf, 3 -inf). ps1 unchanged, no FPSCR / CR1 effects."""
+        fctiw rounds by FPSCR[RN] (0 nearest-even, 1 zero, 2 +inf, 3 -inf). ps1 unchanged, no FPSCR effects (none
+        modelled); Rc=1 stays on the helper."""
         f = i.f
         b = self.frd(f["b"], 16)
         if i.op == "fctiw":
