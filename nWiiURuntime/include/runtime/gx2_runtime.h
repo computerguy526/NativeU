@@ -5,6 +5,7 @@
 #include <atomic>
 #include "runtime/gx2_stream_out.h"
 #include "runtime/rbr_profile.h"
+#include "runtime/draw_packet.h"
 #include "runtime/special_state.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
@@ -1078,6 +1079,10 @@ private:
     std::unique_ptr<RbrProfile> rbr_;                   // nxrbr0
     mutable std::vector<uint8_t> rbr_scratch_;          // nxrbr0: bytes of the state hash
     uint64_t rbr_last_swap_{};
+    // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify: publish the replayed command's site (drawpkt::t_site) for the
+    // renderer's packets. Recording ids come from one counter for both nxrbr0 and the packets (never reused).
+    bool site_on_{};
+    uint64_t next_rec_id_{1};
     bool query_suppress_{};                             // nxrbr0: conditional render is dropping draws
     void dl_memo_report();
     // nxL3: gx2gate kind per recordable handler (index = command - 1), for gate_big.

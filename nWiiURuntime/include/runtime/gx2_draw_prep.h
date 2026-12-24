@@ -1454,6 +1454,7 @@ public:
             if (hit) {
                 it = map_.erase(it);
                 ++stats_.invalidated;
+                ++epoch_;
             } else {
                 ++it;
             }
@@ -1462,6 +1463,7 @@ public:
     void invalidate_all() {
         stats_.invalidated += map_.size();
         map_.clear();
+        ++epoch_;
     }
     size_t size() const { return map_.size(); }
     const ShaderMemoStats& stats() const { return stats_; }
@@ -1486,6 +1488,7 @@ public:
     // their programs are written by the GX2InitFetchShaderEx HLE with scalar
     // host writes that bump nothing, and they are a few dozen words.
     void set_gen(const wgen::Map* map, bool fast, bool verify, wgen::KindCounters* counters) {
+        ++epoch_;
         gen_map_ = counters != nullptr && (fast || verify) ? map : nullptr;
         gen_fast_ = fast;
         gen_verify_ = verify;
@@ -1499,6 +1502,7 @@ public:
     // the word path. `verify` re-hashes every fetch reuse (counted in the
     // shader kind's checked / bad).
     void set_bulk(bool on, bool verify = false, wgen::KindCounters* counters = nullptr) {
+        ++epoch_;
         bulk_ = on;
         bulk_verify_ = verify;
         bulk_counters_ = counters;
@@ -1510,6 +1514,75 @@ public:
     static constexpr uint32_t kFetchProgramCap = 1024;
     // Render thread, per command (~0u = bytes are read now: sync mode).
     void set_gen_epoch(uint32_t epoch) { gen_epoch_ = epoch; }
+    // nxdrawpkt slot 1 (NWIIU_NX_DRAW_PACKET): the three entries a resolve() of `t` just used, so a draw packet can
+    // re-check them later without the map lookups. Only the fast reuse paths qualify: vs / ps on the nxgen
+    // shader kind (labelled entries), fs on the nxF3a byte memo, no verify word. Then handle_hit() is true exactly
+    // when resolve() would return these entries' stored hashes: same entries (epoch: any entry erased, replaced or
+    // relabelled moves it), program generations unchanged and known for this command, descriptor bytes (and the
+    // fetch program bytes) compared. `combined` = combine_shader_hashes of the three stored hashes.
+    struct Handle {
+        const void* e[3]{};
+        uint32_t addr[3]{};
+        uint64_t epoch{~uint64_t{0}};
+    };
+    bool handle_mode() const {
+        return gen_map_ != nullptr && gen_fast_ && !gen_verify_ && bulk_ && !bulk_verify_ && gen_map_->usable();
+    }
+    bool make_handle(const ShaderTriple& t, Handle& h, uint64_t& combined) const {
+        if (!handle_mode()) return false;
+        const uint32_t addr[3] = {t.vs, t.ps, t.fs};
+        const ShaderLayout* layout[3] = {&vs_layout, &ps_layout, &fs_layout};
+        uint64_t hash[3];
+        for (uint32_t k = 0; k < 3; ++k) {
+            const auto it = map_.find(std::pair{addr[k], k});
+            if (it == map_.end()) return false;
+            const Entry& e = it->second;
+            if (e.desc_bytes != descriptor_bytes(*layout[k]) || e.ranges[0].begin != addr[k]) return false;
+            if (k < 2 ? !e.gen_known : e.program.empty()) return false;
+            h.e[k] = &e;
+            h.addr[k] = addr[k];
+            hash[k] = e.hash;
+        }
+        h.epoch = epoch_;
+        combined = combine_shader_hashes(hash[0], hash[1], hash[2]);
+        return true;
+    }
+    template <class Mem>
+    bool handle_hit(const Mem& mem, const Handle& h) {
+        if ((h.epoch != epoch_ && !(handle_faults_ & kFaultEpoch)) || !handle_mode()) return false;
+        uint32_t reuse_bytes[2];
+        for (uint32_t k = 0; k < 2; ++k) {
+            const Entry& e = *static_cast<const Entry*>(h.e[k]);
+            const uint32_t prog_bytes = e.ranges[1].end - e.ranges[1].begin;
+            const uint32_t gen = gen_map_->range_gen(e.ranges[1].begin, prog_bytes);  // generation first
+            if (!(handle_faults_ & kFaultGen) && (gen != e.gen_prog || gen > gen_epoch_)) return false;
+            if (!(handle_faults_ & kFaultDesc) && !descriptor_equal(mem, h.addr[k], e.desc_bytes, e.desc.data()))
+                return false;
+            reuse_bytes[k] = prog_bytes;
+        }
+        if constexpr (requires { mem.live_span(uint32_t{}, uint64_t{4}); }) {
+            const Entry& f = *static_cast<const Entry*>(h.e[2]);
+            const uint8_t* desc = mem.live_span(h.addr[2], uint64_t{f.desc_bytes});
+            if (desc == nullptr || std::memcmp(desc, f.desc.data(), f.desc_bytes) != 0) return false;
+            const uint8_t* program = mem.live_span(f.ranges[1].begin, uint64_t{f.program.size()});
+            if (!(handle_faults_ & kFaultFetch) &&
+                (program == nullptr || std::memcmp(program, f.program.data(), f.program.size()) != 0))
+                return false;
+        } else {
+            return false;
+        }
+        for (uint32_t k = 0; k < 2; ++k) {
+            wgen::KindCounters::inc(gen_counters_->reuse[wgen::kShader]);
+            wgen::KindCounters::inc(gen_counters_->reuse_bytes[wgen::kShader], reuse_bytes[k]);
+        }
+        stats_.hits += 3;
+        fetch_hits_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    uint64_t epoch() const { return epoch_; }
+    // Negative controls of draw_packet_test only: each bit skips one check of handle_hit.
+    enum : uint32_t { kFaultEpoch = 1, kFaultGen = 2, kFaultDesc = 4, kFaultFetch = 8 };
+    void set_handle_faults_for_test(uint32_t mask) { handle_faults_ = mask; }
     // Descriptor bytes an entry covers: registers, size word, data word.
     static constexpr uint32_t descriptor_bytes(const ShaderLayout& l) {
         return std::max({l.regs_bytes, l.size_offset + 4, l.data_offset + 4});
@@ -1637,6 +1710,7 @@ private:
         // and the hashed program bytes are the ones at gen_prog: known for
         // this command, the range that was hashed, nothing bumped meanwhile.
         if (stats_.rehashes == rehashes) return hash;
+        ++epoch_;
         Entry& e = map_[key];
         e.gen_known = false;
         if (gen_prog <= gen_epoch_ && e.ranges[1] == program) {
@@ -1676,6 +1750,7 @@ private:
                             std::fprintf(stderr, "nxgen-mismatch kind=shader addr=%08X size=%zu fetch-bytes swap=%llu\n",
                                          e.ranges[1].begin, e.program.size(), static_cast<unsigned long long>(swap));
                         map_.erase(key);
+                        ++epoch_;
                         out = fresh;
                         return true;
                     }
@@ -1706,6 +1781,7 @@ private:
         ++stats_.rehashes;
         fetch_fresh_.fetch_add(1, std::memory_order_relaxed);
         out = e.hash;
+        ++epoch_;
         map_[key] = std::move(e);
         return true;
     }
@@ -1751,10 +1827,13 @@ private:
         e.ranges[0] = {descriptor, descriptor + l.regs_bytes +
                                        std::max(l.size_offset, l.data_offset) + 4};
         e.ranges[1] = {data, data + std::min<uint32_t>(size, 0x10000)};
+        ++epoch_;
         map_[key] = e;
         return e.hash;
     }
     std::map<std::pair<uint32_t, uint32_t>, Entry, KeyLess> map_;
+    uint64_t epoch_{};  // nxdrawpkt: moves on every change of map_ (handles go stale)
+    uint32_t handle_faults_{};
     ShaderMemoStats stats_;
     uint64_t recheck_{1};
     const wgen::Map* gen_map_{};
