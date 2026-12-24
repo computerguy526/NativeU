@@ -8,6 +8,7 @@
 #include "runtime/executor.h"
 #include "runtime/heap_chunks.h"
 #include "runtime/legacy_si.h"
+#include "runtime/mutex_thin.h"
 #include "runtime/task_wait.h"
 #include "runtime/suspend_wait.h"
 
@@ -203,6 +204,15 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     }
 
     friend struct CafeCoreinitTestAccess;
+
+    // nxmutex NWIIU_NX_MUTEX_THIN (runtime/mutex_thin.h): the fast path of one thin import, no gate held.
+    // True = handled (return through lr); false = nothing changed, call the gated handler.
+    bool thin_fast(uint8_t kind, CPUContext& cpu);
+    bool thin_enabled() const { return thin_ != nullptr; }
+    // Tests: the thin word of a mutex (mutexthin::kSlow when it has none).
+    uint64_t thin_word(uint32_t address) const;
+    // Gate held: publishes every claimed mutex (end of each gated mutex handler).
+    void thin_flush();
 
     // nustate (savestate.h): every coreinit object (heaps, sync objects,
     // alarms, OSTime base, dynload, exception callbacks).
@@ -444,6 +454,29 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     std::map<uint32_t, UnitHeap> unit_heaps_;
 std::map<uint32_t, BlockHeap> block_heaps_;
     std::map<uint32_t, MutexState> mutexes_;
+    // nxmutex: thin words (null = word off); claimed = mutexes whose word has S set and whose MutexState is
+    // the truth (published again by thin_flush).
+    std::unique_ptr<mutexthin::Table> thin_;
+    std::vector<uint32_t> thin_claimed_;
+    struct ThinRegistration {
+        CafeCoreinit* self{};
+        ThinRegistration() = default;
+        ThinRegistration(const ThinRegistration&) = delete;
+        ThinRegistration& operator=(const ThinRegistration&) = delete;
+        ~ThinRegistration() {
+            if (self == nullptr) return;
+            CafeCoreinit* expected = self;
+            mutexthin::registry().active.compare_exchange_strong(expected, nullptr);
+            mutexthin::registry().live.fetch_sub(1);
+        }
+    } thin_registration_;
+    void thin_claim(uint32_t address, MutexState& state);
+    void thin_publish(uint32_t address, std::atomic<uint64_t>& word, const MutexState& state);
+    void thin_pin(uint32_t address);
+    bool thin_pinned(uint32_t address) const;
+    void thin_merge_park_log(uint32_t thread);
+    void thin_save_sync();
+    void thin_rebuild();
 std::map<uint32_t, FastMutexState> fast_mutexes_;
     std::map<uint32_t, MessageQueueState> message_queues_;
     struct ArmedAlarm {

@@ -141,6 +141,10 @@ public:
                            [thread](const Entry& e) { return e.thread == thread; });
     }
     size_t parked_count() const { return parked_.size(); }
+    // nxmutex: some parked thread waits on an unlock of `key` (mutex_thin.h pins it to the gated path).
+    bool has_key(uint32_t key) const {
+        return std::any_of(parked_.begin(), parked_.end(), [key](const Entry& e) { return e.key == key; });
+    }
     Stats& stats() { return stats_; }
     const Stats& stats() const { return stats_; }
 

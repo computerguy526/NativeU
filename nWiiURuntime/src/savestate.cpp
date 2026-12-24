@@ -354,6 +354,8 @@ void Machine::state_io(state::Archive& ar) {
 // ---- coreinit --------------------------------------------------------------
 
 void CafeCoreinit::state_io(state::Archive& ar) {
+    // nxmutex: owner / recursion of thin mutexes live in their words; the archive sees the MutexStates.
+    if (!ar.schema() && !ar.loading()) thin_save_sync();
     ar.fields(frame_heaps_, mem1_base_, fg_base_, mem2_base_, expanded_heaps_, unit_heaps_,
               block_heaps_, mutexes_, fast_mutexes_, message_queues_, armed_alarms_,
               alarm_check_tick_, dynload_alloc_, dynload_free_, cafe_libraries_,
@@ -363,6 +365,7 @@ void CafeCoreinit::state_io(state::Archive& ar) {
               default_free_slot_, ghs_guest_heap_mutexes_, semaphores_, conds_, sleep_queues_,
               locked_cache_, wait_sequence_, home_button_menu_enabled_, dim_enabled_,
               interrupts_enabled_);
+    if (!ar.schema() && ar.loading()) thin_rebuild();
 }
 
 // ---- Cafe runtime (AX, VPAD edges, proc_ui, padscore, act, GX2) -----------

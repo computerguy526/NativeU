@@ -1621,6 +1621,18 @@ uint32_t Machine::current_thread_address() const {
     return current_->address;
 }
 
+uint32_t Machine::current_thread_address_or_zero() {
+    return current_ == nullptr ? 0 : current_->address;
+}
+
+void Machine::note_thin_lock(uint32_t mutex) {
+    if (current_ == nullptr) return;
+    auto& t = *current_;
+    for (uint8_t i = 0; i < t.thin_lock_n; ++i)
+        if (t.thin_locks[i] == mutex) return;
+    if (t.thin_lock_n < kThinLockLog) t.thin_locks[t.thin_lock_n++] = mutex;
+}
+
 uint32_t Machine::current_core_id() const {
     if (current_ == nullptr) {
         throw std::logic_error("no current Cafe thread");

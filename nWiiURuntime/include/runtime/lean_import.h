@@ -20,4 +20,6 @@ uint64_t lean_import_calls();
 uint64_t leaf_import_calls();
 // nxmemfree: copy imports this host thread ran without the gate (NWIIU_NX_MEM_UNGATED).
 uint64_t mem_ungated_calls();
+// nxmutex: thin mutex imports this host thread ran without the gate (NWIIU_NX_MUTEX_THIN).
+uint64_t mutex_thin_calls();
 } // namespace nwii::runtime
