@@ -29,6 +29,7 @@
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/tex_upload_batch.h"
 #include "runtime/so_batch.h"
+#include "runtime/draw_packet.h"
 #include <unordered_map>
 #include "runtime/latte_shader.h"
 #include "runtime/latte_so_gather.h"
@@ -71,6 +72,19 @@ namespace nwii::runtime {
 
 class WiiUGpu {
 public:
+    using PipelineKey =
+        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
+                   std::array<uint32_t, 7>>;
+    // nxdrawpkt slot 4 NWIIU_NX_DRAW_PACKET (draw_packet.h pipe_slot): the draw site's stored pipeline. Set by the
+    // renderer right before draw(); draw() consumes it for its first graphics_pipeline lookup (render thread only:
+    // the active hint is thread-local, so prewarm / async workers never see it).
+    struct PipeHint {
+        drawpkt::PipeEntry<PipelineKey, SDL_GPUGraphicsPipeline>* entry{};
+        drawpkt::SlotStats* stats{};
+        bool verify{};
+        uint32_t faults{};
+    };
+    void set_pipe_hint(const PipeHint& hint) { pipe_hint_ = hint; }
     // nxrender R2b NWIIU_NX_UNIFORM_SPARSE (Switch only): the renderer names
     // the zero hole of the next draw's stage images (unidirect::fetch_hole);
     // consumed by that draw (stream path) and cleared by every draw().
@@ -1114,6 +1128,7 @@ public:
               std::span<const Texture> sampled,
               const DrawExtras& extras = {},
               const Raster* raster = nullptr) {
+        const PipeHintScope pipe_scope(pipe_hint_);  // nxdrawpkt slot 4
         const auto t0 = timing_now();
         if (gpu_batch_mode() == 2) {
             stream_draw(key, translated, target, streams, indices,
@@ -3383,6 +3398,52 @@ private:
         uint32_t mrt_masks = 0,
         std::array<uint32_t, 7> mrt_blend = {},
         const shcache::PipelineRecord* replay = nullptr) {
+        PipeHint* hint = t_pipe_hint_;
+        if (hint == nullptr || replay != nullptr) [[likely]]
+            return graphics_pipeline_full(base_key, translated, streams, formats, raster_key, mrt_masks,
+                                          mrt_blend, replay);
+        t_pipe_hint_ = nullptr;  // the draw's first lookup only
+        std::array<uint32_t, 7> blend = mrt_blend;  // the key graphics_pipeline_full looks up
+        if (formats.size() > 1 && unpack_raster_key(raster_key)) {
+            normalize_mrt_blend(blend, mrt_masks, formats.size());
+        }
+        const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key), std::get<2>(base_key),
+                               host_format_pack(formats.data(), formats.size()), raster_key, mrt_masks, blend};
+        return drawpkt::pipe_slot(
+            *hint->entry, pkey, *hint->stats, hint->verify,
+            [&] {
+                return graphics_pipeline_full(base_key, translated, streams, formats, raster_key, mrt_masks,
+                                              mrt_blend, replay);
+            },
+            [&] { note_pipeline_use(pkey); },
+            [&] {
+                static int logged = 0;
+                if (logged++ < 24)
+                    std::fprintf(stderr, "pkt-mismatch slot=pipe what=pipeline shader=%08x%08x blend=%08x swap=%u\n",
+                                 std::get<1>(base_key), std::get<0>(base_key), std::get<2>(base_key), stage_swap_);
+            },
+            hint->faults);
+    }
+    // nxdrawpkt slot 4: the hint draw() activates for the length of the call (thread-local).
+    struct PipeHintScope {
+        PipeHint use;
+        explicit PipeHintScope(PipeHint& pending) : use(std::exchange(pending, PipeHint{})) {
+            t_pipe_hint_ = use.entry != nullptr && use.stats != nullptr ? &use : nullptr;
+        }
+        ~PipeHintScope() { t_pipe_hint_ = nullptr; }
+        PipeHintScope(const PipeHintScope&) = delete;
+        PipeHintScope& operator=(const PipeHintScope&) = delete;
+    };
+    static inline thread_local PipeHint* t_pipe_hint_ = nullptr;
+    PipeHint pipe_hint_{};  // render thread: set by the renderer, consumed by the next draw()
+    SDL_GPUGraphicsPipeline* graphics_pipeline_full(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& base_key,
+        const LatteTranslation& translated,
+        std::span<const VertexStream> streams,
+        std::span<const HostFormat> formats, uint64_t raster_key,
+        uint32_t mrt_masks,
+        std::array<uint32_t, 7> mrt_blend,
+        const shcache::PipelineRecord* replay) {
         if (formats.size() > 1 && unpack_raster_key(raster_key)) {
             normalize_mrt_blend(mrt_blend, mrt_masks, formats.size());
         }
@@ -4317,9 +4378,7 @@ private:
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
     pipeuse::UseLog pipeline_use_;  // zlists4: NWIIU_PIPELINE_USE_LOG
-    using PipelineKey =
-        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
-                   std::array<uint32_t, 7>>;
+    // (PipelineKey: public, above) emplace only, never erased or replaced while the device lives (nxdrawpkt slot 4)
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*, KeyLess> pipelines_;
     drawskip::PipelineRetry<PipelineKey> pipeline_retry_;  // NWIIU_PIPELINE_RETRY
     uint32_t skipped_clears_{};  // dropped draws that carried a depth clear

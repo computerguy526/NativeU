@@ -419,7 +419,7 @@ target_link_libraries(gx2_rbr_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_rbr_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_rbr_test COMMAND gx2_rbr_test)
 # nxdrawpkt NWIIU_NX_DRAW_PACKET: packet table, sites, ShaderMemo handles (slot 1), texture slot model (slot 2),
-# geometry lookup model (slot 3)
+# geometry lookup model (slot 3), pipeline slot (slot 4)
 add_executable(draw_packet_test tests/draw_packet_test.cpp)
 target_link_libraries(draw_packet_test PRIVATE nwiiu_runtime)
 target_include_directories(draw_packet_test PRIVATE ../nWiiUAnalyzer/tests)

@@ -142,7 +142,7 @@ struct SlotStats {
 
 struct Stats {
     uint64_t draws{}, site{};
-    SlotStats shader, tex, geom;
+    SlotStats shader, tex, geom, pipe;
     uint64_t bad_logged{};
 };
 
@@ -163,14 +163,15 @@ inline std::string report(const Stats& now, const Stats& last, uint64_t swap, do
                       d(n.uncache, l.uncache) / f, static_cast<unsigned long long>(n.checked),
                       static_cast<unsigned long long>(n.bad));
     };
-    char s1[256], s2[256], s3[256];
+    char s1[256], s2[256], s3[256], s4[256];
     slot(now.shader, last.shader, "shader", s1, sizeof s1);
     slot(now.tex, last.tex, "tex", s2, sizeof s2);
     slot(now.geom, last.geom, "geom", s3, sizeof s3);
+    slot(now.pipe, last.pipe, "pipe", s4, sizeof s4);
     std::snprintf(text, sizeof text,
-                  "pkt: swap=%llu draws/f=%.1f site/f=%.1f | %s | %s | %s | packets=%zu/%zu sweeps=%llu\n",
+                  "pkt: swap=%llu draws/f=%.1f site/f=%.1f | %s | %s | %s | %s | packets=%zu/%zu sweeps=%llu\n",
                   static_cast<unsigned long long>(swap), d(now.draws, last.draws) / f,
-                  d(now.site, last.site) / f, s1, s2, s3, packets, cap, static_cast<unsigned long long>(sweeps));
+                  d(now.site, last.site) / f, s1, s2, s3, s4, packets, cap, static_cast<unsigned long long>(sweeps));
     return text;
 }
 
@@ -491,6 +492,56 @@ auto geom_slot(R& r, GeomEntry<TEntry>& e, std::vector<uint64_t>& scratch, SlotS
     e.serial = probe.serial;
     e.epoch = r.epoch();
     return result;
+}
+
+// ---- slot 4, pipeline (raster / blend / depth state) -------------------------------------------------------------
+// The graphics pipeline WiiUGpu::graphics_pipeline returns for the draw's full pipeline key (shader hash, blend
+// word, target formats, raster key = depth / stencil / cull / colour mask / alpha-off, MRT masks and blend words,
+// depth bias), per site. The pipeline map only ever gains entries (emplace, never erased or replaced while the
+// device lives), so a pipeline once returned for a key is what every later lookup of that key returns: hit = the
+// whole key equal. Saves the pipeline mutex and the std::map walk over 7-tuple keys. A null result (async
+// compile pending, retry back-off) is never kept.
+template <class Key, class Pipe>
+struct PipeEntry {
+    bool valid{};
+    Key key{};
+    Pipe* pipe{};
+};
+enum : uint32_t { kPipeFaultKey = 1 };  // draw_packet_test only: key not compared
+
+template <class Key, class Pipe, class Full, class Used, class Mismatch>
+Pipe* pipe_slot(PipeEntry<Key, Pipe>& e, const Key& key, SlotStats& st, bool verify, Full&& full, Used&& used,
+                Mismatch&& mismatch, uint32_t faults = 0) {
+    ++st.lookups;
+    bool hit = false;
+    if (!e.valid) ++st.miss_new;
+    else if (!(faults & kPipeFaultKey) && !(e.key == key)) ++st.miss_key;
+    else hit = true;
+    if (hit) {
+        ++st.hit;
+        if (!verify) {
+            used();
+            return e.pipe;
+        }
+        ++st.checked;
+        Pipe* fresh = full();
+        if (fresh != e.pipe) {
+            ++st.bad;
+            mismatch();
+            e.valid = false;
+        }
+        return fresh;
+    }
+    Pipe* p = full();
+    if (p == nullptr) {
+        ++st.uncache;
+        e.valid = false;
+        return p;
+    }
+    e.valid = true;
+    e.key = key;
+    e.pipe = p;
+    return p;
 }
 
 }  // namespace nwii::runtime::drawpkt
