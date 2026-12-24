@@ -441,6 +441,7 @@ public:
                             live_snap_->extra() + desc_bytes, gen_bytes,
                             live_snap_->extra_offset() + desc_bytes);
                         gen_store_->set_compare(gen_cfg_.compare_max);  // nxL1 NWIIU_NX_GEN_COMPARE
+                        gen_store_->set_shift_erase(gen_cfg_.shift_erase);  // nximport NWIIU_NX_GEN_SHIFT
                         std::fprintf(stderr, "nxgen: store %zu MiB, snapshot arena %zu MiB, min %u B, compare %u B\n",
                                      gen_bytes >> 20, arena_mb, gen_cfg_.min_bytes, gen_cfg_.compare_max);
                     }
