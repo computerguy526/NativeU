@@ -5,7 +5,10 @@
 //  - slot 1 (shader): ShaderMemo handles against the uncached hash and a plain memo in a random model (notified
 //    program writes, un-notified descriptor / fetch rewrites, invalidates, unknown generations, refused spans),
 //    every draw compared with what the same memo returns without packets,
-//    and one negative control per check of handle_hit (each must produce a stale result the model catches).
+//    and one negative control per check of handle_hit (each must produce a stale result the model catches);
+//  - slot 2 (textures): drawpkt::tex_slot against a renderer-shaped model of gpu_sampled_texture in lockstep
+//    (fast and verify), and one negative control per rule (descriptor bytes, epoch, shared image, torn copy,
+//    dim, refresh on hit).
 #undef NDEBUG
 #include "runtime/cafe_runtime.h"
 #include "runtime/draw_packet.h"
@@ -407,6 +410,292 @@ void shader_negative_controls() {
         test::require(stale > 0, "a skipped check is caught by the model");
     }
 }
+// ---- slot 2: texture slot model ----------------------------------------------------------------------------------
+// A renderer-shaped model of gpu_sampled_texture's dependencies: colour targets / surface-cache entries (with a
+// validity flag that flips without an insert) / depth targets by image, layered textures for dim != 1, an RT_MIP
+// sampler, and the decoded-texture map with content refresh. Two rigs run the same events in lockstep: A through
+// drawpkt::tex_slot, B through today's path. Every result (handle, uploaded version, source) must match.
+struct MTex {
+    int handle{};
+    uint32_t version{};
+    bool operator==(const MTex&) const = default;
+};
+enum class MSrc : uint8_t { none, stat, rt, depth, layered };
+struct MValue {
+    uint32_t image{}, format{};
+};
+using MKey = std::pair<uint32_t, uint32_t>;
+using MEntry = drawpkt::TexEntry<MTex, MKey, MValue, MSrc>;
+using MProbe = drawpkt::TexProbe<MTex, MKey, MValue, MSrc>;
+
+struct Rig {
+    std::vector<uint8_t> ram = std::vector<uint8_t>(1u << 16);
+    drawpkt::CountedMap<std::map<uint32_t, int>> targets, depth;
+    drawpkt::CountedMap<std::map<uint32_t, bool>> surf;  // value = gpu_valid
+    drawpkt::CountedMap<std::map<MKey, MTex>> textures;
+    std::map<uint32_t, uint32_t> content;  // image -> guest content version
+    std::map<uint32_t, int> layered;
+    std::map<uint32_t, bool> array_flag;
+    int next_handle{1};
+    uint32_t depth_image{}, swap_no{1};
+    bool rt_mip{true}, refuse{}, refresh_on_hit{true};
+    uint32_t torn_image{};  // != 0: the next slow lookup sees the image word rewritten (guest write in between)
+    uint32_t torn_desc{};
+    MSrc last{};
+    uint64_t mismatches{};
+    uint32_t be32(uint32_t a) const {
+        return uint32_t{ram[a]} << 24 | uint32_t{ram[a + 1]} << 16 | uint32_t{ram[a + 2]} << 8 | ram[a + 3];
+    }
+    void w32(uint32_t a, uint32_t v) {
+        ram[a] = uint8_t(v >> 24), ram[a + 1] = uint8_t(v >> 16), ram[a + 2] = uint8_t(v >> 8), ram[a + 3] = uint8_t(v);
+    }
+    // R interface
+    const uint8_t* desc_bytes(uint32_t d) const { return refuse ? nullptr : ram.data() + d; }
+    const uint8_t* sampler_bytes(uint32_t a) const { return ram.data() + a; }
+    bool need_sampler(uint32_t a) const { return rt_mip && a != 0; }
+    uint64_t tex_epoch() const { return targets.inserts() + depth.inserts() + surf.inserts() + textures.erases(); }
+    uint32_t depth_image_now() const { return depth_image; }
+    uint32_t image_of(const MValue& v) const { return v.image; }
+    bool image_shared(uint32_t image) const {
+        return targets.count(image) != 0 || surf.count(image) != 0 || depth.count(image) != 0;
+    }
+    uint64_t swap() const { return swap_no; }
+    MSrc last_src() const { return last; }
+    static bool same(const MTex& a, const MTex& b) { return a == b; }
+    void mismatch(uint32_t, uint32_t, bool) { ++mismatches; }
+    void refresh(MTex& t, uint32_t image) {
+        const uint32_t v = content[image];
+        if (t.version != v) t.version = v;  // re-upload in place
+    }
+    MTex slow(uint32_t d, uint32_t sampler, MProbe& probe) {
+        if (torn_image != 0 && d == torn_desc) {  // the guest rewrites the descriptor while the lookup runs
+            w32(d + 4, torn_image);
+            torn_image = 0;
+        }
+        const uint32_t dim = be32(d);
+        MValue v{be32(d + 4), be32(d + 8)};
+        // dim != 1 takes the layered path only while a per-image flag says so (like the depth-array sources'
+        // "written" state, which changes without any insert); otherwise it falls through to the plain path
+        if (dim != 1 && array_flag[v.image]) {
+            last = MSrc::layered;
+            auto [it, fresh] = layered.try_emplace(v.image, next_handle);
+            next_handle += fresh;
+            return {it->second, content[v.image]};
+        }
+        if (const auto t = targets.find(v.image); t != targets.end()) {
+            last = MSrc::rt;
+            return {1000 + t->second, 0};
+        }
+        if (const auto t = surf.find(v.image); t != surf.end() && t->second) {
+            last = MSrc::rt;
+            return {2000, 0};
+        }
+        if (const auto t = depth.find(v.image); t != depth.end()) {
+            last = MSrc::depth;
+            return {3000 + t->second, 0};
+        }
+        if (need_sampler(sampler) && (ram[sampler] & 1) != 0) {
+            if (const auto t = targets.find(v.image + 0x1000); t != targets.end()) {
+                last = MSrc::rt;
+                return {4000 + t->second, 0};
+            }
+        }
+        last = MSrc::stat;
+        const MKey key{v.image, v.format};
+        if (const auto t = textures.find(key); t != textures.end()) {
+            probe = {true, &t->second, key, v, MSrc::stat};
+            refresh(t->second, v.image);
+            return t->second;
+        }
+        auto& created = textures.emplace(key, MTex{next_handle++, content[v.image]}).first->second;
+        return created;
+    }
+    MTex hit(MEntry& e) {
+        e.stamp = swap_no;
+        if (refresh_on_hit) refresh(*e.tex, e.value.image);
+        last = e.src;
+        return *e.tex;
+    }
+};
+// R adapter (Rig names its depth accessor apart from the field)
+struct RigSide {
+    Rig& r;
+    const uint8_t* desc_bytes(uint32_t d) const { return r.desc_bytes(d); }
+    const uint8_t* sampler_bytes(uint32_t a) const { return r.sampler_bytes(a); }
+    bool need_sampler(uint32_t a) const { return r.need_sampler(a); }
+    uint64_t tex_epoch() const { return r.tex_epoch(); }
+    uint32_t depth_image() const { return r.depth_image_now(); }
+    uint32_t image_of(const MValue& v) const { return v.image; }
+    bool image_shared(uint32_t i) const { return r.image_shared(i); }
+    uint64_t swap() const { return r.swap(); }
+    MSrc last_src() const { return r.last_src(); }
+    static bool same(const MTex& a, const MTex& b) { return a == b; }
+    void mismatch(uint32_t d, uint32_t s, bool t) { r.mismatch(d, s, t); }
+    MTex slow(uint32_t d, uint32_t s, MProbe& p) { return r.slow(d, s, p); }
+    MTex hit(MEntry& e) { return r.hit(e); }
+};
+
+struct TexModel {
+    Rig a, b;  // a = packets, b = today's path
+    std::mt19937 rng;
+    std::vector<std::vector<MEntry>> packets;
+    drawpkt::SlotStats st;
+    uint32_t faults;
+    bool verify;
+    uint64_t stale{};
+    static constexpr uint32_t kDescs = 6, kDesc0 = 0x100, kSampler0 = 0x2000;
+    // images 0-2 may become targets / surface-cache entries / depth targets, 3-7 stay plain textures
+    static constexpr uint32_t kImages[] = {0x10000, 0x20000, 0x30000, 0x40000, 0x50000, 0x60000, 0x70000, 0x80000};
+    TexModel(uint32_t seed, uint32_t f, bool v, bool refresh = true) : rng(seed), faults(f), verify(v) {
+        a.refresh_on_hit = refresh;
+        for (uint32_t i = 0; i < kDescs; ++i) {
+            const uint32_t d = kDesc0 + i * 0x100;
+            both([&](Rig& r) {
+                r.w32(d, 1);
+                r.w32(d + 4, kImages[i + 2]);
+                r.w32(d + 8, 0x1A);
+                for (uint32_t o = 12; o < drawpkt::kTexDescBytes; o += 4) r.w32(d + o, i * 977 + o);
+            });
+        }
+        packets.resize(4);
+    }
+    template <class F>
+    void both(F&& f) {
+        f(a);
+        f(b);
+    }
+    uint32_t pick(uint32_t n) { return static_cast<uint32_t>(rng() % n); }
+    void act() {  // every random draw happens here, outside both(): the rigs see the same event
+        both([](Rig& r) { r.refuse = false; });
+        const uint32_t d = kDesc0 + pick(kDescs) * 0x100;
+        const uint32_t image = kImages[pick(8)];
+        const uint32_t shared = kImages[pick(3)];
+        const uint32_t x = static_cast<uint32_t>(rng());
+        switch (pick(24)) {
+        case 0: both([&](Rig& r) { r.w32(d + 4, image); }); break;               // descriptor re-pointed (no notify)
+        case 1: both([&](Rig& r) { r.w32(d + 0x40, x); }); break;                // other descriptor word
+        case 2: both([&](Rig& r) { r.w32(d, x % 3 == 0 ? 2 : 1); }); break;       // dim
+        case 3: both([&](Rig& r) { ++r.content[image]; }); break;                 // notified content write
+        case 4: both([&](Rig& r) { r.targets.try_emplace(shared, int(x % 7)); }); break;  // a render target appears
+        case 5: both([&](Rig& r) { r.targets.erase(shared); }); break;
+        case 6: both([&](Rig& r) { r.surf.try_emplace(shared, false); }); break;  // surface-cache entry, not valid
+        case 7: both([&](Rig& r) { if (auto it = r.surf.find(shared); it != r.surf.end()) it->second = !it->second; }); break;
+        case 8: both([&](Rig& r) { r.depth.try_emplace(shared, int(x % 5)); }); break;
+        case 9: both([&](Rig& r) { r.depth.erase(shared); }); break;
+        case 10: both([&](Rig& r) {  // texture evicted (budget sweep)
+            for (auto it = r.textures.begin(); it != r.textures.end(); ++it)
+                if (it->first.first == image) { r.textures.erase(it); break; }
+        }); break;
+        case 11: both([&](Rig& r) { r.ram[kSampler0 + (x % 4) * 16] ^= 1; }); break;  // sampler LOD bit
+        case 12: both([&](Rig& r) { r.targets.try_emplace(shared + 0x1000, 1); }); break;  // a mip level target
+        case 13: both([&](Rig& r) { r.depth_image = x % 2 ? shared : 0; }); break;
+        case 14: both([&](Rig& r) { r.refuse = true; }); break;  // for this step only
+        case 16: both([&](Rig& r) { ++r.swap_no; }); break;
+        case 17: both([&](Rig& r) { r.surf.erase(shared); }); break;
+        case 18: both([&](Rig& r) { r.array_flag[image] = !r.array_flag[image]; }); break;
+        default: break;
+        }
+    }
+    void draw() {
+        for (uint32_t site = 0; site < packets.size(); ++site)
+            for (uint32_t slot = 0; slot < 3; ++slot) {
+                const uint32_t d = kDesc0 + ((site + slot) % kDescs) * 0x100;
+                const uint32_t sampler = slot == 2 ? 0 : kSampler0 + ((site + slot) % 4) * 16;
+                RigSide side{a};
+                const MTex got =
+                    drawpkt::tex_slot<RigSide, MEntry, MProbe>(side, packets[site], 32 + slot, d, sampler, st, verify, faults);
+                MProbe ignore;
+                const MTex ref = b.slow(d, sampler, ignore);
+                stale += !(got == ref) || a.last != b.last;
+            }
+    }
+    void run(uint32_t steps) {
+        for (uint32_t i = 0; i < steps; ++i) {
+            act();
+            draw();
+            draw();
+        }
+    }
+};
+
+void tex_slots() {
+    drawpkt::SlotStats total;
+    for (uint32_t seed = 1; seed <= 30; ++seed)
+        for (const bool verify : {false, true}) {
+            TexModel m(seed, 0, verify);
+            m.run(400);
+            test::require(m.stale == 0, "texture packets match today's path");
+            test::require(m.st.bad == 0 && m.a.mismatches == 0, "verify finds nothing");
+            total.lookups += m.st.lookups, total.hit += m.st.hit, total.miss_key += m.st.miss_key;
+            total.miss_epoch += m.st.miss_epoch, total.uncache += m.st.uncache, total.checked += m.st.checked;
+        }
+    std::printf("tex slots: lookups=%llu hit=%llu miss_key=%llu miss_epoch=%llu uncache=%llu checked=%llu\n",
+                static_cast<unsigned long long>(total.lookups), static_cast<unsigned long long>(total.hit),
+                static_cast<unsigned long long>(total.miss_key), static_cast<unsigned long long>(total.miss_epoch),
+                static_cast<unsigned long long>(total.uncache), static_cast<unsigned long long>(total.checked));
+    test::require(total.hit > total.lookups / 3 && total.miss_epoch > 0 && total.miss_key > 0 && total.uncache > 0,
+                  "the model exercises hits and every miss reason");
+}
+
+// A guest write between the "before" copy and the lookup's own read (live descriptor): not stored. The write
+// timing is per rig, so this one is a fixed schedule instead of the lockstep model.
+void tex_torn() {
+    for (const uint32_t faults : {0u, uint32_t{drawpkt::kTexFaultTorn}}) {
+        Rig r;
+        RigSide side{r};
+        std::vector<MEntry> packet;
+        drawpkt::SlotStats st;
+        const uint32_t d = 0x100;
+        r.w32(d, 1);
+        r.w32(d + 4, 0x10000);
+        r.w32(d + 8, 0x1A);
+        MProbe ignore;
+        r.slow(d, 0, ignore);  // both textures exist (the found path is the only stored one)
+        r.w32(d + 4, 0x20000);
+        r.slow(d, 0, ignore);
+        r.w32(d + 4, 0x10000);
+        drawpkt::tex_slot<RigSide, MEntry, MProbe>(side, packet, 32, d, 0, st, false, faults);  // stored for 0x10000
+        r.torn_image = 0x20000, r.torn_desc = d;
+        packet[0].valid = false;  // force the next draw through the slow path
+        drawpkt::tex_slot<RigSide, MEntry, MProbe>(side, packet, 32, d, 0, st, false, faults);  // reads 0x20000
+        r.w32(d + 4, 0x10000);  // the guest writes the old bytes back
+        const MTex got = drawpkt::tex_slot<RigSide, MEntry, MProbe>(side, packet, 32, d, 0, st, false, faults);
+        const MTex want = r.slow(d, 0, ignore);
+        std::printf("tex torn faults=%u: %s\n", faults, got == want ? "ok" : "stale");
+        test::require((got == want) == (faults == 0), "torn copy: not stored (control: stale)");
+    }
+}
+
+void tex_negative_controls() {
+    const struct {
+        uint32_t fault;
+        bool refresh;
+        const char* name;
+    } controls[] = {{drawpkt::kTexFaultDesc, true, "descriptor bytes"},
+                    {drawpkt::kTexFaultEpoch, true, "epoch"},
+                    {drawpkt::kTexFaultShared, true, "image shared"},
+                    {drawpkt::kTexFaultDim, true, "dim"},
+                    {0, false, "no refresh on hit"}};
+    for (const auto& c : controls) {
+        uint64_t stale = 0, bad = 0;
+        for (uint32_t seed = 1; seed <= 20 && stale == 0; ++seed) {
+            TexModel m(seed, c.fault, false, c.refresh);
+            m.run(400);
+            stale += m.stale;
+        }
+        // the same fault in verify mode: counted as bad, never served (verify returns the fresh result)
+        for (uint32_t seed = 1; seed <= 20 && bad == 0 && c.refresh; ++seed) {
+            TexModel m(seed, c.fault, true);
+            m.run(400);
+            test::require(m.stale == 0, "verify serves the fresh result");
+            bad += m.st.bad;
+        }
+        std::printf("tex negative control %s: stale=%llu verify_bad=%llu\n", c.name,
+                    static_cast<unsigned long long>(stale), static_cast<unsigned long long>(bad));
+        test::require(stale > 0, "a dropped rule is caught by the model");
+        test::require(!c.refresh || bad > 0, "verify counts it");
+    }
+}
 }  // namespace
 
 int main() {
@@ -418,6 +707,9 @@ int main() {
     sites_off();
     shader_handles();
     shader_negative_controls();
+    tex_slots();
+    tex_torn();
+    tex_negative_controls();
     std::printf("draw_packet_test: ok\n");
     return 0;
 }

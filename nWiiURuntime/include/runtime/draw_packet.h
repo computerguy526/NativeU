@@ -10,7 +10,9 @@
 // use a packet.
 #pragma once
 #include <cstddef>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -224,5 +226,121 @@ private:
     uint64_t inserts_{};
     uint64_t erases_{};
 };
+
+// ---- slot 2, textures ---------------------------------------------------------------------------------------------
+// The static-upload outcome of a texture lookup, per (site, stage slot). The renderer side (WiiURenderer::
+// pkt_texture) supplies R:
+//   const uint8_t* desc_bytes(uint32_t d)       effective descriptor bytes (kTexDescBytes), null = no single source
+//   const uint8_t* sampler_bytes(uint32_t a)    the 8 sampler bytes, null = no single source
+//   bool need_sampler(uint32_t a)               the lookup reads the sampler (RT_MIP)
+//   uint64_t tex_epoch()                        sum of the insert / erase counters the outcome depends on
+//   uint32_t depth_image()                      this draw's depth attachment image
+//   bool image_shared(uint32_t image)           a target / surface-cache entry / depth target names the image
+//   uint32_t image_of(const Value&)
+//   Texture slow(uint32_t d, uint32_t sampler, Probe& probe)   today's lookup; fills probe on the static outcome
+//   Texture hit(Entry& e)                       the fast result: LRU stamp, content refresh, source
+//   void mismatch(uint32_t d, uint32_t slot, bool texture)
+//   bool same(const Texture&, const Texture&)
+inline constexpr uint32_t kTexDescBytes = 0x9C;
+
+template <class Texture, class Key, class Value, class Src>
+struct TexEntry {
+    uint32_t slot{};
+    bool valid{};
+    uint32_t descriptor{}, sampler{};
+    std::array<uint8_t, kTexDescBytes> desc{};
+    std::array<uint8_t, 8> samp{};
+    Key key{};
+    Value value{};
+    Texture* tex{};
+    Src src{};
+    uint64_t epoch{}, stamp{};
+};
+template <class Texture, class Key, class Value, class Src>
+struct TexProbe {
+    bool ok{};
+    Texture* tex{};
+    Key key{};
+    Value value{};
+    Src src{};
+};
+// Negative controls of draw_packet_test only: each bit drops one rule.
+enum : uint32_t { kTexFaultDesc = 1, kTexFaultEpoch = 2, kTexFaultShared = 4, kTexFaultTorn = 8, kTexFaultDim = 16 };
+
+template <class R, class Entry, class Probe>
+auto tex_slot(R& r, std::vector<Entry>& list, uint32_t slot, uint32_t d, uint32_t sampler, SlotStats& st,
+              bool verify, uint32_t faults = 0) {
+    ++st.lookups;
+    Entry* e = nullptr;
+    for (auto& t : list)
+        if (t.slot == slot) e = &t;
+    const bool need_sampler = r.need_sampler(sampler);
+    const uint8_t* desc = r.desc_bytes(d);
+    const uint8_t* samp = need_sampler ? r.sampler_bytes(sampler) : nullptr;
+    bool hit = false;
+    if (e == nullptr || !e->valid) ++st.miss_new;
+    else if (e->descriptor != d || e->sampler != sampler || desc == nullptr ||
+             (!(faults & kTexFaultDesc) && std::memcmp(desc, e->desc.data(), kTexDescBytes) != 0) ||
+             (need_sampler && (samp == nullptr || std::memcmp(samp, e->samp.data(), 8) != 0)) ||
+             r.depth_image() == r.image_of(e->value))
+        ++st.miss_key;
+    else if (!(faults & kTexFaultEpoch) && e->epoch != r.tex_epoch()) ++st.miss_epoch;
+    else hit = true;
+    if (hit) {
+        ++st.hit;
+        if (!verify) return r.hit(*e);
+        ++st.checked;
+        const auto src = e->src;
+        Probe probe;
+        const auto fresh = r.slow(d, sampler, probe);
+        // after the slow path: it refreshed the stored object in place if it is the same one (the epoch rules out
+        // an erase of it in between)
+        const bool same_texture = r.same(fresh, *e->tex);
+        if (!same_texture || r.last_src() != src) {
+            ++st.bad;
+            r.mismatch(d, slot, !same_texture);
+            for (auto& t : list)
+                if (t.slot == slot) t.valid = false;
+        }
+        return fresh;
+    }
+    // Miss: today's path, then refill. The bytes are taken before and compared after (a live descriptor the guest
+    // rewrote meanwhile is not stored).
+    std::array<uint8_t, kTexDescBytes> before{};
+    std::array<uint8_t, 8> samp_before{};
+    if (desc != nullptr) std::memcpy(before.data(), desc, kTexDescBytes);
+    if (samp != nullptr) std::memcpy(samp_before.data(), samp, 8);
+    Probe probe;
+    const auto result = r.slow(d, sampler, probe);
+    if (e == nullptr) {
+        list.push_back({});
+        e = &list.back();
+        e->slot = slot;
+    }
+    e->valid = false;
+    const uint8_t* desc_after = r.desc_bytes(d);
+    const uint8_t* samp_after = need_sampler ? r.sampler_bytes(sampler) : nullptr;
+    const uint32_t dim = uint32_t{before[0]} << 24 | uint32_t{before[1]} << 16 | uint32_t{before[2]} << 8 | before[3];
+    const bool torn = desc_after == nullptr || std::memcmp(desc_after, before.data(), kTexDescBytes) != 0 ||
+                      (need_sampler && (samp_after == nullptr || std::memcmp(samp_after, samp_before.data(), 8) != 0));
+    if (!probe.ok || desc == nullptr || (need_sampler && samp == nullptr) || (torn && !(faults & kTexFaultTorn)) ||
+        (dim != 1u && !(faults & kTexFaultDim)) || r.depth_image() == r.image_of(probe.value) ||
+        (!(faults & kTexFaultShared) && r.image_shared(r.image_of(probe.value)))) {
+        ++st.uncache;
+        return result;
+    }
+    e->valid = true;
+    e->descriptor = d;
+    e->sampler = sampler;
+    e->desc = before;
+    e->samp = samp_before;
+    e->key = probe.key;
+    e->value = probe.value;
+    e->tex = probe.tex;
+    e->src = probe.src;
+    e->epoch = r.tex_epoch();
+    e->stamp = r.swap();
+    return result;
+}
 
 }  // namespace nwii::runtime::drawpkt

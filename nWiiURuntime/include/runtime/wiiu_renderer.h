@@ -340,7 +340,7 @@ public:
         // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (default off): per-site inline caches (draw_packet.h).
         if (pkt_mode_ != drawpkt::Mode::off) {
             pkt_table_.configure(envparse::count_at_least(std::getenv("NWIIU_NX_DRAW_PACKET_N"), 16, 4096));
-            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu shader=%s\n", drawpkt::mode_name(pkt_mode_),
+            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu tex=on shader=%s\n", drawpkt::mode_name(pkt_mode_),
                          pkt_table_.capacity(),
                          shader_memo_.handle_mode() ? "on"
                                                     : "idle (needs NWIIU_SHADER_MEMO + NX_GEN kind shader + "
@@ -3238,6 +3238,8 @@ private:
                 }
             }
             if (use_cached) {
+                if (pkt_probe_ != nullptr) [[unlikely]]  // nxdrawpkt slot 2: the static path, for the packet
+                    *pkt_probe_ = {true, &found->second, key, value, last_sample_src_};
                 refresh_gpu_texture(key, value, found->second);
                 if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                     std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
@@ -5842,6 +5844,79 @@ private:
         p.h = h;
         return t;
     }
+    // Slot 2, textures: the static-upload outcome of gpu_sampled_texture per (site, stage slot), without its
+    // lookups (target / alias / surface-cache / depth walks, layered and mip checks, the texture map). Kept only
+    // when the slow path ended in the decoded-texture map and no colour target, surface-cache entry or depth
+    // target names the image (then every earlier branch of that function needs a key that does not exist yet:
+    // the insert counters of those maps are the epoch; erasing cannot create one). Hit = same descriptor and
+    // sampler addresses, same effective descriptor bytes (binding copy / captured / live, as desc_read32 reads
+    // them) and sampler bytes (RT_MIP reads them), same epoch, not this draw's depth image. A hit still runs
+    // refresh_gpu_texture (content generation / signature / movie serial) and the LRU stamp (once per swap).
+    static constexpr uint32_t kPktDescBytes = drawpkt::kTexDescBytes;
+    using PktTexProbe = drawpkt::TexProbe<WiiUGpu::Texture, TextureKey, Surface, TexSource>;
+    using PktTex = drawpkt::TexEntry<WiiUGpu::Texture, TextureKey, Surface, TexSource>;
+    uint64_t pkt_tex_epoch() const {
+        return gpu_targets_.inserts() + depth_targets_.inserts() + surface_cache_.inserts() +
+               gpu_textures_.erases() + tex_preload_adopted_.inserts();
+    }
+    // The descriptor's bytes as every desc_read32 of this draw would read them, when one source covers all.
+    const uint8_t* pkt_desc_bytes(uint32_t d) const {
+        if (texture_view_ != nullptr) {
+            if (texture_view_->covers(d, kPktDescBytes)) return texture_view_->bytes.data() + (d - texture_view_->address);
+            if (texture_view_->size != 0 && d < texture_view_->address + texture_view_->size &&
+                texture_view_->address < d + kPktDescBytes)
+                return nullptr;  // partly from the copy
+        }
+        if (desc_overlay_ != nullptr) return nullptr;
+        if (const uint8_t* p = mem_.captured_span(d, kPktDescBytes)) return p;
+        return mem_.live_span(d, kPktDescBytes);
+    }
+    bool pkt_image_shared(uint32_t image) const {
+        if (const auto it = gpu_targets_.lower_bound(TargetKey{image}); it != gpu_targets_.end() && it->first[0] == image)
+            return true;
+        if (surface_cache_.has_image(image)) return true;
+        for (const auto& [key, entry] : depth_targets_)
+            if (std::get<0>(key)[0] == image) return true;
+        return false;
+    }
+    // drawpkt::tex_slot's view of this renderer.
+    struct PktTexSide {
+        WiiURenderer& r;
+        const TargetKey* output_key;
+        const uint8_t* desc_bytes(uint32_t d) const { return r.pkt_desc_bytes(d); }
+        const uint8_t* sampler_bytes(uint32_t a) const {
+            if (const uint8_t* p = r.mem_.captured_span(a, 8)) return p;
+            return r.mem_.live_span(a, 8);
+        }
+        bool need_sampler(uint32_t a) const { return r.rt_mip_on_ && a != 0; }
+        uint64_t tex_epoch() const { return r.pkt_tex_epoch(); }
+        uint32_t depth_image() const { return r.cur_depth_image_; }
+        bool image_shared(uint32_t image) const { return r.pkt_image_shared(image); }
+        static uint32_t image_of(const Surface& v) { return v.image; }
+        uint64_t swap() const { return r.swap_count_; }
+        TexSource last_src() const { return r.last_sample_src_; }
+        static bool same(const WiiUGpu::Texture& a, const WiiUGpu::Texture& b) { return a.handle == b.handle; }
+        WiiUGpu::Texture slow(uint32_t d, uint32_t sampler, PktTexProbe& probe) {
+            r.pkt_probe_ = &probe;
+            struct Clear { PktTexProbe*& p; ~Clear() { p = nullptr; } } clear{r.pkt_probe_};
+            return r.gpu_sampled_texture(d, output_key, sampler);
+        }
+        WiiUGpu::Texture hit(PktTex& e) {
+            if (e.stamp != r.swap_count_) {
+                r.gpu_texture_used_[e.key] = r.swap_count_;  // nxm4 LRU stamp, as the slow path
+                e.stamp = r.swap_count_;
+            }
+            r.refresh_gpu_texture(e.key, e.value, *e.tex);
+            r.last_sample_src_ = e.src;
+            return *e.tex;
+        }
+        void mismatch(uint32_t d, uint32_t slot, bool texture) { r.pkt_mismatch("tex", texture ? "texture" : "source", d, slot); }
+    };
+    WiiUGpu::Texture pkt_texture(uint32_t slot, uint32_t descriptor, const TargetKey* output_key, uint32_t sampler) {
+        PktTexSide side{*this, output_key};
+        return drawpkt::tex_slot<PktTexSide, PktTex, PktTexProbe>(side, pkt_cur_->p.tex, slot, descriptor, sampler,
+                                                                  pkt_stats_.tex, pkt_mode_ == drawpkt::Mode::verify);
+    }
     void pkt_report() {
         std::fputs(drawpkt::report(pkt_stats_, pkt_last_, swap_count_,
                                    static_cast<double>(swap_count_ - pkt_last_swap_), pkt_table_.size(),
@@ -6562,8 +6637,9 @@ private:
             TextureView view(texture_view_, state.vertex_bindings.get(
                 slot, state.vertex_texture_addresses[slot]));
             try {
-                vertex_sampled.push_back(gpu_sampled_texture(
-                    state.vertex_texture_addresses[slot], &output_key));
+                vertex_sampled.push_back(pkt_cur_ != nullptr
+                    ? pkt_texture(slot, state.vertex_texture_addresses[slot], &output_key, 0u)
+                    : gpu_sampled_texture(state.vertex_texture_addresses[slot], &output_key));
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     std::fprintf(stderr,
@@ -6594,11 +6670,12 @@ private:
             TextureView view(texture_view_, state.pixel_bindings.get(
                 slot, state.pixel_texture_addresses[slot]));
             try {
-                sampled.push_back(gpu_sampled_texture(
-                    state.pixel_texture_addresses[slot], &output_key,
-                    slot < state.pixel_sampler_addresses.size()
-                        ? state.pixel_sampler_addresses[slot]
-                        : 0u));
+                const uint32_t sampler_address = slot < state.pixel_sampler_addresses.size()
+                                                     ? state.pixel_sampler_addresses[slot]
+                                                     : 0u;
+                sampled.push_back(pkt_cur_ != nullptr
+                    ? pkt_texture(32 + slot, state.pixel_texture_addresses[slot], &output_key, sampler_address)
+                    : gpu_sampled_texture(state.pixel_texture_addresses[slot], &output_key, sampler_address));
                 if (component_map) {
                     capture_rt_component_map(component_maps, slot, last_sample_src_, [&] {
                         return desc_read32(state.pixel_texture_addresses[slot] + 0x84);
@@ -14171,6 +14248,7 @@ private:
     bool nx_shader_bulk_{};  // nxF3a NWIIU_NX_SHADER_BULK
     // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (draw_packet.h; render thread only, mode read at construction)
     drawpkt::Mode pkt_mode_{drawpkt::parse_mode(std::getenv("NWIIU_NX_DRAW_PACKET"))};
+    PktTexProbe* pkt_probe_{};
     struct PktPayload {
         // slot 1, shader
         bool s1{};
@@ -14178,6 +14256,8 @@ private:
         uint64_t content{};
         const LatteTranslation* translation{};
         drawprep::ShaderMemo::Handle h{};
+        // slot 2, textures (vertex slots 0-31, pixel slots 32-63)
+        std::vector<PktTex> tex;
     };
     drawpkt::Table<PktPayload> pkt_table_;
     drawpkt::Table<PktPayload>::Entry* pkt_cur_{};
@@ -14400,8 +14480,8 @@ private:
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
     progress::Overlay progress_overlay_{progress::async_overlay_enabled()};
     WiiUGpu::Texture gpu_null_texture_;
-    std::map<TargetKey, WiiUGpu::Texture, KeyLess> gpu_targets_;
-    std::map<TextureKey, WiiUGpu::Texture, KeyLess> gpu_textures_;
+    drawpkt::CountedMap<std::map<TargetKey, WiiUGpu::Texture, KeyLess>> gpu_targets_;  // nxdrawpkt: counts inserts
+    drawpkt::CountedMap<std::map<TextureKey, WiiUGpu::Texture, KeyLess>> gpu_textures_;  // nxdrawpkt: counts erases
     std::map<TextureKey, uint64_t, KeyLess> gpu_texture_used_;  // swap of last use (tex_budget_sweep)
     uint64_t tex_budget_evicted_{};
     std::map<TextureKey, GuestMips, KeyLess> guest_mips_;
@@ -14418,7 +14498,7 @@ private:
             ? std::make_unique<TextureSampleMemo>() : nullptr};
     // csplazapre NWIIU_TEX_PRELOAD state (main thread; the pool is below).
     std::map<TextureKey, uint64_t, KeyLess> tex_preload_seen_;   // announced, not yet used/adopted
-    std::map<TextureKey, TexPreloadAdopted, KeyLess> tex_preload_adopted_;  // preloaded, not yet sampled
+    drawpkt::CountedMap<std::map<TextureKey, TexPreloadAdopted, KeyLess>> tex_preload_adopted_;  // preloaded, not yet sampled
     uint64_t tex_preload_adopted_bytes_{};              // texpre-fix: their decoded bytes
     uint64_t tex_preload_queued_raw_{};                 // texpre-fix: raw snapshots in the pool
     std::vector<uint8_t> tex_preload_verify_buf_;
@@ -15033,7 +15113,7 @@ private:
     uint64_t special_clears_{}, special_unaliased_{}, special_targets_cleared_{}, special_created_{};
     unsigned special_logged_{}, special_noop_logged_{};
     std::unique_ptr<Gx2State> special_unalias_;
-    std::map<DepthMapKey, DepthEntry, KeyLess> depth_targets_;
+    drawpkt::CountedMap<std::map<DepthMapKey, DepthEntry, KeyLess>> depth_targets_;  // nxdrawpkt: counts inserts
     std::map<TargetKey, DepthClear, KeyLess> pending_depth_clears_;
     struct RasterTrace {
         uint64_t draws{}, depth{}, test{}, write{}, stencil{}, cull{},
