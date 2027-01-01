@@ -32,7 +32,7 @@ key_path = "pm4_dl"
 skip_streamout = true
 max_vs_signatures_per_program = 8
 
-# Shipped pipeline list: keys + pipeline state only, no shader data. Union of the harvested box8 runs
+# Shipped pipeline list: keys + pipeline state only, no shader data. Union of the harvested runs on an 8 GB M2 Mac
 # (park, mystery, studio, fair, extras, hub routes); grows with tools/pm_harvest_pipelines.sh
 # (PM_PROFILE=pushmo). The first launch scans the dump and builds the list behind the compile card.
 [shader_list]
@@ -54,13 +54,13 @@ NWIIU_SHADER_ASYNC_DISK_HIT = "4096"
 # on the TV picture is GamePad touch (menus, Pushmo Studio).
 NWIIU_DRC_TV_TOUCH = "1"
 # Audio follows wall time, not the swap count (as Yoshi): levels run below 60 fps on an 8 GB M2 and
-# swap-clocked audio starved the device all the time (box8 ~30 underruns per report; with these 0
+# swap-clocked audio starved the device all the time (~30 underruns per report there; with these 0
 # in play, only the multi-second load stalls remain).
 NWIIU_AUDIO_WALL_CLOCK = "1"
 NWIIU_AUDIO_CUSHION_MS = "60"
 # Expanded-heap HLE: rewrite only touched block headers, on chunked lists (identical results,
 # heap_fast_test / heap_defer_test). Without these every guest allocation rewrote every header of
-# the heap: screen loads stalled 3-5 s (box8 profile 12-31, mirror_expanded on the guest thread).
+# the heap: screen loads stalled 3-5 s (8 GB M2 profile 12-31, mirror_expanded on the guest thread).
 NWIIU_HEAP_FAST = "1"
 NWIIU_HEAP_MIRROR_DELTA = "1"
 NWIIU_HEAP_MIRROR_DEFER = "1"
@@ -68,9 +68,9 @@ NWIIU_HEAP_MIRROR_DEFER = "1"
 # macswhd-pmcs-pushmo-0102 (opt-in; the default pushmo profile is unchanged): the SWHD CPU tier, serial, as asa-swhd /
 # the Switch port. Needs the game module swhd-game.dylib next to the exe (tools/swhd_lib.sh from a swhd-base translation
 # of Cotton3.rpx, base/game-pushmo; game-derived, local only, never shipped); without it the tier logs "SWHD-CPU off"
-# and the block path runs. NOT yet at parity: box8 (8 GB M2), park-menu route (save unlocked + pad1, swaps ~4700-6900),
+# and the block path runs. NOT yet at parity: an 8 GB M2 Mac, park-menu route (save unlocked + pad1, swaps ~4700-6900),
 # same exe per pair, serial: tier 52.6 / 52.7 fps at 30.0 process CPU ms/frame vs block 55.2 at 34.3 (before the
-# import fast path: 50.8-50.9 at 32.0 vs 55.0 at 34.7; laptop 52-54 vs 56.6-59.4). Pushmo makes ~10k imports per
+# import fast path: 50.8-50.9 at 32.0 vs 55.0 at 34.7; an M4 Pro MacBook 52-54 vs 56.6-59.4). Pushmo makes ~10k imports per
 # frame and the tier's per-import cost still puts ~1.4 ms/frame more on the main guest thread (17.9 vs 16.5 ms, of
 # which GX2 draw 13.2). RT is not the cause (no-RT arm 50.2 fps); Pushmo has no [hle_hooks] rows.
 # Save states are refused while the tier runs.
