@@ -1365,6 +1365,23 @@ void test_checked_in_title_profiles_parse() {
 }
 
 // Pushmo World: the shipped list behind the compile card, and the scan that rebuilds its shaders.
+// macswhd-pmcs-pushmo-0102: pushmo-swhd (opt-in) = pushmo + the SWHD tier on one core + RT; the default pushmo
+// profile does not turn the tier on, and pushmo-swhd keeps every pushmo row (shader keys, audio, heap).
+void test_pushmo_swhd_profile() {
+    if (!title_config_present("pushmo-us-v0.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/pushmo-us-v0.toml";
+    const auto p = title_profile_vars("pushmo", path.c_str());
+    const auto sw = title_profile_vars("pushmo-swhd", path.c_str());
+    test::require(p.found && p.error.empty() && sw.found && sw.error.empty(), "pushmo-swhd parses");
+    test::require(has(sw.vars, "NWIIU_SWHD_CPU", "1") && has(sw.vars, "NWIIU_GUEST_CORES", "1") &&
+                      has(sw.vars, "NWIIU_MAC_THREAD_RT", "rt"),
+                  "pushmo-swhd: tier on, one core, RT");
+    for (const auto& [k, v] : p.vars) test::require(has(sw.vars, k.c_str(), v.c_str()), "pushmo-swhd keeps row: " + k);
+    bool tier = false;
+    for (const auto& [k, v] : p.vars) tier = tier || k == "NWIIU_SWHD_CPU";
+    test::require(!tier, "pushmo leaves the tier off");
+}
+
 void test_pushmo_shader_list() {
     if (!title_config_present("pushmo-us-v0.toml")) return;
     const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/pushmo-us-v0.toml";
@@ -1624,6 +1641,7 @@ int main() {
     test_checked_in_title_profiles_parse();
     test_pm_keeps_title_gates_off();
     test_pushmo_shader_list();
+    test_pushmo_swhd_profile();
     test_tphd();
     test_block_chain_resolves_profile_row();
     test_trig_turns();

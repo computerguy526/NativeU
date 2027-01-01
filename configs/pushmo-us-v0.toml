@@ -64,3 +64,18 @@ NWIIU_AUDIO_CUSHION_MS = "60"
 NWIIU_HEAP_FAST = "1"
 NWIIU_HEAP_MIRROR_DELTA = "1"
 NWIIU_HEAP_MIRROR_DEFER = "1"
+
+# macswhd-pmcs-pushmo-0102 (opt-in; the default pushmo profile is unchanged): the SWHD CPU tier, serial, as asa-swhd /
+# the Switch port. Needs the game module swhd-game.dylib next to the exe (tools/swhd_lib.sh from a swhd-base translation
+# of Cotton3.rpx, base/game-pushmo; game-derived, local only, never shipped); without it the tier logs "SWHD-CPU off"
+# and the block path runs. NOT yet at parity: box8 (8 GB M2), park-menu route (save unlocked + pad1, swaps ~4700-6900),
+# same exe per pair, serial: tier 52.6 / 52.7 fps at 30.0 process CPU ms/frame vs block 55.2 at 34.3 (before the
+# import fast path: 50.8-50.9 at 32.0 vs 55.0 at 34.7; laptop 52-54 vs 56.6-59.4). Pushmo makes ~10k imports per
+# frame and the tier's per-import cost still puts ~1.4 ms/frame more on the main guest thread (17.9 vs 16.5 ms, of
+# which GX2 draw 13.2). RT is not the cause (no-RT arm 50.2 fps); Pushmo has no [hle_hooks] rows.
+# Save states are refused while the tier runs.
+[env_profile.pushmo-swhd]
+base = "pushmo"
+NWIIU_GUEST_CORES = "1"
+NWIIU_SWHD_CPU = "1"
+NWIIU_MAC_THREAD_RT = "rt"
