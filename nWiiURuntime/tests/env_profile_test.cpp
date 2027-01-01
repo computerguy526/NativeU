@@ -1285,6 +1285,9 @@ void test_wwhd_rows_moved_unchanged() {
         plain.emplace_back(k, std::string_view(k) == "NWIIU_SHADER_ASYNC_DISK_HIT" ? "4096" : "1");
     }
     plain.emplace_back("NWIIU_GPU_BATCH", "2");
+    // emu-exact-0102: the OLVPARK code-patch row is only defined here (installed with NWIIU_OLVPARK=1, which no
+    // profile sets: olv_park_row_test)
+    plain.emplace_back("NWIIU_CODE_PATCH_OLVPARK", "025AC21C:4BA8F995>60000000");
     Vars fast = plain;
     for (const char* k : {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
                           "NWIIU_VTX_RANGE", "NWIIU_VTX_CACHE", "NWIIU_SYNTH_FAST",
