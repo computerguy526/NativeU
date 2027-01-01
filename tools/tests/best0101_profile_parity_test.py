@@ -66,7 +66,9 @@ class Parity(unittest.TestCase):
             self.assertIn(row, text)
 
     # Profiles a player picks on purpose (never a title's default): the only ones allowed to turn the tier on.
-    SWHD_OPT_IN = {("asa-eu-v18.toml", "asa-swhd")}
+    # next-0102: pmcs-swhd (2db9f0b6) and pushmo-swhd (23e97cd1), opt-in like asa-swhd.
+    SWHD_OPT_IN = {("asa-eu-v18.toml", "asa-swhd"), ("color-splash.toml", "pmcs-swhd"),
+                   ("pushmo-us-v0.toml", "pushmo-swhd")}
 
     def test_swhd_tier_stays_opt_in(self):
         seen = set()
