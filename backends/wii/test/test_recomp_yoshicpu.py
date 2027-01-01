@@ -390,6 +390,37 @@ class RulesTest(unittest.TestCase):
             k2 = [dform(LWZ, 7, 13, -0x7000), dform(LWZ, 3, 3, 0), 0x4E800020]
             m = self.model({0x80001000: [bl(0x80001000, 0x80003000), 0x4E800020], 0x80002000: h, 0x80003000: k2})
             self.assertTrue(m.checked(0x80001000))
+            # (review) an all-checked CALLER keeps its call lines checked (the callee alone looks clean)
+            hwg = [lis(5, 0xCD00), dform(STW, 5, 13, -0x7000), 0x4E800020]
+            ac = [dform(LWZ, 9, 13, -0x7000), dform(STW, 9, 3, 0x20), bl(0x80002008, 0x80003000), 0x4E800020]
+            lf = [dform(LWZ, 5, 3, 0x20), dform(STW, 4, 5, 0), 0x4E800020]
+            m = self.model({0x80001000: hwg, 0x80002000: ac, 0x80003000: lf})
+            self.assertIn(0x80002000, m.all_checked)
+            self.assertTrue(m.checked(0x80002008))
+            # ... and a listed caller (WII_YOSHI_HW_FUNCS: the escape hatch) too
+            plain = {0x80002000: [bl(0x80002000, 0x80003000), 0x4E800020], 0x80003000: [dform(LWZ, 5, 3, 0), 0x4E800020]}
+            self.assertFalse(self.model(plain).checked(0x80002000))
+            image = object.__new__(yoshicpu.Image)
+            image.text = {a + 4 * k: w for a, ws in plain.items() for k, w in enumerate(ws)}
+            image.data_words, image.sda = [], {13: 0x80400000, 2: 0x80500000}
+            self.assertTrue(yoshicpu.Model(image, sorted(plain), listed={0x80002000}).checked(0x80002000))
+            # (review) a hardware pointer a call returns, handed straight (or through a copy) to an inlined callee
+            getter = [lis(3, 0xCC00), 0x4E800020]
+            store = [dform(STW, 4, 3, 0), 0x4E800020]
+            direct = {0x80001000: [bl(0x80001000, 0x80002000), bl(0x80001004, 0x80003000), 0x4E800020],
+                      0x80002000: getter, 0x80003000: store}
+            self.assertTrue(self.model(direct).checked(0x80001004))
+            copied = {0x80001000: [bl(0x80001000, 0x80002000), mr(4, 3), bl(0x80001008, 0x80003000), 0x4E800020],
+                      0x80002000: getter, 0x80003000: [dform(STW, 5, 4, 0), 0x4E800020]}
+            self.assertTrue(self.model(copied).checked(0x80001008))
+            # the returned pointer overwritten before the next call: that call is not held back
+            dropped = {0x80001000: [bl(0x80001000, 0x80002000), dform(LWZ, 3, 31, 0), bl(0x80001008, 0x80003000), 0x4E800020],
+                       0x80002000: getter, 0x80003000: store}
+            self.assertFalse(self.model(dropped).checked(0x80001008))
+            # a call after a function that returns no hardware address is not held back
+            clean_get = {0x80001000: [bl(0x80001000, 0x80002000), bl(0x80001004, 0x80003000), 0x4E800020],
+                         0x80002000: [dform(LWZ, 3, 3, 0), 0x4E800020], 0x80003000: store}
+            self.assertFalse(self.model(clean_get).checked(0x80001004))
             # a callee with an rA = 0 indexed access: clean only with the indexed-zero word too
             os.environ.pop("WII_YOSHI_INDEXED_ZERO", None)
             x = {0x80001000: [bl(0x80001000, 0x80002000), 0x4E800020], 0x80002000: [xform(4, 1, 0, 3, 6), 0x4E800020]}

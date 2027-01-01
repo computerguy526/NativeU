@@ -346,6 +346,11 @@ class Model:
                 if regs and set(regs) & local and record:
                     self.local_checked.add(a2)
                 if op == 18 or w2 in (0x4E800020, 0x4E800420, 0x4E800021, 0x4E800421):
+                    if op == 18 and local and record:
+                        # (review, WII_YOSHI_INLINED) the next call or jump is reached with r3 or something made
+                        # from it still live: a callee body written on that line keeps the test (the seeds don't
+                        # carry a returned pointer: it is only followed here, not in the function's taint)
+                        self.local_checked.add(a2)
                     break
                 p = propagates(w2)
                 made = set(p[1]) if p and p[0] & local else set()
@@ -584,6 +589,11 @@ class Model:
             return True
         regs = memory_registers(w)
         if regs is None:
+            if start in self.all_checked or address in self.local_checked:
+                # (review) an all-checked or listed CALLER keeps every line of it checked, its call lines too (the
+                # list is the escape hatch for a fault the rules miss: it is reported in the caller); and so does a
+                # call that a register made from a hardware-returning call's r3 is live at (returned_taint)
+                return True
             if w >> 26 == 18 and inlined_calls():
                 # a b / bl: what the line holds is the body of the function it reaches (see inline_clean)
                 disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
