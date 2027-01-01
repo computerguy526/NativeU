@@ -214,7 +214,7 @@ struct State {
     uint64_t loop_grace_ns{2000000};
     size_t stack_bytes{8u << 20};
     bool native_rows{};
-    uint32_t step_budget{256};  // NWIIU_SWHD_STEP: instructions per normal-path step (it stops at a sentinel)
+    uint32_t step_budget{1};    // NWIIU_SWHD_STEP: instructions per normal-path step (it stops at a sentinel)
     uint32_t step_max{256};     // NWIIU_SWHD_STEP_MAX: steps double up to this while no module entry is reached
     bool parallel{};            // NWIIU_SWHD_PARALLEL=1 with parallel host workers
     bool import_quantum{true};  // NWIIU_SWHD_IMPORT_QUANTUM (default 1): a quantum also ends at an import past the deadline
@@ -478,7 +478,6 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             // (restore registers, pop the caller's frame, mtlr, blr) that returns to the caller's caller
             // (d2-w56-C: b 02D098C0 with LR 02D011EC returned to 02D0129C; resuming at 02D011EC = blr to 3F800000).
             after.pc = after.lr;
-            (void)ret;
             tf->recent[tf->recent_n++ % tf->recent.size()] = {2, after.pc, tf->cpu.lr, after.gpr[1]};
             continue;
         }
@@ -499,7 +498,6 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             yield_with(tf, 2);
             continue;
         }
-        // The time check every step once a step is a run of blocks (every 64 single-block steps).
         // Grow while the step stays local: it ended within 4 KiB of where it started, either way (a loop body's
         // forward branches count too: w51's loaded decompressor at 02BBBAD8-02BBBBC0 has one back-edge per 5
         // blocks, so back-edge-only growth never passed 2 and its load finished ~1000 frames late). A step that
@@ -510,6 +508,7 @@ void run_until(ThreadFiber* tf, uint32_t sentinel) {
             cur = std::min(cap, cur * 2);
         else
             cur = budget;
+        // The time check every step once a step is a run of blocks (every 64 single-block steps).
         if (cur > 16 || (++steps & 63u) == 0) {
             const Cpu* c = &tf->cpu;
             if (c->preempt != 0 || now_ns() >= g_slots[tf->slot].deadline.load(std::memory_order_relaxed)) {
@@ -542,7 +541,8 @@ void print_line(bool force) {
     const uint64_t t = now_ns();
     uint64_t next = s.next_line_ns.load(std::memory_order_relaxed);
     if (!force && t < next) return;
-    if (!s.next_line_ns.compare_exchange_strong(next, t + 2000000000ull, std::memory_order_relaxed)) return;
+    if (force) s.next_line_ns.store(t + 2000000000ull, std::memory_order_relaxed);  // a terminal stop always prints
+    else if (!s.next_line_ns.compare_exchange_strong(next, t + 2000000000ull, std::memory_order_relaxed)) return;
     const Stats x = sum_stats();
     std::fprintf(stderr,
                  "SWHD-CPU slices=%llu wait=%llu quantum=%llu loop=%llu imports=%llu calls=%llu interp=%llu "
