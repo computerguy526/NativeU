@@ -157,7 +157,31 @@ def yoshi_programs():
         a.word(xform(31, 6, 0, 4, 151))        # stwx r6, 0, r4: hardware
         a.blr()
 
-    return [("lr_reader", lr_reader), ("pipe_stores", pipe_stores), ("indexed_zero", indexed_zero), ("argument_pointer", argument_pointer), ("stack_slot", stack_slot),
+    def inlined_leaf(a):
+        # (boomblox-perf) f calls a small clean leaf g (SWHD writes g's body on the call's line)
+        a.enter()
+        a.branch("g", 1)
+        a.leave()
+        a.mark_end = a.at
+        a.label("g")
+        a.word(dform(LWZ, 31, 3, 0))           # lwz r31, 0(r3) (a callee-saved register set with no frame: SWHD
+        a.word(dform(STW, 31, 3, 4))           # stw r31, 4(r3)  takes g for a save / restore helper and inlines it)
+        a.blr()
+
+    def inlined_pipe_leaf(a):
+        # ... and a leaf that writes the pipe: its line must keep the test
+        a.enter()
+        a.branch("g", 1)
+        a.leave()
+        a.mark_end = a.at
+        a.label("g")
+        a.word(lis(4, 0xCC01))
+        a.word(dform(LWZ, 30, 3, 0))           # lwz r30, 0(r3)
+        a.word(dform(STW, 30, 4, -0x8000))     # stw r30, -0x8000(r4): the pipe
+        a.blr()
+
+    return [("lr_reader", lr_reader), ("pipe_stores", pipe_stores), ("indexed_zero", indexed_zero),
+            ("inlined_leaf", inlined_leaf), ("inlined_pipe_leaf", inlined_pipe_leaf), ("argument_pointer", argument_pointer), ("stack_slot", stack_slot),
             ("through_memory", through_memory), ("through_memory_listed", through_memory),
             ("stored_global", stored_global), ("data_global", data_global)]
 
@@ -313,6 +337,97 @@ class RulesTest(unittest.TestCase):
             os.environ.pop("WII_YOSHI_INDEXED_ZERO", None)
             if old is not None:
                 os.environ["WII_YOSHI_INDEXED_ZERO"] = old
+
+    def test_inlined_call_lines(self):
+        # (boomblox-perf) WII_YOSHI_INLINED=1: a b / bl whose line holds the callee's body is judged by the callee
+        def bl(frm, to, link=1):
+            return 18 << 26 | ((to - frm) & 0x03FFFFFC) | link
+        A, LEAF, HW, SEEDED, CALLS, FALL, NEXT, SAVE = (0x80001000, 0x80002000, 0x80003000, 0x80004000, 0x80005000,
+                                                        0x80006000, 0x80006008, 0x80007000)
+        targets = (LEAF, HW, SEEDED, CALLS, FALL, SAVE)
+        caller = [bl(A + 4 * k, t) for k, t in enumerate(targets)] + [bl(A + 24, LEAF + 4), bl(A + 28, A), bl(A + 32, LEAF, 0),
+                                                                    0x4E800020]
+        funcs = {
+            A: caller,
+            LEAF: [dform(LWZ, 3, 3, 0), dform(STW, 3, 4, 8), 0x4E800020],           # clean
+            HW: [lis(4, 0xCC00), dform(LWZ, 3, 4, 0x3000), 0x4E800020],             # reads a hardware register
+            SEEDED: [dform(LWZ, 3, 3, 0), 0x4E800020],                              # another caller passes hardware
+            CALLS: [dform(LWZ, 3, 3, 0), bl(CALLS + 4, LEAF), 0x4E800020],          # not a leaf
+            FALL: [dform(LWZ, 3, 3, 0), dform(LWZ, 5, 5, 0)],                       # falls into NEXT
+            NEXT: [lis(6, 0xCD00), dform(LWZ, 3, 6, 0), 0x4E800020],                # ... which is not clean
+            SAVE: [dform(STW, 30, 11, -8), dform(STW, 31, 11, -4), 0x4E800020],     # the compiler's save helper (r11)
+            0x80008000: [lis(3, 0xCC00), bl(0x80008004, SEEDED), 0x4E800020],
+        }
+        old = os.environ.pop("WII_YOSHI_INLINED", None)
+        try:
+            m = self.model(funcs)
+            for k in range(9):
+                self.assertTrue(m.checked(A + 4 * k), k)       # word off: every call line stays checked
+            for value in ("0", "", "yes"):
+                os.environ["WII_YOSHI_INLINED"] = value
+                self.assertTrue(self.model(funcs).checked(A), value)
+            os.environ["WII_YOSHI_INLINED"] = "1"
+            m = self.model(funcs)
+            self.assertFalse(m.checked(A))                      # the clean leaf
+            self.assertTrue(m.checked(A + 4))                   # hardware inside
+            self.assertTrue(m.checked(A + 8))                   # seeded by another caller
+            self.assertTrue(m.checked(A + 12))                  # a call inside
+            self.assertTrue(m.checked(A + 16))                  # falls into a function that isn't clean
+            self.assertFalse(m.checked(A + 20))                 # the save helper: r11 not tainted in the caller
+            self.assertTrue(m.checked(A + 24))                  # not an entry
+            self.assertTrue(m.checked(A + 28))                  # itself
+            self.assertFalse(m.checked(A + 32))                 # a jump to the clean leaf (tail form)
+            self.assertFalse(m.checked(LEAF))                   # the leaf's own lines as before
+            self.assertTrue(m.checked(0x80009999))              # no such instruction
+            # the save helper through r11 when the caller's r11 may be a hardware address: checked
+            tainted_caller = dict(funcs)
+            tainted_caller[A] = [lis(11, 0xCC00)] + [bl(A + 4 + 4 * k, t) for k, t in enumerate(targets)] + [0x4E800020]
+            m = self.model(tainted_caller)
+            self.assertTrue(m.checked(A + 4 + 20))              # bl SAVE
+            self.assertFalse(m.checked(A + 4))                  # bl LEAF: its bases are arguments (r3, r4)
+            # an all-checked callee
+            h = [lis(5, 0xCD00), dform(STW, 5, 13, -0x7000), 0x4E800020]
+            k2 = [dform(LWZ, 7, 13, -0x7000), dform(LWZ, 3, 3, 0), 0x4E800020]
+            m = self.model({0x80001000: [bl(0x80001000, 0x80003000), 0x4E800020], 0x80002000: h, 0x80003000: k2})
+            self.assertTrue(m.checked(0x80001000))
+            # a callee with an rA = 0 indexed access: clean only with the indexed-zero word too
+            os.environ.pop("WII_YOSHI_INDEXED_ZERO", None)
+            x = {0x80001000: [bl(0x80001000, 0x80002000), 0x4E800020], 0x80002000: [xform(4, 1, 0, 3, 6), 0x4E800020]}
+            self.assertTrue(self.model(x).checked(0x80001000))
+            os.environ["WII_YOSHI_INDEXED_ZERO"] = "1"
+            self.assertFalse(self.model(x).checked(0x80001000))
+        finally:
+            os.environ.pop("WII_YOSHI_INDEXED_ZERO", None)
+            os.environ.pop("WII_YOSHI_INLINED", None)
+            if old is not None:
+                os.environ["WII_YOSHI_INLINED"] = old
+
+    def test_transform_call_lines(self):
+        # (boomblox-perf) a call line is renamed only when it holds exactly the callee's accesses
+        bl = 18 << 26 | 0x1000 | 1
+        funcs = {0x80001000: [bl, 0x4E800020], 0x80002000: [dform(LWZ, 4, 3, 0), dform(STW, 4, 3, 4), dform(STW, 4, 1, 8),
+                                                            0x4E800020]}
+        body = "    PPC_SET_LR(c, 0x80001004u); { r4 = ld32(r3 + 0x00000000u); st32(r3 + 0x00000004u, r4); st32s(PPC_SP + 8u, r4); } /* 80001000: %08X */\n" % bl
+        more = body.replace("st32s(", "st32(r9, 0); st32s(")
+        old = os.environ.pop("WII_YOSHI_INLINED", None)
+        try:
+            counts = {"checked": 0, "unchecked": 0, "checked_other": 0}
+            self.assertEqual(yoshicpu.transform(body, self.model(funcs), counts), body)
+            self.assertEqual(counts, {"checked": 2, "unchecked": 0, "checked_other": 0})
+            os.environ["WII_YOSHI_INLINED"] = "1"
+            m = self.model(funcs)
+            self.assertEqual(m.inline_accesses(0x80002000), 2)  # the r1 store takes the stack's accessor
+            counts = {"checked": 0, "unchecked": 0, "checked_other": 0}
+            out = yoshicpu.transform(body, m, counts)
+            self.assertIn("r4 = yld32(r3 + 0x00000000u); yst32(r3 + 0x00000004u, r4); st32s(PPC_SP", out)
+            self.assertEqual(counts, {"checked": 0, "unchecked": 2, "checked_other": 0, "inline_lines": 1})
+            counts = {"checked": 0, "unchecked": 0, "checked_other": 0}
+            self.assertEqual(yoshicpu.transform(more, m, counts), more)  # one access more than the callee has
+            self.assertEqual(counts, {"checked": 3, "unchecked": 0, "checked_other": 0, "inline_other": 1})
+        finally:
+            os.environ.pop("WII_YOSHI_INLINED", None)
+            if old is not None:
+                os.environ["WII_YOSHI_INLINED"] = old
 
     def test_small_data_hardware_global(self):
         # stw of a hardware address to r13-relative global, another function loads it: all-checked
@@ -529,6 +644,68 @@ class IndexedZeroTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as f2:
                 h = swhd_tests.link_harness(f2, generated, emit_copy, starts, [start_of("indexed_zero")])
                 self.assertNotEqual(h.returncode, 0, "the taint mutant went unnoticed: " + h.stdout[-2000:])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+@unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
+class InlinedCallsTest(unittest.TestCase):
+    """(boomblox-perf) WII_YOSHI_INLINED=1 (+ the indexed-zero word): whole programs against emit.py's form."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.t = translate({"WII_YOSHI_INLINED": "1", "WII_YOSHI_INDEXED_ZERO": "1"})
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.t[0], ignore_errors=True)
+
+    def call_line(self, generated, name):
+        body = function_text(generated, start_of(name))
+        lines = [line for line in body.splitlines() if re.search(r"/\* [0-9A-F]{8}: 4[89AB][0-9A-F]{6} \*/", line)
+                 and (Y_ACCESS.search(line) or C_ACCESS.search(line))]
+        self.assertEqual(len(lines), 1, body)  # SWHD wrote the leaf's body on the call's line
+        return lines[0]
+
+    def test_classification(self):
+        r = self.t[4]
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-3000:])
+        self.assertRegex(r.stdout, r"yoshi: WII_YOSHI_INLINED=1: [1-9][0-9]* call lines")
+        clean = self.call_line(self.t[1], "inlined_leaf")
+        self.assertEqual((len(Y_ACCESS.findall(clean)), len(C_ACCESS.findall(clean))), (2, 0), clean)
+        pipe = self.call_line(self.t[1], "inlined_pipe_leaf")
+        self.assertEqual((len(Y_ACCESS.findall(pipe)), len(C_ACCESS.findall(pipe))), (0, 2), pipe)
+
+    def test_same_results_as_emit(self):
+        cases = [a for a in self.t[3] if not start_of("through_memory") <= a < start_of("through_memory") + 0x1000]
+        with tempfile.TemporaryDirectory() as folder:
+            r = swhd_tests.link_harness(folder, self.t[1], self.t[2], self.t[3], cases)
+            if r.returncode == 9:
+                r = swhd_tests.link_harness(folder, self.t[1], self.t[2], self.t[3], cases)
+            self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-2000:])
+            self.assertGreater(int(re.search(r"states compared (\d+)", r.stdout).group(1)), 30 * len(cases), r.stdout)
+
+    def test_word_off_keeps_call_lines_checked(self):
+        folder, generated, _, _, r = translate({})
+        try:
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            self.assertNotIn("WII_YOSHI_INLINED", r.stdout)
+            clean = self.call_line(generated, "inlined_leaf")
+            self.assertEqual((len(Y_ACCESS.findall(clean)), len(C_ACCESS.findall(clean))), (0, 2), clean)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_mutant_every_callee_clean(self):
+        # the word believing every callee: the pipe leaf's store goes unchecked into the closed hardware block
+        source = (TRANSLATE / "yoshicpu.py").read_text()
+        rule = "                    return not self.inline_clean(target, start)\n"
+        self.assertEqual(source.count(rule), 1)
+        folder, generated, emit_copy, starts, r = translate({"WII_YOSHI_INLINED": "1"}, source.replace(rule, "                    return False\n"))
+        try:
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            with tempfile.TemporaryDirectory() as f2:
+                h = swhd_tests.link_harness(f2, generated, emit_copy, starts, [start_of("inlined_pipe_leaf")])
+                self.assertNotEqual(h.returncode, 0, "the clean-callee mutant went unnoticed: " + h.stdout[-2000:])
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 

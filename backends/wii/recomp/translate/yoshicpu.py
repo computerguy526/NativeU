@@ -23,7 +23,13 @@ the write-gather pipe at 0xCC008000, the picture memory at 0xC8000000), so swhd_
 An access through a register the rules mark, or from address zero (rA = 0), keeps the checked accessor (the same
 cpu.h path: pipe_append, hw_read, hw_write; WII_YOSHI_INDEXED_ZERO=1, default off (boomblox-perf): an INDEXED form
 with rA = 0 has the address rB alone, so it is judged by rB like any other base; a vector library's
-`psq_lx f, 0, rB` / `psq_stx` at offset 0 of every vector then goes unchecked as its `psq_l f, 8(rB)` twin does); every other one becomes runtime/swhd/yoshi_mem.h's unchecked yld / yst
+`psq_lx f, 0, rB` / `psq_stx` at offset 0 of every vector then goes unchecked as its `psq_l f, 8(rB)` twin does;
+WII_YOSHI_INLINED=1, default off (boomblox-perf): SWHD writes a small leaf's body, and the compiler's _savegpr /
+_restgpr helpers, on the line of the `bl` / `b` that reaches them, so the line's instruction is a branch and every
+access on it stayed checked (Boom Blox: 57,290 of the 91,273 checked accesses). With the word such a line is
+unchecked when the callee is clean (Model.inline_clean): an entry, not all-checked, no call inside, every load and
+store of it (and of the functions it falls or jumps into) unchecked by the rules above, and no base register of
+it outside r3-r10 / r1 / r2 / r13 tainted in the CALLER (the seeds carry only the arguments)); every other one becomes runtime/swhd/yoshi_mem.h's unchecked yld / yst
 (window + masked address, no test). The mask stays: Yoshi's unmasked form needs the 0x80/0xC0/0x00 quarters mapped
 onto the same memory, which a plain Horizon NRO can't do. An unchecked access that does reach the hardware hits the
 window's unmapped hardware block: on the Switch a crash (the runtime refuses to start a yoshi title unless that block
@@ -48,6 +54,12 @@ MUTANT = os.environ.get("WII_YOSHI_MUTANT", "")
 
 def active():
     return os.environ.get("WII_CPU_MODEL", "") == "yoshi"
+
+
+def inlined_calls():
+    """WII_YOSHI_INLINED=1: the accesses of a callee whose body the translator wrote on the call's own line (a small
+    leaf, the compiler's register save / restore helpers) are judged by the callee's instructions, not kept checked."""
+    return os.environ.get("WII_YOSHI_INLINED", "0") == "1"
 
 
 def indexed_zero():
@@ -261,6 +273,7 @@ class Model:
                 print("yoshi: listed %08X is in no function" % a)
         self.hw_globals_data = {a for a, w in image.data_words if is_hardware(w) and w >> 28 in (0x0, 0xC)}
         self.hw_globals_stored = set()
+        self.inline_known = {}
         self.solve()
 
     def function_taint(self, start, seeded=True):
@@ -496,15 +509,63 @@ class Model:
             for a, _ in self.bodies[start]:
                 self.function_of[a] = start
 
-    def checked(self, address):
-        """True when the access at `address` keeps the hardware test."""
-        w = self.image.text.get(address)
-        start = self.function_of.get(address)
-        if w is None or start is None:
-            return True
-        regs = memory_registers(w)
-        if regs is None:
-            return True
+    def inline_clean(self, target, caller):
+        """WII_YOSHI_INLINED: may the accesses of `target`'s body, written on a call line of `caller`, go unchecked?
+        Conservative: the callee must be an entry, and it and every function it falls or jumps into (at most 40)
+        must be free of calls, of all-checked marks and of checked accesses; a base register the seeds don't carry
+        (anything but the arguments r3-r10, the stack and the small-data bases) must not be tainted in the caller."""
+        key = (target, caller)
+        known = self.inline_known.get(key)
+        if known is not None:
+            return known
+        caller_taint = self.taint.get(caller, set())
+        seen, work, clean = set(), [target], True
+        while work and clean:
+            s = work.pop()
+            if s in seen:
+                continue
+            seen.add(s)
+            if s not in self.bodies or s in self.all_checked or len(seen) > 40:
+                clean = False
+                break
+            for a, w in self.bodies[s]:
+                op = w >> 26
+                if (op == 18 and w & 1) or (op == 16 and w & 1) or w in (0x4E800421, 0x4E800021):
+                    clean = False  # a call inside: not a leaf (its line could carry another body)
+                    break
+                regs = memory_registers(w)
+                if regs is None:
+                    continue
+                if self.access_checked(s, a, regs):
+                    clean = False
+                    break
+                bases = set(regs[1:]) if regs[0] == 0 else set(regs)  # rA = 0 is the number 0, not r0
+                if (bases - set(range(3, 11)) - {1, 2, 13}) & caller_taint:
+                    clean = False
+                    break
+            work.extend(self.continues.get(s, ()))
+        self.inline_known[key] = clean
+        return clean
+
+    def inline_accesses(self, target):
+        """How many accessors the body of `target` (with what it falls or jumps into) puts on a call line: its loads
+        and stores not based on r1 (those take the stack's own accessors). transform() asks the line for exactly
+        this many before it believes the line is that body."""
+        seen, work, n = set(), [target], 0
+        while work:
+            s = work.pop()
+            if s in seen or s not in self.bodies:
+                continue
+            seen.add(s)
+            for _, w in self.bodies[s]:
+                regs = memory_registers(w)
+                if regs is not None and regs[0] != 1:
+                    n += 1
+            work.extend(self.continues.get(s, ()))
+        return n
+
+    def access_checked(self, start, address, regs):
+        """The rules for one load or store (regs: memory_registers of it) of function `start`."""
         if start in self.all_checked or address in self.local_checked:
             return True
         if regs[0] == 0:
@@ -514,6 +575,23 @@ class Model:
                 return True
             return regs[1] in self.taint[start]
         return bool(set(regs) & self.taint[start])
+
+    def checked(self, address):
+        """True when the access at `address` keeps the hardware test."""
+        w = self.image.text.get(address)
+        start = self.function_of.get(address)
+        if w is None or start is None:
+            return True
+        regs = memory_registers(w)
+        if regs is None:
+            if w >> 26 == 18 and inlined_calls():
+                # a b / bl: what the line holds is the body of the function it reaches (see inline_clean)
+                disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+                target = (disp if w & 2 else address + disp) & 0xFFFFFFFF
+                if target != start and target in self.bodies:
+                    return not self.inline_clean(target, start)
+            return True
+        return self.access_checked(start, address, regs)
 
 
 _LINE = re.compile(r"/\* ([0-9A-F]{8}): ([0-9A-F]{8}) \*/\s*$")
@@ -536,7 +614,18 @@ def transform(text, model, counts):
         m = _LINE.search(line)
         if m and _ACCESS.search(line):
             a = int(m.group(1), 16)
-            if model.checked(a):
+            w = int(m.group(2), 16)
+            keep = model.checked(a)
+            if not keep and w >> 26 == 18:
+                # (WII_YOSHI_INLINED) a call line: only when it holds exactly the callee's accesses, no more, no fewer
+                disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+                target = (disp if w & 2 else a + disp) & 0xFFFFFFFF
+                if len(_ACCESS.findall(line)) != model.inline_accesses(target):
+                    keep = True
+                    counts["inline_other"] = counts.get("inline_other", 0) + 1
+                else:
+                    counts["inline_lines"] = counts.get("inline_lines", 0) + 1
+            if keep:
                 counts["checked"] += len(_ACCESS.findall(line))
             else:
                 n = len(_ACCESS.findall(line))
@@ -692,6 +781,9 @@ def apply(generated, dol_bytes, entries, hooks=()):
             "%08X" % model.image.sda[2] if model.image.sda[2] is not None else "?"),
     ]
     lines.append("yoshi: sub-words: %s" % (" ".join(w[len("WII_YOSHI_"):].lower() for w in words) or "none"))
+    if inlined_calls():
+        lines.append("yoshi: WII_YOSHI_INLINED=1: %d call lines holding a clean callee's body unchecked, %d kept checked "
+                     "(not exactly the callee's accesses)" % (counts.get("inline_lines", 0), counts.get("inline_other", 0)))
     if indexed_zero():
         lines.append("yoshi: WII_YOSHI_INDEXED_ZERO=1: indexed accesses with rA = 0 judged by rB")
     if "WII_YOSHI_NO_LR" in words:
