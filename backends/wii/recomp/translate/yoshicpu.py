@@ -21,7 +21,9 @@ the write-gather pipe at 0xCC008000, the picture memory at 0xC8000000), so swhd_
     (yoshi verify runs on the Mac log them: the fault handler does them through hw_read / hw_write and names the
     function).
 An access through a register the rules mark, or from address zero (rA = 0), keeps the checked accessor (the same
-cpu.h path: pipe_append, hw_read, hw_write); every other one becomes runtime/swhd/yoshi_mem.h's unchecked yld / yst
+cpu.h path: pipe_append, hw_read, hw_write; WII_YOSHI_INDEXED_ZERO=1, default off (boomblox-perf): an INDEXED form
+with rA = 0 has the address rB alone, so it is judged by rB like any other base; a vector library's
+`psq_lx f, 0, rB` / `psq_stx` at offset 0 of every vector then goes unchecked as its `psq_l f, 8(rB)` twin does); every other one becomes runtime/swhd/yoshi_mem.h's unchecked yld / yst
 (window + masked address, no test). The mask stays: Yoshi's unmasked form needs the 0x80/0xC0/0x00 quarters mapped
 onto the same memory, which a plain Horizon NRO can't do. An unchecked access that does reach the hardware hits the
 window's unmapped hardware block: on the Switch a crash (the runtime refuses to start a yoshi title unless that block
@@ -46,6 +48,11 @@ MUTANT = os.environ.get("WII_YOSHI_MUTANT", "")
 
 def active():
     return os.environ.get("WII_CPU_MODEL", "") == "yoshi"
+
+
+def indexed_zero():
+    """WII_YOSHI_INDEXED_ZERO=1: an indexed access with rA = 0 (address = rB) is judged by rB's taint, not kept checked."""
+    return os.environ.get("WII_YOSHI_INDEXED_ZERO", "0") == "1"
 
 
 def drop_codegen2_words():
@@ -498,8 +505,14 @@ class Model:
         regs = memory_registers(w)
         if regs is None:
             return True
-        if start in self.all_checked or regs[0] == 0 or address in self.local_checked:
+        if start in self.all_checked or address in self.local_checked:
             return True
+        if regs[0] == 0:
+            # rA = 0 is the number 0. A D-form is then an absolute address: checked. An indexed form's address is rB
+            # alone: with the word, rB's taint decides (r0 the register can't be rB's stand-in here: regs[1] is rB).
+            if len(regs) != 2 or not indexed_zero():
+                return True
+            return regs[1] in self.taint[start]
         return bool(set(regs) & self.taint[start])
 
 
@@ -679,6 +692,8 @@ def apply(generated, dol_bytes, entries, hooks=()):
             "%08X" % model.image.sda[2] if model.image.sda[2] is not None else "?"),
     ]
     lines.append("yoshi: sub-words: %s" % (" ".join(w[len("WII_YOSHI_"):].lower() for w in words) or "none"))
+    if indexed_zero():
+        lines.append("yoshi: WII_YOSHI_INDEXED_ZERO=1: indexed accesses with rA = 0 judged by rB")
     if "WII_YOSHI_NO_LR" in words:
         lines.append("yoshi: return address stores kept %d, left out %d (%d functions read LR as data)" % (
             counts["lr_kept"], counts["lr_elided"], len(readers)))

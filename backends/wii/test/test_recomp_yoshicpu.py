@@ -53,6 +53,10 @@ def mr(a, s):
     return 31 << 26 | s << 21 | a << 16 | s << 11 | 444 << 1
 
 
+def xform(op, t, a, b, xo):
+    return op << 26 | t << 21 | a << 16 | b << 11 | xo << 1
+
+
 LWZ, STW, LFS, STFS = 32, 36, 48, 52
 
 
@@ -140,7 +144,20 @@ def yoshi_programs():
         a.word(0x7C6802A6)                     # mflr r3
         a.blr()
 
-    return [("lr_reader", lr_reader), ("pipe_stores", pipe_stores), ("argument_pointer", argument_pointer), ("stack_slot", stack_slot),
+    def indexed_zero(a):
+        # (boomblox-perf) indexed forms with rA = 0: the address is rB alone. Memory through r3 (a vector library's
+        # psq_lx f, 0, r at offset 0), then the write-gather pipe through r4: that one must keep the test.
+        a.word(xform(4, 1, 0, 3, 7))           # psq_stx f1, 0, r3, 0, 0
+        a.word(xform(4, 2, 0, 3, 6))           # psq_lx f2, 0, r3, 0, 0
+        a.word(xform(31, 6, 0, 3, 23))         # lwzx r6, 0, r3
+        a.word(dform(STW, 6, 3, 8))            # stw r6, 8(r3)
+        a.word(xform(31, 6, 0, 3, 151))        # stwx r6, 0, r3
+        a.word(lis(4, 0xCC01))
+        a.word(14 << 26 | 4 << 21 | 4 << 16 | 0x8000)  # addi r4, r4, -0x8000: the pipe
+        a.word(xform(31, 6, 0, 4, 151))        # stwx r6, 0, r4: hardware
+        a.blr()
+
+    return [("lr_reader", lr_reader), ("pipe_stores", pipe_stores), ("indexed_zero", indexed_zero), ("argument_pointer", argument_pointer), ("stack_slot", stack_slot),
             ("through_memory", through_memory), ("through_memory_listed", through_memory),
             ("stored_global", stored_global), ("data_global", data_global)]
 
@@ -251,6 +268,37 @@ class RulesTest(unittest.TestCase):
     def test_absolute_zero_base_is_checked(self):
         m = self.model({0x80001000: [dform(LWZ, 3, 0, 0x100), 0x4E800020]})
         self.assertTrue(m.checked(0x80001000))
+
+    def test_indexed_zero_base(self):
+        # (boomblox-perf) rA = 0 in an indexed form: checked without the word; with it, rB's taint decides
+        f = [xform(4, 1, 0, 3, 6), xform(31, 6, 0, 3, 23), lis(4, 0xCC01), xform(31, 6, 0, 4, 151), xform(4, 1, 0, 4, 7),
+             dform(LWZ, 3, 0, 0x100), 0x4E800020]
+        psq_lx, lwzx, stwx_hw, psq_stx_hw, absolute = 0x80001000, 0x80001004, 0x8000100C, 0x80001010, 0x80001014
+        old = os.environ.pop("WII_YOSHI_INDEXED_ZERO", None)
+        try:
+            m = self.model({0x80001000: f})
+            for a in (psq_lx, lwzx, stwx_hw, psq_stx_hw, absolute):
+                self.assertTrue(m.checked(a), "%08X" % a)
+            for value in ("0", "", "2", "on"):  # only "1" is the word
+                os.environ["WII_YOSHI_INDEXED_ZERO"] = value
+                self.assertTrue(m.checked(psq_lx), value)
+            os.environ["WII_YOSHI_INDEXED_ZERO"] = "1"
+            self.assertFalse(m.checked(psq_lx))
+            self.assertFalse(m.checked(lwzx))
+            self.assertTrue(m.checked(stwx_hw))      # rB tainted
+            self.assertTrue(m.checked(psq_stx_hw))
+            self.assertTrue(m.checked(absolute))     # a D-form from 0 is an absolute address: always checked
+            # rB = r0 the register, tainted: checked (regs[1] is the register, not the number)
+            g = [lis(0, 0xCC00), xform(31, 6, 0, 0, 23), 0x4E800020]
+            self.assertTrue(self.model({0x80001000: g}).checked(0x80001004))
+            # an all-checked function stays all-checked
+            h = [lis(5, 0xCD00), dform(STW, 5, 13, -0x7000), 0x4E800020]
+            k = [dform(LWZ, 7, 13, -0x7000), xform(4, 1, 0, 3, 6), 0x4E800020]
+            self.assertTrue(self.model({0x80001000: h, 0x80002000: k}).checked(0x80002004))
+        finally:
+            os.environ.pop("WII_YOSHI_INDEXED_ZERO", None)
+            if old is not None:
+                os.environ["WII_YOSHI_INDEXED_ZERO"] = old
 
     def test_small_data_hardware_global(self):
         # stw of a hardware address to r13-relative global, another function loads it: all-checked
@@ -411,6 +459,64 @@ class ProgramsTest(unittest.TestCase):
             r = swhd_tests.link_harness(folder, self.t[1], self.t[2], self.t[3], [start_of("pipe_stores")],
                                         extra=["-DYOSHI_MASK=0xffffffffu"])
             self.assertNotEqual(r.returncode, 0, "the mask mutant went unnoticed: " + r.stdout[-2000:])
+
+
+@unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
+class IndexedZeroTest(unittest.TestCase):
+    """(boomblox-perf) WII_YOSHI_INDEXED_ZERO=1: whole programs, state by state against emit.py's form."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.t = translate({"WII_YOSHI_INDEXED_ZERO": "1"})
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.t[0], ignore_errors=True)
+
+    def test_classification(self):
+        r = self.t[4]
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-3000:])
+        self.assertIn("yoshi: WII_YOSHI_INDEXED_ZERO=1", r.stdout)
+        body = function_text(self.t[1], start_of("indexed_zero"))
+        self.assertEqual(len(Y_ACCESS.findall(body)), 5, body)  # psq_stx, psq_lx, lwzx, stw, stwx through r3
+        self.assertEqual(len(C_ACCESS.findall(body)), 1, body)  # the pipe store through r4
+        pipe_line = next(line for line in body.splitlines() if "7CC0212E" in line)
+        self.assertEqual(len(C_ACCESS.findall(pipe_line)), 1, pipe_line)
+        self.assertEqual(len(Y_ACCESS.findall(pipe_line)), 0, pipe_line)
+
+    def test_same_results_as_emit(self):
+        cases = [a for a in self.t[3] if not start_of("through_memory") <= a < start_of("through_memory") + 0x1000]
+        with tempfile.TemporaryDirectory() as folder:
+            r = swhd_tests.link_harness(folder, self.t[1], self.t[2], self.t[3], cases)
+            if r.returncode == 9:
+                r = swhd_tests.link_harness(folder, self.t[1], self.t[2], self.t[3], cases)
+            self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-2000:])
+            self.assertGreater(int(re.search(r"states compared (\d+)", r.stdout).group(1)), 30 * len(cases), r.stdout)
+
+    def test_word_off_keeps_them_checked(self):
+        folder, generated, _, _, r = translate({})
+        try:
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            self.assertNotIn("INDEXED_ZERO", r.stdout)
+            body = function_text(generated, start_of("indexed_zero"))
+            self.assertEqual(len(Y_ACCESS.findall(body)), 1, body)  # only the D-form stw
+            self.assertEqual(len(C_ACCESS.findall(body)), 5, body)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_mutant_taint_ignored(self):
+        # the word without rB's taint: the pipe store goes unchecked into the closed hardware block
+        source = (TRANSLATE / "yoshicpu.py").read_text()
+        rule = "            return regs[1] in self.taint[start]\n"
+        self.assertEqual(source.count(rule), 1)
+        folder, generated, emit_copy, starts, r = translate({"WII_YOSHI_INDEXED_ZERO": "1"}, source.replace(rule, "            return False\n"))
+        try:
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            with tempfile.TemporaryDirectory() as f2:
+                h = swhd_tests.link_harness(f2, generated, emit_copy, starts, [start_of("indexed_zero")])
+                self.assertNotEqual(h.returncode, 0, "the taint mutant went unnoticed: " + h.stdout[-2000:])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 @unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
