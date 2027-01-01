@@ -93,3 +93,17 @@ NWIIU_SLICE_SLACK = "64"
 NWIIU_AUDIO_WALL_CLOCK = "0"
 NWIIU_SCAN_GUEST_SKIP = "1"
 NWIIU_H264_PREWARM = "0"
+
+# macswhd-pmcs-pushmo-0102 (opt-in; the default color-splash-fast profile is unchanged): the SWHD CPU tier, serial, as
+# asa-swhd / the Switch port. Needs the game module swhd-game.dylib next to the exe (tools/swhd_lib.sh from a swhd-base
+# translation of main.rpx; game-derived, local only, never shipped); without it the tier logs "SWHD-CPU off" and the
+# block path runs. b1, Port Prisma route (save-prisma + pad prisma6, exit swap 1960), same exe, serial, cold cache:
+# tier 4/4 to the dock, 0 live compiles, 29.9 fps in every run; block 3/3, 26.4-29.9 fps. Process CPU ms/frame at
+# swaps ~1330-1780: tier 28.9 / 21.1, block 28.6 / 31.3 / 21.2 (parity: Color Splash's guest time is mostly GX2 draw
+# HLE, c0+c1+c2 ~11-15 ms either way; the translated code itself is a small share).
+# Save states are refused while the tier runs.
+[env_profile.pmcs-swhd]
+base = "color-splash-fast"
+NWIIU_GUEST_CORES = "1"
+NWIIU_SWHD_CPU = "1"
+NWIIU_MAC_THREAD_RT = "rt"

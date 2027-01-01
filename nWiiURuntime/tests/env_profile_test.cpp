@@ -1123,6 +1123,24 @@ void test_color_splash_nx_profile() {
     test::require(has(nx.vars, "NWIIU_SWAP_PACE", "1"), "color-splash-nx is paced");
 }
 
+// macswhd-pmcs-pushmo-0102: pmcs-swhd (opt-in) = color-splash-fast + the SWHD tier on one core + RT; the default
+// color-splash-fast profile does not turn the tier on, and pmcs-swhd keeps every color-splash-fast row (shader keys).
+void test_pmcs_swhd_profile() {
+    if (!title_config_present("color-splash.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/color-splash.toml";
+    const auto sw = title_profile_vars("pmcs-swhd", path.c_str());
+    test::require(sw.found && sw.error.empty(), "pmcs-swhd parses");
+    test::require(has(sw.vars, "NWIIU_SWHD_CPU", "1") && has(sw.vars, "NWIIU_GUEST_CORES", "1") &&
+                      has(sw.vars, "NWIIU_MAC_THREAD_RT", "rt"),
+                  "pmcs-swhd: tier on, one core, RT");
+    for (const auto& [k, v] : builtin_profile_vars("color-splash-fast"))
+        test::require(has(sw.vars, k.c_str(), v.c_str()), "pmcs-swhd keeps row: " + k);
+    const auto fast = builtin_profile_vars("color-splash-fast");
+    bool tier = false;
+    for (const auto& [k, v] : fast) tier = tier || k == "NWIIU_SWHD_CPU";
+    test::require(!tier, "color-splash-fast leaves the tier off");
+}
+
 // wp12: unpaced play is harvest-only. No built-in profile and no shipped title config (every
 // [env_profile.*] of every configs/**/*.toml) sets NWIIU_HARVEST_UNPACED or NWIIU_SWAP_PACE=0, so
 // a shipped app can never run the game faster than real time.
@@ -1631,6 +1649,7 @@ int main() {
     test_yoshi_fast_profile();
     test_yoshi_nx_profile();
     test_color_splash_nx_profile();
+    test_pmcs_swhd_profile();
     test_bringup_fast_template();
     test_no_shipped_unpaced_profile();
     test_color_splash();
