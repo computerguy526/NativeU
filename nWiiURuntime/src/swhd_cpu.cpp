@@ -323,9 +323,8 @@ void print_recent(const ThreadFiber* tf, unsigned most = 48) {
 }
 
 // Guest instructions of this slice so far (host time x IPNS), at least what the interpreter counted.
-void sync_count(ThreadFiber* tf) {
+void sync_count(ThreadFiber* tf, uint64_t t) {
     CPUContext& ctx = *tf->ctx;
-    const uint64_t t = now_ns();
     const uint64_t credit =
         static_cast<uint64_t>(static_cast<double>(t - std::min(tf->slice_t0, t)) * st().ipns);
     const uint64_t at = tf->slice_count0 + credit;
@@ -334,6 +333,8 @@ void sync_count(ThreadFiber* tf) {
 
 // Time inside an HLE handler (GX2, waits on the host) is not guest execution: it moves the slice start (credit)
 // and the deadlines later.
+void sync_count(ThreadFiber* tf) { sync_count(tf, now_ns()); }
+
 void exclude_host_time(ThreadFiber* tf, uint64_t dt) {
     tf->slice_t0 += dt;
     TickSlot& sl = g_slots[tf->slot];
@@ -397,9 +398,10 @@ std::vector<TaskSite>& task_sites() {
 
 int hle_at(ThreadFiber* tf) {
     State& s = st();
-    sync_count(tf);
-    CPUContext& ctx = *tf->ctx;
+    // macswhd-0102: one clock read for the count and the handler start (Pushmo: ~10k imports per frame)
     const uint64_t h0 = now_ns();
+    sync_count(tf, h0);
+    CPUContext& ctx = *tf->ctx;
     const int r = s.executor->swhd_call_import(ctx, tf->thread, tf->stop);
     const uint64_t h1 = now_ns();
     exclude_host_time(tf, h1 - h0);
@@ -1026,7 +1028,10 @@ NWII_SWHD_EXPORT void nwii_swhd_import(Cpu* c, uint32_t slot) {
     from_cpu(c, ctx);  // the generated code wrote every live register back before the call
     const uint32_t ret = c->lr;  // set by the generated code: the call's real return address
     ctx.pc = slot;
-    run_until(tf, ret);
+    // macswhd-0102 fast path: an import that is served and moves on to its return address in one handler call
+    // (most are: GX2 setters, leaf imports) needs no dispatch loop. Anything else (no handler, a wait, a callback
+    // started, a quantum stop) goes on in run_until exactly as before.
+    if (!(ctx.running && hle_at(tf) == 1 && tf->ctx->pc == ret)) run_until(tf, ret);
     const uint8_t pre = c->preempt;
     to_cpu(*tf->ctx, c);
     c->preempt = pre;
