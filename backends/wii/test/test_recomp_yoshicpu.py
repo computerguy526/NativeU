@@ -295,6 +295,20 @@ class RulesTest(unittest.TestCase):
             h = [lis(5, 0xCD00), dform(STW, 5, 13, -0x7000), 0x4E800020]
             k = [dform(LWZ, 7, 13, -0x7000), xform(4, 1, 0, 3, 6), 0x4E800020]
             self.assertTrue(self.model({0x80001000: h, 0x80002000: k}).checked(0x80002004))
+            # (review) the two ways rB holds a hardware address without a lis of its own stay checked:
+            # an argument a caller passes tainted (the callee starts with r3 tainted) ...
+            bl = 18 << 26 | (0x1000 & 0x03FFFFFC) | 1
+            caller = [lis(3, 0xCC00), bl, 0x4E800020]
+            callee = [xform(31, 6, 0, 3, 23), xform(31, 7, 0, 4, 23), 0x4E800020]
+            m = self.model({0x80001000: caller, 0x80002004: callee})
+            self.assertTrue(m.checked(0x80002004))   # lwzx r6, 0, r3: r3 seeded
+            self.assertFalse(m.checked(0x80002008))  # lwzx r7, 0, r4: r4 not
+            # ... and the r3 a call to a function that returns a hardware address leaves (local_checked)
+            getter = [lis(3, 0xCC00), 0x4E800020]
+            bl2 = 18 << 26 | (0x1000 & 0x03FFFFFC) | 1
+            user = [bl2, xform(31, 6, 0, 3, 23), 0x4E800020]
+            m = self.model({0x80003000: user, 0x80004000: getter})
+            self.assertTrue(m.checked(0x80003004))
         finally:
             os.environ.pop("WII_YOSHI_INDEXED_ZERO", None)
             if old is not None:
