@@ -23,7 +23,7 @@ SPEC = "025AC21C:4BA8F995>60000000"
 START = 0x0203BBB0  # olv manager start-up (creates OliveHeap / CurlHeap, resumes OliveOperationMgrThread)
 LWZ_R3_0_R31 = 0x807F0000
 NOP = 0x60000000
-OFF = ("", "0", "off", "no", "false")
+OFF = ("", "0")  # code_patch::enabled_in: any other value switches a patch on
 
 
 def parse_spec(spec):
@@ -64,19 +64,24 @@ def rpx_word(path, address):
 
 
 def env_words():
-    """(file, word, value) for every env-style assignment in configs / profiles / titles."""
+    """(file, word, value) for every env-style assignment in the repo's configs, profiles, tools, platform code."""
     for path in list((ROOT / "configs").glob("**/*.toml")):
         data = tomllib.loads(path.read_text())
         for name, table in data.get("env_profile", {}).items():
             for k, v in table.items():
                 yield "%s[%s]" % (path.name, name), k, str(v)
-    for sub in ("profiles", "configs"):
+    pat = re.compile(r"\b(NWIIU_OLVPARK|NWIIU_CODE_PATCHES)\b\W{0,6}?(?:=|,)\s*\"?([^\"\n]*)")
+    for sub in ("profiles", "configs", "tools", "platform", "nWiiURuntime/include", "backends"):
         for path in (ROOT / sub).glob("**/*"):
-            if path.is_file() and path.suffix in (".txt", ".env", ".sh"):
-                for line in path.read_text(errors="replace").splitlines():
-                    m = re.match(r"\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=(.*)$", line)
-                    if m:
-                        yield path.name, m.group(1), m.group(2).strip().strip('"').split("#")[0].strip()
+            if not path.is_file() or path.name == pathlib.Path(__file__).name or "code_patch" in path.name:
+                continue
+            if path.suffix not in (".txt", ".env", ".sh", ".toml", ".py", ".h", ".cpp", ".json", ".ini"):
+                continue
+            for line in path.read_text(errors="replace").splitlines():
+                if line.lstrip().startswith(("#", "//", "*", "/*")):  # comments name the word, they do not set it
+                    continue
+                for m in pat.finditer(line):
+                    yield str(path.relative_to(ROOT)), m.group(1), m.group(2).split("#")[0].strip()
 
 
 class OlvParkRow(unittest.TestCase):
@@ -99,10 +104,12 @@ class OlvParkRow(unittest.TestCase):
 
     def test_off_by_default(self):
         for where, word, value in env_words():
-            if word == "NWIIU_OLVPARK" or (word == "NWIIU_CODE_PATCHES" and
-                                           ("olvpark" in value.lower() or value.strip().lower() == "all")):
-                self.assertIn(value.strip().lower(), OFF if word == "NWIIU_OLVPARK" else ("",),
-                              "%s switches the olv park on (%s=%s)" % (where, word, value))
+            if word == "NWIIU_OLVPARK":
+                self.assertIn(value, OFF, "%s switches the olv park on (%s=%s)" % (where, word, value))
+            elif word == "NWIIU_CODE_PATCHES":
+                names = [t.lower() for t in re.split(r"[,;\s]+", value) if t]
+                self.assertFalse("olvpark" in names or "all" in names,
+                                 "%s switches the olv park on (%s=%s)" % (where, word, value))
 
     def test_parser_rejects_bad_rows(self):
         for bad in ("", "025AC21C:4BA8F995", "025AC21C>60000000", "zz:1>2"):
